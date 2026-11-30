@@ -52,7 +52,6 @@ def render_overview_view(
     """Rendert die mobile-first Dashboard-Übersicht mit Top-Buttons & interaktiven App-Karten."""
     st.title("Holli Dashboard")
     action = _render_action_buttons(snapshots, role)
-    render_instant_overlay_bridge()
     if action == "check_all":
         run_check_all_action(coordinator, repository)
     elif action == "wake_all":
@@ -70,8 +69,10 @@ def render_overview_view(
             else "Aktuell wurden keine Apps über `share.streamlit.io` gefunden. Bitte `STREAMLIT_CLOUD_USER` prüfen."
         )
         st.info(msg)
+        render_instant_overlay_bridge()
         return
 
     for idx, snap in enumerate(snapshots):
         render_app_card(snap, coordinator, repository, role, idx)
+    render_instant_overlay_bridge()
     render_live_status_poller(snapshots, coordinator)

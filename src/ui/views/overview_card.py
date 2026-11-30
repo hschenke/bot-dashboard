@@ -34,13 +34,11 @@ def has_waking_candidate(snap: AppFleetSnapshot) -> bool:
 
 
 def build_launch_fact_pills(snap: AppFleetSnapshot) -> list[str]:
-    """Erstellt kompakte Basic-Facts-Pills für die zweite Zeile des großen App-Buttons."""
+    """Erstellt kompakte Basic-Facts-Pills für die App-Launch-Leiste."""
     pills: list[str] = []
     if snap.url_check.is_streamlit_awake:
         pills.append("✅ Awake")
-    elif snap.url_check.status == HealthStatus.ASLEEP:
-        pills.append("🌙 Sleeping")
-    else:
+    elif snap.url_check.status != HealthStatus.ASLEEP:
         pills.append(format_health_badge(snap.url_check.status))
 
     if snap.url_check.latency_ms > 0:
@@ -58,7 +56,7 @@ def build_launch_fact_pills(snap: AppFleetSnapshot) -> list[str]:
 
 
 def render_app_launch_button(snap: AppFleetSnapshot) -> None:
-    """Rendert den großen 2-zeiligen App-Button (öffnet die App im neuen Tab)."""
+    """Rendert einen kompakten, klickbaren App-Button (öffnet die App im neuen Tab)."""
     safe_url = sanitize_display_url(snap.spec.streamlit_url)
     title_html = html.escape(snap.spec.title)
     cause_short = (
@@ -73,25 +71,29 @@ def render_app_launch_button(snap: AppFleetSnapshot) -> None:
         f'<span class="app-fact-pill">{html.escape(pill)}</span>'
         for pill in build_launch_fact_pills(snap)
     )
-    status_mod = f"app-launch-btn--{snap.overall_status.value}"
+    status_slug = snap.overall_status.value
+    status_mod = f"app-launch-btn--{status_slug}"
+    badge_mod = f"app-launch-status--{status_slug}"
+    # Ausschließlich <span> innerhalb von <a> in äußerem <div> -> valides HTML5 ohne Markdown-<p>-Umbruch
     inner = (
-        f'<div class="app-launch-top">'
+        '<span class="app-launch-main">'
         f'<span class="app-launch-title">{title_html}</span>'
-        f'<span class="app-launch-right">'
-        f'<span class="app-launch-status">{html.escape(status_text)}</span>'
-        f'<span class="app-launch-ext" aria-hidden="true">↗</span>'
-        f"</span></div>"
-        f'<div class="app-launch-facts">{pills_html}</div>'
+        f'<span class="app-launch-status {badge_mod}">{html.escape(status_text)}</span>'
+        "</span>"
+        '<span class="app-launch-meta">'
+        f'<span class="app-launch-facts">{pills_html}</span>'
+        '<span class="app-launch-ext" aria-hidden="true">↗</span>'
+        "</span>"
     )
     if safe_url != "#":
         href_html = html.escape(safe_url, quote=True)
-        markup = (
+        btn_html = (
             f'<a class="app-launch-btn {status_mod}" href="{href_html}" '
             f'target="_blank" rel="noopener noreferrer">{inner}</a>'
         )
     else:
-        markup = f'<div class="app-launch-btn {status_mod} app-launch-btn--disabled">{inner}</div>'
-    st.markdown(markup, unsafe_allow_html=True)
+        btn_html = f'<span class="app-launch-btn {status_mod} app-launch-btn--disabled">{inner}</span>'
+    st.markdown(f'<div class="app-launch-wrap">{btn_html}</div>', unsafe_allow_html=True)
 
 
 def _render_workflow_entry(snap: AppFleetSnapshot, wf: WorkflowRunSummary) -> None:

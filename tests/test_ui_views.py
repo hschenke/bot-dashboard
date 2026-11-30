@@ -168,9 +168,11 @@ def test_overview_removes_kpis_and_health_table_and_renders_launch_button_and_ex
     mock_metric.assert_not_called()
     mock_table.assert_not_called()
 
-    # Großer Launch-Button öffnet App im neuen Tab und enthält Basic Facts
+    # Kompakter Launch-Button öffnet App im neuen Tab, valides HTML5 (kein <div> in <a>) & Basic Facts nebeneinander
     md_calls = [str(call.args[0]) for call in mock_md.call_args_list]
     launch_html = next(m for m in md_calls if "app-launch-btn" in m)
+    assert launch_html.startswith('<div class="app-launch-wrap"><a ')
+    assert "<div" not in launch_html.split("<a ", 1)[1]
     assert 'href="https://demo-app.streamlit.app/"' in launch_html
     assert 'target="_blank"' in launch_html
     assert "Demo App" in launch_html
