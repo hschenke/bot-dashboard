@@ -508,7 +508,7 @@ def build_default_tools() -> list[ToolSpec]:
 
 
 def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
-    """Erstellt 0%-Start-Sequenzen (Best→Worst) plus Power-First Paid-Ketten (Gemini 4 Frontier)."""
+    """Erstellt 0%-Start-Sequenzen (Best→Worst) plus Preis-Leistungs-optimierte Paid-Ketten."""
     return {
         BrainTier.FAST: TierSequenceConfig(
             tier=BrainTier.FAST,
@@ -523,19 +523,19 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
             ],
             paid_search_tool_sequence=[
                 "gemini_google_search",
-                "tavily_search",
                 "serper_search",
+                "tavily_search",
                 "yahoo_search",
                 "searxng_public",
                 "google_news_rss",
             ],
             paid_extractor_tool_sequence=["jina_reader", "direct_http_fetch", "firecrawl_scrape"],
             paid_model_sequence=[
-                "gemini-4-hydrogen",
                 "gemini-3.8-flash",
-                "gemini-4-neon",
                 "gemini-3.6-flash",
+                "gemini-4-hydrogen",
                 "gemini-3.5-flash-lite",
+                "gemini-4-neon",
             ],
             max_search_tools=2,
             enable_page_scraping=False,
@@ -544,7 +544,7 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
             single_pass=True,
             use_deep_agent=False,
             paid_use_deep_agent=False,
-            optimization_rationale="Fast: Free ($0) = Flash-Lite (minimal) | Paid Power = Gemini 4 Hydrogen / 3.8 Flash (low).",
+            optimization_rationale="Fast: Free ($0) = Flash-Lite (minimal) | Paid P/L = Gemini 3.8 Flash (~$1.50/1M, low).",
         ),
         BrainTier.STANDARD: TierSequenceConfig(
             tier=BrainTier.STANDARD,
@@ -568,8 +568,8 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
             ],
             paid_search_tool_sequence=[
                 "gemini_google_search",
-                "tavily_search",
                 "serper_search",
+                "tavily_search",
                 "firecrawl_search",
                 "yahoo_search",
                 "searxng_public",
@@ -577,14 +577,14 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
                 "wikipedia_api",
                 "gemini_google_maps",
             ],
-            paid_extractor_tool_sequence=["firecrawl_scrape", "jina_reader", "direct_http_fetch", "browserbase_fetch"],
+            paid_extractor_tool_sequence=["jina_reader", "firecrawl_scrape", "direct_http_fetch", "browserbase_fetch"],
             paid_model_sequence=[
-                "gemini-4-neon",
-                "gemini-4-carbon",
-                "gemini-4-argon",
                 "gemini-4-hydrogen",
+                "gemini-4-neon",
                 "gemini-3.8-flash",
+                "gemini-4-carbon",
                 "gemini-3.6-flash",
+                "gemini-4-argon",
             ],
             max_search_tools=4,
             enable_page_scraping=True,
@@ -593,7 +593,7 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
             single_pass=False,
             use_deep_agent=False,
             paid_use_deep_agent=False,
-            optimization_rationale="Standard: Free ($0) = Gemini 4 Hydrogen / 3.8 Flash | Paid Power = Gemini 4 Neon / Carbon Frontier (high).",
+            optimization_rationale="Standard: Free ($0) = Gemini 4 Hydrogen (medium) | Paid P/L = Gemini 4 Hydrogen (~$3/1M, high) → Neon (~$6/1M).",
         ),
         BrainTier.DEEP: TierSequenceConfig(
             tier=BrainTier.DEEP,
@@ -619,9 +619,9 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
             ],
             paid_search_tool_sequence=[
                 "gemini_google_search",
+                "serper_search",
                 "tavily_search",
                 "firecrawl_search",
-                "serper_search",
                 "arxiv_api",
                 "wikipedia_api",
                 "yahoo_search",
@@ -631,12 +631,12 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
                 "reddit_search",
                 "gemini_google_maps",
             ],
-            paid_extractor_tool_sequence=["firecrawl_scrape", "jina_reader", "browserbase_fetch", "direct_http_fetch"],
+            paid_extractor_tool_sequence=["jina_reader", "firecrawl_scrape", "direct_http_fetch", "browserbase_fetch"],
             paid_model_sequence=[
-                "gemini-4-carbon",
                 "gemini-4-neon",
-                "gemini-4-argon",
+                "gemini-4-carbon",
                 "gemini-4-hydrogen",
+                "gemini-4-argon",
                 "gemini-3.8-flash",
                 "gemini-3.6-flash",
             ],
@@ -647,6 +647,6 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
             single_pass=False,
             use_deep_agent=False,
             paid_use_deep_agent=False,
-            optimization_rationale="Deep: Free ($0) = Gemini 4 Hydrogen (high) | Paid Power = Gemini 4 Carbon / Neon (high/xhigh) + Multi-Round Research.",
+            optimization_rationale="Deep: Free ($0) = Gemini 4 Hydrogen (high) | Paid P/L = Gemini 4 Neon (~$6/1M, xhigh) → Carbon (~$8/1M) + Multi-Round.",
         ),
     }

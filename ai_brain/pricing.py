@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 from ai_brain.capability import (
@@ -64,6 +65,7 @@ __all__ = [
     "compute_capability_adjustment",
     "compute_cost_score",
     "compute_paid_power_score",
+    "compute_paid_value_score",
     "compute_value_score",
     "estimate_blended_cost_per_1m",
     "estimate_model_capability",
@@ -153,33 +155,41 @@ def compute_value_score(model: AIModelSpec, *, price_sensitivity: float = 0.45) 
     return round(min(100.0, raw * 1.6), 1)
 
 
-def compute_paid_power_score(model: AIModelSpec, tier: BrainTier) -> float:
-    """Bewertet Paid-Modelle strikt nach Qualität & Tier-Eignung (Paid liefert klar mehr Power als Free)."""
+def compute_paid_value_score(model: AIModelSpec, tier: BrainTier) -> float:
+    """Optimiert das Preis-Leistungs-Verhältnis je Paid-Tier: hohe Qualität bei strikter Kosteneffizienz.
+
+    - Fast:     günstige, schnelle Workhorses (z. B. Gemini 3.8 Flash $1.50, DeepSeek V3, 120B) statt teurer $6–$10 Flagships.
+    - Standard: bestes P/L im oberen Segment (z. B. Gemini 4 Hydrogen $3.00, Neon $6.00, DeepSeek R1/V3) vor $8–$10 Flagships.
+    - Deep:     Frontier-Power mit Preis-Disziplin (Gemini 4 Neon $6.00 xhigh > Carbon $8.00 / Hydrogen $3.00 > Argon $8.00 / Opus $10.00).
+    """
     cap = estimate_model_capability(model)
-    blended = max(0.0, estimate_blended_cost_per_1m(model))
+    cost = max(0.0, estimate_blended_cost_per_1m(model))
+    slug = f"{model.id} {model.model_id}".lower()
     deliberate = is_deliberate_reasoning_model(model)
     fast_frontier = is_frontier_fast_model(model)
 
-    if tier == BrainTier.DEEP:
-        # Maximale Reasoning-Stärke zuerst (Carbon > Neon > Argon > Hydrogen > 3.8 Flash)
-        paid_frontier_boost = 2.0 if (not model.is_free and cap >= 92.0) else 0.0
-        return round(min(100.0, cap + paid_frontier_boost), 1)
+    if tier == BrainTier.FAST:
+        cost_pen = 8.4 * math.log2(1.0 + cost / 1.1)
+        delib_pen = 14.0 if deliberate else 0.0
+        workhorse_fit = 3.2 if (cap >= 84.0 and cost <= 2.0) else 0.0
+        return round(max(10.0, min(99.5, cap + workhorse_fit - cost_pen - delib_pen)), 1)
 
     if tier == BrainTier.STANDARD:
-        # Schnelle Frontier-Intelligenz zuerst (Neon > Carbon > Argon > Hydrogen > 3.8 Flash)
-        speed_fit = 2.2 if (fast_frontier and not model.is_free) else (0.6 if fast_frontier else 0.0)
-        deliberate_trim = -0.4 if deliberate else 0.0
-        cost_nudge = -min(1.2, blended * 0.08)
-        return round(min(100.0, cap + speed_fit + deliberate_trim + cost_nudge), 1)
+        quality_util = cap + max(0.0, cap - 84.0) * 0.50
+        cost_pen = 8.2 * math.log2(1.0 + cost / 1.5)
+        delib_pen = 2.0 if deliberate else 0.0
+        fast_bonus = 1.5 if fast_frontier else 0.0
+        return round(max(10.0, min(99.5, (quality_util + fast_bonus - cost_pen - delib_pen) * 0.96)), 1)
 
-    # Paid FAST: Schnelle Top-Workhorses (Hydrogen / 3.8-Flash / 3.6-Flash / 3.5-Lite) vor langsamen Deep-Modellen
-    if deliberate:
-        return round(max(20.0, cap - 16.0), 1)
-    if not model.is_free and blended > 4.0:
-        return round(max(20.0, cap - 10.0), 1)
-    sweet_spot = 3.0 if ("hydrogen" in model.id.lower() or "3.8-flash" in model.id.lower()) else 0.0
-    cost_nudge = -min(3.0, blended * 0.45)
-    return round(min(100.0, cap + sweet_spot + cost_nudge), 1)
+    quality_util = cap + max(0.0, cap - 85.0) * 0.90
+    cost_pen = 6.2 * math.log2(1.0 + cost / 2.0)
+    xhigh_bonus = 1.6 if ("neon" in slug or "hydrogen" in slug) else 0.0
+    return round(max(10.0, min(99.5, (quality_util + xhigh_bonus - cost_pen) * 0.92)), 1)
+
+
+def compute_paid_power_score(model: AIModelSpec, tier: BrainTier) -> float:
+    """Abwärtskompatibler Alias für `compute_paid_value_score` (Preis-Leistungs-optimierte Paid-Bewertung)."""
+    return compute_paid_value_score(model, tier)
 
 
 def format_model_budget_label(model: AIModelSpec) -> str:

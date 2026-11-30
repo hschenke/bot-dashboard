@@ -663,17 +663,20 @@ def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
     at = AppTest.from_function(_app).run()
     assert not at.exception
 
-    # 1. Sequencing-Tab zeigt Free-vs-Paid-Vergleichskarten & Paid-Editor
+    # 1. Sequencing-Tab zeigt Free-vs-Paid-Vergleichskarten inkl. Kosten-Badge & Paid-Editor
     seq_markdowns = "\n".join(m.value for m in at.tabs[0].markdown)
     assert "ai-seq-grid" in seq_markdowns
     assert "ai-seq-box--paid" in seq_markdowns
-    assert "gemini-4-carbon" in seq_markdowns
-    assert any("Paid Power" in ti.label for ti in at.tabs[0].text_input)
+    assert "Paid Best-P/L" in seq_markdowns
+    assert "~$" in seq_markdowns and "/1M" in seq_markdowns
+    assert "gemini-4-neon" in seq_markdowns
+    assert any("Paid Best-P/L" in ti.label for ti in at.tabs[0].text_input)
 
-    # 2. AI-Tab zeigt alle 11 Werkskatalog-Modelle, Free/Paid-Filter & Einzel-Test-Button
+    # 2. AI-Tab zeigt alle 11 Werkskatalog-Modelle inkl. Power + P/L-Score, Free/Paid-Filter & Einzel-Test-Button
     all_models_df = at.tabs[1].dataframe[0].value
     assert len(all_models_df) == 11
     assert "Power" in list(all_models_df.columns)
+    assert "P/L" in list(all_models_df.columns)
     budget_radio = next(r for r in at.tabs[1].radio if r.key == "ai_models_budget_filter")
     at = budget_radio.set_value("💳 Paid").run()
     assert not at.exception

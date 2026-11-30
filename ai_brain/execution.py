@@ -662,8 +662,9 @@ def _should_attach_synthesis_grounding(
     *,
     allow_paid: bool,
     citations: list[BrainCitation],
+    usage_state: dict[str, Any] | None = None,
 ) -> bool:
-    """Aktiviert natives Gemini Google-Search-Grounding bei Paid Standard/Deep, falls noch keine Google-Treffer vorliegen."""
+    """Aktiviert natives Gemini Google-Search-Grounding kostenbewusst (bei freiem Kontingent $0; darüber nur bei Bedarf)."""
     if not allow_paid or tier == BrainTier.FAST:
         return False
     if model.provider != ModelProvider.GOOGLE_GEMINI or not model.supports_google_search or model.is_deep_agent:
@@ -672,6 +673,9 @@ def _should_attach_synthesis_grounding(
     if gs_tool is not None and not gs_tool.enabled:
         return False
     has_google_hits = any(c.source_tool == "gemini_google_search" for c in citations)
+    if gs_tool is not None and not evaluate_tool_quota(gs_tool, usage_state).is_free_available:
+        # Über 5.000/Monat kostet Google-Search-Grounding $35/1k -> nur bei Deep mit Quellenmangel auslösen!
+        return tier == BrainTier.DEEP and len(citations) < 2
     return (not has_google_hits) or len(citations) < 3
 
 
@@ -762,7 +766,7 @@ def execute_tiered_ask(
         gen_cfg = build_inference_generation_config(model, tier, allow_paid=allow_paid)
         thinking = resolve_thinking_level(model, tier, allow_paid=allow_paid) or ""
         attach_search = _should_attach_synthesis_grounding(
-            repo, model, tier, allow_paid=allow_paid, citations=combined_citations
+            repo, model, tier, allow_paid=allow_paid, citations=combined_citations, usage_state=usage_state
         )
         synth_tools = [{"type": "google_search"}] if attach_search else None
         if on_action:

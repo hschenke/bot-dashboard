@@ -12,6 +12,7 @@ from ai_brain import (
     ProbeStatus,
     TierSequenceConfig,
     ToolSpec,
+    estimate_blended_cost_per_1m,
     resolve_thinking_level,
 )
 
@@ -61,8 +62,14 @@ def _thinking_hint(model_id: str, models_map: dict[str, AIModelSpec], tier: Brai
     spec = models_map.get(model_id)
     if spec is None:
         return ""
+    parts: list[str] = []
+    if allow_paid:
+        cost = estimate_blended_cost_per_1m(spec)
+        parts.append(f"~${cost:.2f}/1M")
     lvl = resolve_thinking_level(spec, tier, allow_paid=allow_paid)
-    return f"thinking: {lvl}" if lvl else ""
+    if lvl:
+        parts.append(f"thinking: {lvl}")
+    return " · ".join(parts)
 
 
 def _render_sequence_card(
@@ -83,7 +90,13 @@ def _render_sequence_card(
 
     free_top = m_ids[0] if m_ids else "Heuristik"
     paid_top = pm_ids[0] if pm_ids else free_top
-    header_preview = f"{free_top} → 💳 {paid_top}" if paid_top != free_top else free_top
+    paid_spec = models_map.get(paid_top)
+    paid_cost_tag = f" (~${estimate_blended_cost_per_1m(paid_spec):.2f}/1M)" if paid_spec is not None else ""
+    header_preview = (
+        f"{free_top} → 💳 {paid_top}{paid_cost_tag}"
+        if paid_top != free_top
+        else f"{free_top} / 💳{paid_cost_tag}"
+    )
 
     with st.expander(f"{title}{lock_badge} · {header_preview}", expanded=False):
         st.caption(subtitle)
@@ -102,7 +115,7 @@ def _render_sequence_card(
         paid_pages = (seq.max_pages_to_scrape + (1 if seq.tier != BrainTier.FAST else 0)) if seq.enable_page_scraping else 0
         paid_box = (
             '<div class="ai-seq-box ai-seq-box--paid">'
-            f'<div class="ai-seq-head"><span>💳 Paid Power</span><span>{html.escape(paid_think)}</span></div>'
+            f'<div class="ai-seq-head"><span>💳 Paid Best-P/L</span><span>{html.escape(paid_think)}</span></div>'
             f'<div class="ai-seq-pills">{_render_pills_html(pm_ids, primary_cls="ai-seq-pill--paid")}</div>'
             f'<div class="ai-seq-meta"><b>Suche ({seq.max_search_tools}):</b> {html.escape(" → ".join(ps_ids[:5]) or "–")}<br/>'
             f'<b>Scrape ({paid_pages}p{html.escape(paid_extra)}):</b> {html.escape(" → ".join(pe_ids[:3]) or "–")}</div>'
@@ -147,12 +160,12 @@ def _render_sequence_editor(
                 help=f"Verfügbare Modelle: {', '.join(all_model_ids)}",
             )
             raw_paid_models = st.text_input(
-                "Modell-Reihenfolge Paid Power (kommagetrennt)",
+                "Modell-Reihenfolge Paid Best-P/L (kommagetrennt)",
                 value=", ".join(cur.paid_model_sequence or cur.model_sequence),
-                help="Wird bei allow_paid=True genutzt (z. B. gemini-4-carbon, gemini-4-neon, gemini-4-argon, gemini-4-hydrogen).",
+                help="Wird bei allow_paid=True nach Preis-Leistungs-Optimum genutzt (z. B. gemini-3.8-flash, gemini-4-hydrogen, gemini-4-neon, gemini-4-carbon).",
             )
             raw_paid_search = st.text_input(
-                "Such-Tools Paid Power (kommagetrennt)",
+                "Such-Tools Paid Best-P/L (kommagetrennt)",
                 value=", ".join(cur.paid_search_tool_sequence or cur.search_tool_sequence),
             )
             c1, c2, c3 = st.columns(3, vertical_alignment="bottom")

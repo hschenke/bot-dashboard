@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import math
 from collections.abc import Iterable
 from typing import Any
 
@@ -14,7 +15,7 @@ from ai_brain.capability import (
 )
 from ai_brain.enums import BrainTier, ProbeStatus, ToolCategory
 from ai_brain.models import AIModelSpec, TierSequenceConfig, ToolSpec
-from ai_brain.pricing import compute_paid_power_score
+from ai_brain.pricing import compute_paid_value_score
 from ai_brain.quotas import evaluate_model_quota, evaluate_tool_quota
 from ai_brain.tools.registry import is_extractor_capable, is_search_capable
 
@@ -90,25 +91,29 @@ def _score_tool_for_tier(
     rel = tool.reliability_score or 60.0
 
     if allow_paid:
-        # Paid-Opt-In: Präzisions-APIs & AI-Grounding nach vorn (auch wenn im 0%-Benchmark geschont/UNTESTED)
+        # Paid-Opt-In mit Preis-Leistungs-Blick: Free-Kontingent kostet $0; darüber greift klare Kostenbremse!
         is_precision = tool.id in _PAID_HIGH_PRECISION_SEARCH or tool.id in _PAID_HIGH_PRECISION_EXTRACTORS
         status_rank = 2 if (tool.last_status == ProbeStatus.OK or (is_precision and tool.last_status == ProbeStatus.UNTESTED)) else (
             1 if tool.last_status == ProbeStatus.UNTESTED else 0
         )
-        precision_bonus = 24.0 if is_precision else 0.0
+        effective_cost_per_1k = 0.0 if snap.is_free_available else max(0.0, float(tool.paid_cost_per_1k or 0.0))
+        cost_penalty = min(30.0, 7.0 * math.log2(1.0 + effective_cost_per_1k / 1.5))
+        precision_bonus = 22.0 if is_precision else 0.0
         if tool.id == "gemini_google_search":
-            precision_bonus += 6.0
-        elif tool.id == "firecrawl_scrape":
-            precision_bonus += 8.0
+            precision_bonus += 6.0 if snap.is_free_available else 2.0
+        elif tool.id == "serper_search":
+            precision_bonus += 5.0
         elif tool.id == "jina_reader":
+            precision_bonus += 8.0
+        elif tool.id == "firecrawl_scrape":
             precision_bonus += 5.0
         if tier == BrainTier.FAST:
-            val = 0.42 * speed + 0.30 * qual + 0.28 * rel + precision_bonus
+            val = 0.42 * speed + 0.30 * qual + 0.28 * rel + precision_bonus - cost_penalty
         elif tier == BrainTier.STANDARD:
-            val = 0.25 * speed + 0.45 * qual + 0.30 * rel + precision_bonus
+            val = 0.25 * speed + 0.45 * qual + 0.30 * rel + precision_bonus - cost_penalty
         else:
             rich_cat = 8.0 if tool.category in {ToolCategory.ACADEMIC_SEARCH, ToolCategory.COMMUNITY_SEARCH} else 4.0
-            val = 0.50 * qual + 0.30 * rel + 0.20 * speed + precision_bonus + rich_cat
+            val = 0.50 * qual + 0.30 * rel + 0.20 * speed + precision_bonus + rich_cat - (cost_penalty * 0.85)
         return status_rank, val
 
     budget_score = 100.0 if (snap.is_free and snap.limit == 0) else (20.0 + 80.0 * snap.budget_ratio if snap.is_free_available else 0.0)
@@ -147,7 +152,11 @@ def _rank_tools_for_tier(
     if tier == BrainTier.FAST:
         return sorted_tools
 
-    # Für Standard/Deep zuerst besten Vertreter jeder Kategorie wählen (Paid: AI_GROUNDING zuerst!)
+    # Für Standard/Deep zuerst besten Vertreter jeder Kategorie wählen (Paid: nur bei freiem Kontingent AI_GROUNDING zuerst)
+    gs_free = any(
+        t.id == "gemini_google_search" and evaluate_tool_quota(t, usage_state).is_free_available
+        for t in sorted_tools
+    )
     cat_order = (
         (
             ToolCategory.AI_GROUNDING,
@@ -156,7 +165,7 @@ def _rank_tools_for_tier(
             ToolCategory.NEWS_SEARCH,
             ToolCategory.COMMUNITY_SEARCH,
         )
-        if allow_paid
+        if (allow_paid and gs_free)
         else (
             ToolCategory.WEB_SEARCH,
             ToolCategory.NEWS_SEARCH,
@@ -185,7 +194,7 @@ def _score_model_for_tier(
     *,
     allow_paid: bool,
 ) -> tuple[int, int, float, float, float]:
-    """Ranking: Free = Best→Worst ($0), Paid = Power-First Frontier je Tier (klar stärker als Free!)."""
+    """Ranking: Free = Best→Worst ($0), Paid = Bestes Preis-Leistungs-Verhältnis je Tier."""
     if model.is_deep_agent and tier != BrainTier.DEEP:
         return 0, -1, -10.0, 0.0, 0.0
 
@@ -194,23 +203,18 @@ def _score_model_for_tier(
     small = is_small_capacity_model(model)
 
     if allow_paid:
-        # Im 0%-Standard-Benchmark geschonte Paid-Only-Modelle (UNTESTED) dürfen nicht hinter Free-OK abrutschen!
-        if model.last_status == ProbeStatus.OK or (not model.is_free and model.last_status == ProbeStatus.UNTESTED):
-            status_rank = 2
-        elif model.last_status == ProbeStatus.UNTESTED:
-            status_rank = 1
-        else:
-            status_rank = 0
+        # Im 0%-Standard-Benchmark geschonte Paid-Modelle oder noch nicht getestete Builtins nicht gegenüber OK verdrängen
+        status_rank = 2 if model.last_status in {ProbeStatus.OK, ProbeStatus.UNTESTED} else 0
 
         if tier == BrainTier.FAST:
             tier_bucket = 0 if small else (1 if is_deliberate_reasoning_model(model) else 2)
         else:
             tier_bucket = 1 if not small else 0
 
-        power = compute_paid_power_score(model, tier)
+        value_score = compute_paid_value_score(model, tier)
         verified_nudge = 0.25 if model.last_status == ProbeStatus.OK else 0.0
         speed_w = _MODEL_SPEED_WEIGHTS[tier]
-        primary = (1.0 - speed_w) * power + speed_w * speed + verified_nudge
+        primary = (1.0 - speed_w) * value_score + speed_w * speed + verified_nudge
         return status_rank, tier_bucket, primary, cap, speed
 
     status_rank = 2 if model.last_status == ProbeStatus.OK else (1 if model.last_status == ProbeStatus.UNTESTED else 0)
@@ -266,7 +270,7 @@ def _format_rationale(
     top_s = " → ".join(search_ids[:4]) or "–"
     top_m = " → ".join(model_ids[:3]) or "Heuristik"
     paid_top = " → ".join((paid_model_ids or [])[:3])
-    paid_note = f" | Paid Power: {paid_top}" if paid_top and paid_top != top_m else ""
+    paid_note = f" | Paid P/L: {paid_top}" if paid_top and paid_top != top_m else ""
     skip_note = f" | Übersprungen: {', '.join(skipped[:3])}" if skipped else ""
     return f"[{tier.value.upper()}] Free ($0): {top_m} (Suche: {top_s}){paid_note}{skip_note}"[:1150]
 
@@ -279,7 +283,7 @@ def optimize_tier_sequences(
     force_overwrite: bool = False,
     usage_state: dict[str, Any] | None = None,
 ) -> dict[BrainTier, TierSequenceConfig]:
-    """Berechnet 0%-kostenfreie Sequenzen (Best→Worst) & Power-First Paid-Ketten für Fast, Standard & Deep."""
+    """Berechnet 0%-kostenfreie Sequenzen (Best→Worst) & Preis-Leistungs-optimierte Paid-Ketten."""
     search_tools = [t for t in tools if is_search_capable(t)]
     extractors = [t for t in tools if is_extractor_capable(t)]
     now = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")

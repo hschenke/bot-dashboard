@@ -40,6 +40,7 @@ from ai_brain.models import (
 from ai_brain.pricing import (
     compute_cost_score,
     compute_paid_power_score,
+    compute_paid_value_score,
     compute_value_score,
     estimate_blended_cost_per_1m,
     estimate_model_capability,
@@ -63,7 +64,7 @@ from ai_brain.thinking import (
 )
 from ai_brain.unblock import UnblockSummary
 
-__version__ = "0.24.0"
+__version__ = "0.24.1"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -110,6 +111,7 @@ __all__ = [
     "build_probe_generation_config",
     "compute_cost_score",
     "compute_paid_power_score",
+    "compute_paid_value_score",
     "compute_value_score",
     "connect",
     "create_brain_repository",

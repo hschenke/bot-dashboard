@@ -214,6 +214,8 @@ class BrainRepository:
         if self.get_meta("seeded_v1") == "1":
             if self.get_meta("catalog_v2_healed") != "1":
                 self._reconcile_catalog_v2()
+            elif self.get_meta("paid_value_v1") != "1":
+                self._refresh_auto_sequences_for_paid_value()
             return
         now = _utc_now_iso()
         stmts: list[tuple[str, tuple[str, ...]]] = [
@@ -239,7 +241,24 @@ class BrainRepository:
         )
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("seeded_v1", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("catalog_v2_healed", "1")))
+        stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("paid_value_v1", "1")))
         self._executor.execute_batch(stmts)
+
+    def _refresh_auto_sequences_for_paid_value(self) -> None:
+        """Aktualisiert einmalig nicht-manuelle Sequenzen auf das kostenbewusste Paid-P/L-Ranking."""
+        from ai_brain.optimizer import optimize_tier_sequences
+
+        refreshed = optimize_tier_sequences(
+            self.list_models(),
+            self.list_tools(),
+            self.list_sequences(),
+            force_overwrite=False,
+            usage_state=self.load_usage_quotas(),
+        )
+        for seq in refreshed.values():
+            if not seq.manual_override:
+                self.upsert_sequence(seq)
+        self.set_meta("paid_value_v1", "1")
 
     def _reconcile_catalog_v2(self) -> None:
         """Einmalige Heilung bestehender DBs: ergänzt Gemini 4/3/Gemma 4 Builtins & heilt alte Probe-Fehler."""
@@ -293,6 +312,7 @@ class BrainRepository:
         for seq in seqs.values():
             self.upsert_sequence(seq)
         self.set_meta("catalog_v2_healed", "1")
+        self.set_meta("paid_value_v1", "1")
 
     def list_excluded_ids(self) -> tuple[set[str], set[str]]:
         """Liefert persistent ausgeschlossene (gelöschte/defekte) Modell- und Tool-IDs."""

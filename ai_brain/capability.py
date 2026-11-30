@@ -41,8 +41,10 @@ def is_small_capacity_model(model: AIModelSpec) -> bool:
 
 
 def is_deliberate_reasoning_model(model: AIModelSpec) -> bool:
-    """Erkennt bewusst gründliche Deep-Reasoning-Modelle (Carbon/Argon/Opus/o3/Deep-Agent)."""
+    """Erkennt bewusst gründliche Deep-Reasoning-Modelle (Carbon/Argon/Opus/o3/DeepSeek-R1/Deep-Agent)."""
     slug = _model_slug(model)
+    if "deepseek-r1" in slug and "distill" not in slug:
+        return True
     return model.is_deep_agent or any(tok in slug for tok in _DELIBERATE_TOKENS)
 
 

@@ -1276,19 +1276,18 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
     assert std_seq.index("gemini-2.5-flash") < std_seq.index("gemini-2.5-flash-lite")
     assert std_seq[-1] == "groq/llama-3.1-8b-instant"
 
-    # Paid-Opt-In (Standard & Deep): Power-First Frontier (Argon > Hydrogen > 3.8-Flash > 70B > 8B)
-    assert paid_std_seq[0] == "gemini-4-argon"
-    assert paid_std_seq.index("gemini-4-argon") < paid_std_seq.index("gemini-4-hydrogen")
+    # Paid-Opt-In (Standard): Bestes Preis-Leistungs-Verhältnis im oberen Segment (Hydrogen $3 > 3.8-Flash $1.50 > Argon $8 > 8B)
+    assert paid_std_seq[0] == "gemini-4-hydrogen"
     assert paid_std_seq.index("gemini-4-hydrogen") < paid_std_seq.index("gemini-3.8-flash")
-    assert paid_std_seq.index("gemini-3.8-flash") < paid_std_seq.index("groq/llama-3.3-70b-versatile")
+    assert paid_std_seq.index("gemini-3.8-flash") < paid_std_seq.index("gemini-4-argon")
     assert paid_std_seq[-1] == "groq/llama-3.1-8b-instant"
 
-    # Deep 0%-Standard schließt Paid-Only Argon aus; Paid-Opt-In führt mit Frontier-Modell Argon
+    # Deep 0%-Standard schließt Paid-Only Argon aus; Paid-Opt-In wählt bestes Frontier-P/L (Hydrogen $3 vor teurem Argon $8 vor 3.8-Flash vor 8B)
     assert "gemini-4-argon" not in deep_seq
     assert deep_seq[0] == "gemini-4-hydrogen"
-    assert paid_deep_seq[0] == "gemini-4-argon"
-    assert paid_deep_seq.index("gemini-4-argon") < paid_deep_seq.index("gemini-4-hydrogen")
-    assert paid_deep_seq.index("gemini-4-hydrogen") < paid_deep_seq.index("gemini-3.8-flash")
+    assert paid_deep_seq[0] == "gemini-4-hydrogen"
+    assert paid_deep_seq.index("gemini-4-hydrogen") < paid_deep_seq.index("gemini-4-argon")
+    assert paid_deep_seq.index("gemini-4-argon") < paid_deep_seq.index("gemini-3.8-flash")
     assert paid_deep_seq.index("gemini-3.8-flash") < paid_deep_seq.index("groq/llama-3.1-8b-instant")
     assert "or/broken/model-free" not in std_seq
 
@@ -2897,26 +2896,42 @@ def test_paid_power_first_sequencing_and_untested_frontier_not_buried() -> None:
     for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
         assert not ({"gemini-4-carbon", "gemini-4-neon", "gemini-4-argon"} & set(seqs[tier].model_sequence))
 
-    # Paid Fast: Gemini 4 Hydrogen / 3.8-Flash vor Flash-Lite
-    assert seqs[BrainTier.FAST].paid_model_sequence[0] == "gemini-4-hydrogen"
-    assert seqs[BrainTier.FAST].paid_model_sequence.index("gemini-3.8-flash") < seqs[BrainTier.FAST].paid_model_sequence.index("gemini-3.5-flash-lite")
+    # Paid Fast: Bestes P/L -> Gemini 3.8 Flash ($1.50/1M) #1 vor teurem Hydrogen ($3) & Carbon ($8)
+    assert seqs[BrainTier.FAST].paid_model_sequence[0] == "gemini-3.8-flash"
+    assert seqs[BrainTier.FAST].paid_model_sequence.index("gemini-3.8-flash") < seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-hydrogen")
+    assert seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-hydrogen") < seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-carbon")
 
-    # Paid Standard: Neon / Carbon / Argon ganz vorne (UNTESTED Paid-Only wird NICHT hinter Free-OK begraben!)
-    paid_std_top3 = set(seqs[BrainTier.STANDARD].paid_model_sequence[:3])
-    assert paid_std_top3 == {"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"}
-    assert seqs[BrainTier.STANDARD].paid_model_sequence[0] == "gemini-4-neon"
+    # Paid Standard: Bestes P/L -> Hydrogen ($3) & Neon ($6) vor teurem Carbon ($8) & Argon ($8) (UNTESTED Paid-Only wird nicht begraben!)
+    paid_std = seqs[BrainTier.STANDARD].paid_model_sequence
+    assert paid_std[:2] == ["gemini-4-hydrogen", "gemini-4-neon"]
+    assert paid_std.index("gemini-4-neon") < paid_std.index("gemini-4-carbon")
+    assert paid_std.index("gemini-4-carbon") < paid_std.index("gemini-4-argon")
 
-    # Paid Deep: Maximale Power -> Carbon #1, Neon #2, Argon #3
-    assert seqs[BrainTier.DEEP].paid_model_sequence[:3] == [
-        "gemini-4-carbon",
+    # Paid Deep: Frontier Best-P/L -> Neon ($6, xhigh) #1, Carbon ($8) #2, Hydrogen ($3, xhigh) #3, Argon ($8) #4
+    assert seqs[BrainTier.DEEP].paid_model_sequence[:4] == [
         "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
         "gemini-4-argon",
     ]
 
-    # Paid Search priorisiert Präzisions-Tools (Google Search Grounding / Tavily / Serper) vor Free-Scrapern
+    # Paid Search (bei freiem Google-Kontingent): Google Search ($0) & Serper ($1/1k) vor Scrapern; Extraktor: Jina ($0.50/1k) vor Firecrawl ($5/1k)
     paid_search_deep = seqs[BrainTier.DEEP].paid_search_tool_sequence
     assert paid_search_deep.index("gemini_google_search") < paid_search_deep.index("duckduckgo_html")
-    assert paid_search_deep.index("tavily_search") < paid_search_deep.index("duckduckgo_html")
+    assert paid_search_deep.index("serper_search") < paid_search_deep.index("duckduckgo_html")
+    paid_ext_deep = seqs[BrainTier.DEEP].paid_extractor_tool_sequence
+    assert paid_ext_deep.index("jina_reader") < paid_ext_deep.index("firecrawl_scrape")
+    assert paid_ext_deep.index("firecrawl_scrape") < paid_ext_deep.index("browserbase_fetch")
+
+    # Überzogenes Google-Search-Kontingent ($35/1k!) -> günstigeres Serper ($1/1k) & Tavily ($8/1k) überholen Google Search automatisch!
+    import datetime
+
+    cur_month = datetime.datetime.now(datetime.UTC).strftime("%Y-%m")
+    exhausted_usage = {"tools": {"gemini_google_search": {"period_key": cur_month, "used": 5000}}}
+    seqs_over_quota = optimize_tier_sequences(fleet, tools, {}, usage_state=exhausted_usage)
+    paid_search_over = seqs_over_quota[BrainTier.STANDARD].paid_search_tool_sequence
+    assert paid_search_over.index("serper_search") < paid_search_over.index("gemini_google_search")
+    assert paid_search_over.index("tavily_search") < paid_search_over.index("gemini_google_search")
 
 
 def test_catalog_v2_auto_healing_restores_errored_builtins_and_keeps_manual_exclusions(tmp_path: Path) -> None:
@@ -2963,9 +2978,26 @@ def test_catalog_v2_auto_healing_restores_errored_builtins_and_keeps_manual_excl
     # Manuell vom Nutzer gelöschtes Modell bleibt strikt ausgeschlossen!
     assert "gemini-2.5-flash-lite" not in restored_ids
     assert healed_repo.get_meta("catalog_v2_healed") == "1"
+    assert healed_repo.get_meta("paid_value_v1") == "1"
     deep_seq = healed_repo.get_sequence(BrainTier.DEEP)
-    assert deep_seq.paid_model_sequence[0] == "gemini-4-carbon"
+    assert deep_seq.paid_model_sequence[0] == "gemini-4-neon"
+
+    # Teste auch paid_value_v1 Migration: überschreibt Auto-Sequenz, respektiert aber manual_override=True
+    fast_manual = healed_repo.get_sequence(BrainTier.FAST).model_copy(
+        update={"paid_model_sequence": ["gemini-4-carbon"], "manual_override": True}
+    )
+    deep_auto_old = deep_seq.model_copy(
+        update={"paid_model_sequence": ["gemini-4-carbon", "gemini-4-argon"], "manual_override": False}
+    )
+    healed_repo.upsert_sequence(fast_manual)
+    healed_repo.upsert_sequence(deep_auto_old)
+    healed_repo.set_meta("paid_value_v1", "")
     healed_repo.close()
+
+    migrated_repo = create_brain_repository(sqlite_path=db_file)
+    assert migrated_repo.get_sequence(BrainTier.FAST).paid_model_sequence == ["gemini-4-carbon"]
+    assert migrated_repo.get_sequence(BrainTier.DEEP).paid_model_sequence[0] == "gemini-4-neon"
+    migrated_repo.close()
 
 
 def test_paid_deep_followup_grounding_single_model_probe_and_compare(
@@ -2973,6 +3005,7 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
 ) -> None:
     from ai_brain.discovery import _discover_openrouter_paid_models
     from ai_brain.models import BrainCitation
+    from ai_brain.quotas import record_quota_usage
 
     calls: list[dict[str, Any]] = []
 
@@ -3027,7 +3060,7 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
     brain = AIWebsearchBrain.for_dashboard(
         create_brain_repository(sqlite_path=tmp_path / "power_paid.db"), secrets
     )
-    # Nutze nur Wikipedia in Deep-Suche, damit noch keine Google-Treffer vorliegen -> Paid-Synthese aktiviert Google-Search-Grounding
+    # Nutze nur Wikipedia in Deep-Suche, damit klarer Test der Follow-up- & Grounding-Logik möglich ist
     deep_seq = brain.get_sequence(BrainTier.DEEP)
     brain.update_sequence(
         deep_seq.model_copy(
@@ -3046,18 +3079,18 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
     assert calls[-1]["model"] == "gemini-4-carbon"
     assert calls[-1]["generation_config"] == {"max_output_tokens": 512, "thinking_level": "low"}
 
-    # 2. Paid Deep Ask: Multi-Round Follow-up + Thinking 'high' + Gemini 4 Carbon über Paid-Key
+    # 2. Paid Deep Ask: Best-P/L Frontier = Gemini 4 Neon ($6/1M) + Thinking 'xhigh' + Multi-Round Follow-up über Paid-Key
     calls.clear()
     searched_queries.clear()
     res_deep_paid = brain.ask("Vergleiche KI-Agenten 2026", tier=BrainTier.DEEP, allow_paid=True)
-    assert res_deep_paid.model_used == "gemini-4-carbon"
-    assert res_deep_paid.thinking_level == "high"
+    assert res_deep_paid.model_used == "gemini-4-neon"
+    assert res_deep_paid.thinking_level == "xhigh"
     assert any("KI Agenten Benchmarks 2026 Vergleich" in q for q in searched_queries)
-    synth_calls = [c for c in calls if c.get("model") == "gemini-4-carbon"]
+    synth_calls = [c for c in calls if c.get("model") == "gemini-4-neon"]
     assert synth_calls and synth_calls[-1]["api_key"] == "AIzaSyPaidFrontierKey"
-    assert synth_calls[-1]["generation_config"] == {"thinking_level": "high"}
+    assert synth_calls[-1]["generation_config"] == {"thinking_level": "xhigh"}
 
-    # 2b. Paid Standard ohne Google-Treffer aus der Suche -> Natives google_search-Grounding wird an Gemini 4 Neon angehängt
+    # 2b. Paid Standard (Best-P/L = Gemini 4 Hydrogen $3/1M, high) hängt bei freiem Kontingent ($0) natives google_search-Grounding an
     std_seq = brain.get_sequence(BrainTier.STANDARD)
     brain.update_sequence(
         std_seq.model_copy(
@@ -3070,14 +3103,25 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
     )
     calls.clear()
     res_std_paid = brain.ask("Aktueller Status Quantencomputer", tier=BrainTier.STANDARD, allow_paid=True)
-    assert res_std_paid.model_used == "gemini-4-neon"
-    neon_calls = [c for c in calls if c.get("model") == "gemini-4-neon"]
-    assert neon_calls and neon_calls[-1].get("tools") == [{"type": "google_search"}]
+    assert res_std_paid.model_used == "gemini-4-hydrogen"
+    assert res_std_paid.thinking_level == "high"
+    hydro_calls = [c for c in calls if c.get("model") == "gemini-4-hydrogen"]
+    assert hydro_calls and hydro_calls[-1]["api_key"] == "AIzaSyPaidFrontierKey"
+    assert hydro_calls[-1].get("tools") == [{"type": "google_search"}]
 
-    # 3. Paralleler Free-vs-Paid-Vergleich liefert unterschiedliche Modelle & Keys (Free vs Paid Frontier)
-    res_free, res_paid = brain.compare_free_vs_paid("Aktuelle KI Entwicklungen", tier=BrainTier.STANDARD)
+    # 2c. Ist das 5.000/Mo Google-Search-Kontingent erschöpft ($35/1k!), verzichtet Paid Standard kostenbewusst auf Extra-Grounding
+    record_quota_usage(brain.repository, tool_counts={"gemini_google_search": 5000})
+    calls.clear()
+    brain.ask("Aktueller Status Quantencomputer 2", tier=BrainTier.STANDARD, allow_paid=True)
+    hydro_over_calls = [c for c in calls if c.get("model") == "gemini-4-hydrogen"]
+    assert hydro_over_calls and hydro_over_calls[-1].get("tools") is None
+
+    # 3. Paralleler Free-vs-Paid-Vergleich auf Deep liefert Free Hydrogen (high) vs Paid Best-P/L Neon (xhigh) über getrennte Keys
+    res_free, res_paid = brain.compare_free_vs_paid("Aktuelle KI Entwicklungen", tier=BrainTier.DEEP)
     assert res_free.model_used == "gemini-4-hydrogen"
     assert res_paid.model_used == "gemini-4-neon"
+    assert res_free.thinking_level == "high"
+    assert res_paid.thinking_level == "xhigh"
     assert "AIzaSyFreeTestKey" in res_free.text
     assert "AIzaSyPaidFrontierKey" in res_paid.text
 
