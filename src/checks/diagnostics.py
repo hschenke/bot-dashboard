@@ -30,29 +30,49 @@ def _diagnose_url(url_check: UrlCheckResult) -> HealthDiagnostic:
     )
 
 
-def _diagnose_worker(wf: WorkflowRunSummary) -> HealthDiagnostic:
-    if wf.state == WorkflowRunState.FAILURE:
-        detail = wf.message or wf.status_label or "Failed"
+def _diagnose_workers(workflows: tuple[WorkflowRunSummary, ...]) -> HealthDiagnostic | None:
+    if not workflows:
+        return None
+    failed = [wf for wf in workflows if wf.state == WorkflowRunState.FAILURE]
+    if failed:
+        details = tuple(
+            f"{wf.workflow_file}: {wf.message or wf.status_label or 'Failed'}" for wf in failed
+        )
+        summary = (
+            f"Failed ({failed[0].workflow_file}): {failed[0].message or failed[0].status_label or 'Failed'}"
+            if len(failed) == 1
+            else f"{len(failed)} Worker fehlgeschlagen ({', '.join(wf.workflow_file for wf in failed)})"
+        )
         return HealthDiagnostic(
             component="Worker",
             status=HealthStatus.DEGRADED,
-            summary=f"Failed ({wf.workflow_file}): {detail}",
+            summary=summary,
+            details=details if len(failed) > 1 else (),
         )
-    if wf.state in {WorkflowRunState.SUCCESS, WorkflowRunState.RUNNING, WorkflowRunState.QUEUED}:
-        label = wf.status_label or wf.state.value
+    healthy = [
+        wf
+        for wf in workflows
+        if wf.state in {WorkflowRunState.SUCCESS, WorkflowRunState.RUNNING, WorkflowRunState.QUEUED}
+    ]
+    if healthy:
+        first = healthy[0]
+        label = first.status_label or first.state.value
         return HealthDiagnostic(
             component="Worker",
             status=HealthStatus.ONLINE,
-            summary=f"{label} ({wf.workflow_file})",
+            summary=f"{label} ({first.workflow_file})",
         )
+    first = workflows[0]
     return HealthDiagnostic(
         component="Worker",
         status=HealthStatus.UNKNOWN,
-        summary=wf.message or wf.status_label or "Unknown",
+        summary=first.message or first.status_label or "Unknown",
     )
 
 
-def _diagnose_db(db: DatabaseHealthSummary) -> HealthDiagnostic:
+def _diagnose_db(db: DatabaseHealthSummary) -> HealthDiagnostic | None:
+    if not db.is_configured:
+        return None
     issue_lines = tuple(_format_db_issue_line(item) for item in db.issues)
     if db.status == HealthStatus.DEGRADED:
         if db.error_count > 0:
@@ -84,40 +104,50 @@ def _diagnose_db(db: DatabaseHealthSummary) -> HealthDiagnostic:
 
 def collect_health_diagnostics(
     url_check: UrlCheckResult,
-    workflow_check: WorkflowRunSummary,
+    workflow_checks: WorkflowRunSummary | tuple[WorkflowRunSummary, ...],
     db_check: DatabaseHealthSummary,
 ) -> tuple[HealthDiagnostic, ...]:
-    """Liefert den aufgeschlüsselten Gesundheitszustand für Web-App, Worker und Datenbank."""
-    return (
-        _diagnose_url(url_check),
-        _diagnose_worker(workflow_check),
-        _diagnose_db(db_check),
+    """Liefert den aufgeschlüsselten Gesundheitszustand für aktive Komponenten einer App."""
+    workflows = (
+        workflow_checks
+        if isinstance(workflow_checks, tuple)
+        else ((workflow_checks,) if workflow_checks.workflow_file.strip() else ())
     )
+    items: list[HealthDiagnostic] = [_diagnose_url(url_check)]
+    worker_diag = _diagnose_workers(workflows)
+    if worker_diag is not None:
+        items.append(worker_diag)
+    db_diag = _diagnose_db(db_check)
+    if db_diag is not None:
+        items.append(db_diag)
+    return tuple(items)
 
 
 def get_issue_diagnostics(snapshot: AppFleetSnapshot) -> list[HealthDiagnostic]:
     """Filtert nur die Komponenten heraus, die aktuell `Degraded`, `Offline` oder `Sleeping` sind."""
     diagnostics = collect_health_diagnostics(
         snapshot.url_check,
-        snapshot.workflow_check,
+        snapshot.effective_workflows,
         snapshot.db_check,
     )
     return [diag for diag in diagnostics if diag.status in _ISSUE_STATES]
 
 
 def format_degraded_cause_short(snapshot: AppFleetSnapshot) -> str:
-    """Erstellt ein kurzes englisches/kompaktes Ursachen-Label für Karten-Header & Logs."""
+    """Erstellt ein kurzes kompaktes Ursachen-Label für Karten & Logs."""
     parts: list[str] = []
     if snapshot.url_check.status in {HealthStatus.DEGRADED, HealthStatus.OFFLINE}:
         url_tag = "Offline" if snapshot.url_check.status == HealthStatus.OFFLINE else "/_stcore/health"
         parts.append(f"URL: {url_tag}")
-    if snapshot.workflow_check.state == WorkflowRunState.FAILURE:
+    failed_wfs = [wf for wf in snapshot.effective_workflows if wf.state == WorkflowRunState.FAILURE]
+    if failed_wfs:
         parts.append("Worker: Failed")
-    if snapshot.db_check.status == HealthStatus.OFFLINE:
-        parts.append("DB: Offline")
-    elif snapshot.db_check.status == HealthStatus.DEGRADED:
-        if snapshot.db_check.error_count > 0:
-            parts.append(f"DB: {snapshot.db_check.error_count} Fehler")
-        else:
-            parts.append("DB: Degraded")
+    if snapshot.db_check.is_configured:
+        if snapshot.db_check.status == HealthStatus.OFFLINE:
+            parts.append("DB: Offline")
+        elif snapshot.db_check.status == HealthStatus.DEGRADED:
+            if snapshot.db_check.error_count > 0:
+                parts.append(f"DB: {snapshot.db_check.error_count} Fehler")
+            else:
+                parts.append("DB: Degraded")
     return " · ".join(parts)

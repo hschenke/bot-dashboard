@@ -17,7 +17,7 @@ from src.checks.streamlit_cloud import (
     wake_streamlit_cloud_app,
 )
 from src.config.constants import HTTP_TIMEOUT_TUPLE, MAX_HTTP_REDIRECTS, MAX_RESPONSE_BYTES
-from src.domain.enums import AppId, HealthStatus
+from src.domain.enums import HealthStatus
 from src.domain.exceptions import SSRFBlockedError
 from src.domain.models import ManagedAppSpec, UrlCheckResult
 from src.security.ssrf_guard import DnsResolver, validate_safe_external_url
@@ -43,7 +43,7 @@ def build_streamlit_health_url(app_url: str) -> str:
 
 def _classify_url_check(
     *,
-    app_id: AppId | str,
+    app_id: str,
     raw_url: str,
     health_url: str,
     status_code: int,
@@ -116,7 +116,7 @@ class SafeUrlProbe:
         """Prüft Haupt-URL, Cloud-Status und `/_stcore/health` einer überwachten App."""
         return self.check_url(spec.streamlit_url, app_id=spec.app_id)
 
-    def check_url(self, target_url: str, app_id: AppId | str = "bot_dashboard") -> UrlCheckResult:
+    def check_url(self, target_url: str, app_id: str = "dashboard") -> UrlCheckResult:
         """Prüft eine beliebige Streamlit-App-URL inkl. Cloud-Schlafzustandserkennung."""
         checked_at = _utc_now_iso()
         raw_url = target_url.strip()

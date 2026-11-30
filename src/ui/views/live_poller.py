@@ -15,16 +15,22 @@ from src.ui.views.overview_feedback import build_wake_feedback, build_worker_fee
 _ACTIVE_WORKER_STATES = {WorkflowRunState.QUEUED, WorkflowRunState.RUNNING}
 
 
+def _has_active_worker(snap: AppFleetSnapshot) -> bool:
+    return any(wf.state in _ACTIVE_WORKER_STATES for wf in snap.effective_workflows)
+
+
 def snapshot_fingerprint(snap: AppFleetSnapshot) -> tuple[object, ...]:
     """Erzeugt einen kompakten Vergleichsschlüssel für sichtbare Status-Änderungen."""
+    wf_sig = tuple(
+        (wf.workflow_file, wf.state, wf.run_url, wf.updated_at) for wf in snap.effective_workflows
+    )
     return (
         snap.overall_status,
         snap.url_check.status,
         snap.url_check.is_streamlit_awake,
         snap.url_check.health_endpoint_ok,
-        snap.workflow_check.state,
-        snap.workflow_check.run_url,
-        snap.workflow_check.updated_at,
+        wf_sig,
+        snap.db_check.is_configured,
         snap.db_check.status,
         snap.db_check.total_rows,
         snap.db_check.error_count,
@@ -34,7 +40,7 @@ def snapshot_fingerprint(snap: AppFleetSnapshot) -> tuple[object, ...]:
 
 def has_pending_activity(snapshots: list[AppFleetSnapshot]) -> bool:
     """Prüft, ob ein Worker (`Queued`/`Running`) oder ein App-Wakeup aktiv ist."""
-    if any(s.workflow_check.state in _ACTIVE_WORKER_STATES for s in snapshots):
+    if any(_has_active_worker(s) for s in snapshots):
         return True
     feedback = st.session_state.get("overview_feedback")
     if not isinstance(feedback, dict):
@@ -51,6 +57,7 @@ def _refresh_feedback_on_change(
     feedback = dict(raw) if isinstance(raw, dict) else {}
     wake_titles = [str(t) for t in feedback.get("wake_titles", [])]
     worker_titles = [str(t) for t in feedback.get("worker_titles", [])]
+    worker_file = str(feedback.get("worker_file", "") or "") or None
 
     if wake_titles:
         st.session_state["overview_feedback"] = build_wake_feedback(
@@ -64,18 +71,19 @@ def _refresh_feedback_on_change(
     for title in worker_titles:
         if title in by_title:
             snap = by_title[title]
-            is_still_active = snap.workflow_check.state in _ACTIVE_WORKER_STATES
+            target_wf = next(
+                (w for w in snap.effective_workflows if worker_file and w.workflow_file == worker_file),
+                snap.workflow_check,
+            )
+            is_still_active = target_wf.state in _ACTIVE_WORKER_STATES
             st.session_state["overview_feedback"] = build_worker_feedback(
-                snap, pending=is_still_active
+                snap, pending=is_still_active, workflow_file=worker_file
             )
             return
 
     for idx in changed_indices:
         old_s, new_s = old_snapshots[idx], new_snapshots[idx]
-        if (
-            old_s.workflow_check.state in _ACTIVE_WORKER_STATES
-            and new_s.workflow_check.state not in _ACTIVE_WORKER_STATES
-        ):
+        if _has_active_worker(old_s) and not _has_active_worker(new_s):
             st.session_state["overview_feedback"] = build_worker_feedback(new_s, pending=False)
             return
 
@@ -94,7 +102,7 @@ def poll_live_updates(coordinator: FleetCheckCoordinator, *, fast_only: bool) ->
         pending_indices = [
             idx
             for idx, snap in enumerate(current)
-            if snap.workflow_check.state in _ACTIVE_WORKER_STATES
+            if _has_active_worker(snap)
             or snap.spec.title in wake_titles
             or snap.spec.title in worker_titles
         ]

@@ -6,19 +6,41 @@ import re
 from pathlib import Path
 from urllib.parse import urlparse
 
-from src.config.constants import ALLOWED_INSPECTION_TABLES, ALLOWED_URL_SCHEMES
+from src.config.constants import ALLOWED_URL_SCHEMES
 from src.domain.exceptions import ValidationError
 
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64}$")
 _WORKFLOW_FILE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}\.ya?ml$")
+_SQL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_STREAMLIT_USER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+_NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
-def validate_whitelisted_table_name(table_name: str) -> str:
-    """Stellt sicher, dass nur explizit erlaubte Tabellennamen abgefragt werden."""
-    cleaned = (table_name or "").strip().lower()
-    if cleaned not in ALLOWED_INSPECTION_TABLES:
-        raise ValidationError(f"Tabellenname '{table_name}' ist nicht in der Whitelist erlaubt.")
+def validate_sql_identifier(identifier: str) -> str:
+    """Validiert Tabellen- und Spaltennamen strikt gegen SQL-Injection."""
+    cleaned = (identifier or "").strip()
+    if not _SQL_IDENTIFIER_RE.match(cleaned):
+        raise ValidationError(f"Ungültiger SQL-Bezeichner: '{identifier}'.")
     return cleaned
+
+
+def quote_sql_identifier(identifier: str) -> str:
+    """Validiert und umschließt einen SQL-Bezeichner sicher mit doppelten Anführungszeichen."""
+    return f'"{validate_sql_identifier(identifier)}"'
+
+
+def validate_streamlit_username(username: str) -> str:
+    """Validiert einen GitHub-/Streamlit-Cloud-Benutzernamen für Profil-API-Pfade."""
+    cleaned = (username or "").strip()
+    if not _STREAMLIT_USER_RE.match(cleaned):
+        raise ValidationError(f"Ungültiger Streamlit-Cloud-Benutzername: '{username}'.")
+    return cleaned
+
+
+def normalize_app_id(raw_value: str) -> str:
+    """Erzeugt eine deterministische, sichere App-ID im `snake_case`-Format."""
+    slug = _NON_SLUG_RE.sub("_", (raw_value or "").strip().lower()).strip("_")
+    return slug[:64] or "app"
 
 
 def validate_github_repo_slug(repo: str) -> str:
@@ -48,10 +70,12 @@ def sanitize_display_url(url: str) -> str:
     return cleaned
 
 
-def resolve_safe_sqlite_path(base_dir: Path, raw_path: str, allow_workspace_parent: bool = False) -> Path:
+def resolve_safe_sqlite_path(
+    base_dir: Path, raw_path: str, allow_workspace_parent: bool = False
+) -> Path:
     """
     Löst einen SQLite-Dateipfad sicher gegen Path-Traversal auf.
-    Für eigene DBs gilt `base_dir`, für Nachbar-Bots optional `base_dir.parent`.
+    Für eigene DBs gilt `base_dir`, für Nachbar-Apps optional `base_dir.parent`.
     """
     cleaned = (raw_path or "").strip()
     if not cleaned:
@@ -60,5 +84,7 @@ def resolve_safe_sqlite_path(base_dir: Path, raw_path: str, allow_workspace_pare
     anchor = base_dir.parent.resolve() if allow_workspace_parent else base_dir.resolve()
     candidate = (base_dir / cleaned).resolve()
     if not candidate.is_relative_to(anchor):
-        raise ValidationError(f"Sicherheitsverletzung: Pfad '{raw_path}' liegt außerhalb des erlaubten Bereichs.")
+        raise ValidationError(
+            f"Sicherheitsverletzung: Pfad '{raw_path}' liegt außerhalb des erlaubten Bereichs."
+        )
     return candidate

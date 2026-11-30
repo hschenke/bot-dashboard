@@ -7,16 +7,31 @@ from typing import Any
 import streamlit as st
 
 from src.domain.enums import WorkflowRunState
-from src.domain.models import AppFleetSnapshot
+from src.domain.models import AppFleetSnapshot, WorkflowRunSummary
 from src.security.sanitization import sanitize_display_url
 from src.ui.formatters import format_workflow_badge
 
 _ACTIVE_WORKER_STATES = {WorkflowRunState.QUEUED, WorkflowRunState.RUNNING}
 
 
-def format_worker_status_link(snap: AppFleetSnapshot, *, force_queued: bool = False) -> str:
+def _select_workflow(
+    snap: AppFleetSnapshot, workflow_file: str | None = None
+) -> WorkflowRunSummary:
+    if workflow_file:
+        for wf in snap.effective_workflows:
+            if wf.workflow_file == workflow_file:
+                return wf
+    return snap.workflow_check
+
+
+def format_worker_status_link(
+    snap: AppFleetSnapshot,
+    *,
+    force_queued: bool = False,
+    workflow_file: str | None = None,
+) -> str:
     """Erstellt ein kompaktes Status-Badge mit Direktlink zur GitHub Actions Worker-Seite."""
-    wf = snap.workflow_check
+    wf = _select_workflow(snap, workflow_file)
     if force_queued:
         badge = format_workflow_badge(WorkflowRunState.QUEUED)
         raw_url = snap.spec.github_actions_url
@@ -64,17 +79,25 @@ def build_wake_feedback(
     }
 
 
-def build_worker_feedback(snap: AppFleetSnapshot, *, pending: bool) -> dict[str, Any]:
+def build_worker_feedback(
+    snap: AppFleetSnapshot,
+    *,
+    pending: bool,
+    workflow_file: str | None = None,
+) -> dict[str, Any]:
     """Erstellt ein einzelnes kompaktes Feedback-Objekt nach Worker-Start oder -Abschluss."""
-    force_queued = pending and snap.workflow_check.state not in _ACTIVE_WORKER_STATES
-    link = format_worker_status_link(snap, force_queued=force_queued)
-    is_failure = not pending and snap.workflow_check.state == WorkflowRunState.FAILURE
+    wf = _select_workflow(snap, workflow_file)
+    force_queued = pending and wf.state not in _ACTIVE_WORKER_STATES
+    link = format_worker_status_link(snap, force_queued=force_queued, workflow_file=workflow_file)
+    is_failure = not pending and wf.state == WorkflowRunState.FAILURE
     suffix = " · Live-Update aktiv." if pending else "."
+    wf_tag = f" (`{wf.workflow_file}`)" if workflow_file and len(snap.effective_workflows) > 1 else ""
     return {
         "level": "warning" if is_failure else "success",
-        "message": f"{snap.spec.title}: Worker {link}{suffix}",
+        "message": f"{snap.spec.title}: Worker{wf_tag} {link}{suffix}",
         "wake_titles": [],
         "worker_titles": [snap.spec.title] if pending else [],
+        "worker_file": wf.workflow_file if pending else "",
     }
 
 
@@ -102,7 +125,7 @@ def update_single_snapshot_state(idx: int, updated: AppFleetSnapshot) -> None:
 
 
 def render_feedback_banner() -> None:
-    """Zeigt genau ein kompaktes Status-Banner direkt unter dem Header."""
+    """Zeigt genau ein kompaktes Status-Banner direkt unter den Top-Buttons."""
     feedback = st.session_state.get("overview_feedback")
     if not isinstance(feedback, dict) or not feedback.get("message"):
         return

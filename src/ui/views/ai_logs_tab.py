@@ -77,7 +77,7 @@ def render_logs_tab(
     """Rendert das Live-Zugriffsprotokoll aller angeschlossenen Apps und Dashboard-Tests."""
     st.subheader("📜 AI-Brain Zugriffs-Logs")
     st.caption(
-        "Protokolliert automatisch jeden Zugriff über `ai_brain` (Alert-Bot, News-Bot, Research-Bot & Dashboard) "
+        "Protokolliert automatisch jeden Zugriff über `ai_brain` (alle angeschlossenen Apps & Dashboard) "
         "inkl. Herkunft, Umgebung, Methode, Free/Paid-Modus, Latenz & Ergebnis (max. 500 Einträge)."
     )
 
@@ -127,7 +127,7 @@ def render_logs_tab(
     )
     if not filtered:
         st.info(
-            "Noch keine passenden Zugriffs-Logs vorhanden. Sobald Alert-Bot, News-Bot, Research-Bot oder der "
+            "Noch keine passenden Zugriffs-Logs vorhanden. Sobald eine angeschlossene App oder der "
             "Tab **🧪 Check** eine Anfrage über `ai_brain` ausführen, erscheinen alle Details automatisch hier."
         )
         return

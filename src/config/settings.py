@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,13 +17,15 @@ from src.config.constants import (
     DEFAULT_BRAIN_SQLITE_REL_PATH,
     DEFAULT_SQLITE_REL_PATH,
 )
-from src.domain.enums import AppId
 from src.domain.models import ManagedAppSpec
 
 load_dotenv()
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent.parent
+_GIT_GITHUB_REMOTE_RE = re.compile(
+    r"github\.com[:/](?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
 
 
 def _lookup_in_mapping(mapping: Any, key: str) -> str | None:
@@ -61,13 +64,11 @@ def _load_local_secrets_mapping() -> dict[str, Any]:
 
 
 def _read_local_secrets_toml(key: str, local_secrets: dict[str, Any] | None = None) -> str | None:
-    """Liest Schlüssel aus vorberechnetem Secrets-Mapping oder direkt aus .streamlit/secrets.toml."""
     data = local_secrets if local_secrets is not None else _load_local_secrets_mapping()
     return _lookup_in_mapping(data, key) if data else None
 
 
 def _read_streamlit_secret(key: str) -> str | None:
-    """Liest optional einen Schlüssel aus `st.secrets` (flach oder verschachtelt)."""
     try:
         import streamlit as st
 
@@ -96,7 +97,6 @@ def get_secret_or_env(
 
 
 def _load_yaml_defaults(yaml_path: Path | None = None) -> dict[str, Any]:
-    """Lädt deklarative Standardeinstellungen sicher mit `yaml.safe_load`."""
     target = yaml_path or (PROJECT_ROOT / "config" / "settings.yaml")
     if not target.is_file():
         return {}
@@ -122,6 +122,62 @@ def _is_placeholder(val: str) -> bool:
 def _clean_secret(key: str, local_secrets: dict[str, Any] | None = None) -> str:
     raw = get_secret_or_env(key, local_secrets=local_secrets)
     return "" if _is_placeholder(raw) else raw.strip()
+
+
+def _detect_git_origin_repo(project_root: Path = PROJECT_ROOT) -> str:
+    """Liest den eigenen GitHub-Repo-Slug (`owner/repo`) ohne Subprozess aus `.git/config`."""
+    git_cfg = project_root / ".git" / "config"
+    if not git_cfg.is_file():
+        return ""
+    try:
+        in_origin = False
+        for raw_line in git_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if line.startswith("["):
+                in_origin = line.lower() == '[remote "origin"]'
+                continue
+            if in_origin and line.lower().startswith("url"):
+                _, _, value = line.partition("=")
+                match = _GIT_GITHUB_REMOTE_RE.search(value.strip())
+                if match:
+                    return f"{match.group('owner')}/{match.group('repo')}"
+    except OSError:
+        return ""
+    return ""
+
+
+def _parse_excluded_apps(yaml_data: dict[str, Any], local_secrets: dict[str, Any]) -> tuple[str, ...]:
+    raw_yaml = yaml_data.get("excluded_apps", [])
+    items: list[str] = (
+        [str(x).strip() for x in raw_yaml if str(x).strip()] if isinstance(raw_yaml, list) else []
+    )
+    raw_env = get_secret_or_env("EXCLUDED_STREAMLIT_APPS", local_secrets=local_secrets)
+    if raw_env:
+        items.extend(part.strip() for part in raw_env.split(",") if part.strip())
+    return tuple(dict.fromkeys(items))
+
+
+def resolve_env_app_overrides(
+    app_id: str,
+    local_secrets: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Liest optionale App-spezifische ENV/Secret-Werte dynamisch über `<APP_ID>_*`."""
+    prefix = re.sub(r"[^A-Z0-9]+", "_", (app_id or "").strip().upper()).strip("_")
+    if not prefix:
+        return {"turso_url": "", "turso_auth_token": "", "local_sqlite_path": "", "primary_workflow": ""}
+    secrets_map = local_secrets if local_secrets is not None else _load_local_secrets_mapping()
+    turso_url = get_secret_or_env(f"{prefix}_TURSO_URL", local_secrets=secrets_map)
+    turso_key = get_secret_or_env(f"{prefix}_TURSO_KEY", local_secrets=secrets_map)
+    return {
+        "turso_url": "" if _is_placeholder(turso_url) else turso_url.strip(),
+        "turso_auth_token": "" if _is_placeholder(turso_key) else turso_key.strip(),
+        "local_sqlite_path": get_secret_or_env(
+            f"{prefix}_SQLITE_PATH", local_secrets=secrets_map
+        ).strip(),
+        "primary_workflow": get_secret_or_env(
+            f"{prefix}_WORKFLOW", local_secrets=secrets_map
+        ).strip(),
+    }
 
 
 @dataclass(frozen=True)
@@ -159,6 +215,9 @@ class AppSettings:
 
     app_password: str = field(default="", repr=False)
     streamlit_app_url: str = ""
+    streamlit_cloud_user: str = ""
+    dashboard_repo: str = ""
+    excluded_apps: tuple[str, ...] = ()
     default_language: str = "de"
     managed_apps: tuple[ManagedAppSpec, ...] = ()
 
@@ -196,75 +255,35 @@ class AppSettings:
     def has_turso_configured(self) -> bool:
         return not _is_placeholder(self.turso_url) and not _is_placeholder(self.turso_auth_token)
 
-    def get_app_spec(self, app_id: AppId) -> ManagedAppSpec:
+    def get_app_spec(self, app_id: str) -> ManagedAppSpec:
         for spec in self.managed_apps:
             if spec.app_id == app_id:
                 return spec
         raise KeyError(f"Unbekannte App-ID: {app_id}")
 
 
-def _build_app_spec(
-    app_id: AppId,
-    prefix: str,
-    yaml_apps: dict[str, Any],
-    *,
-    local_secrets: dict[str, Any] | None = None,
-) -> ManagedAppSpec:
-    """Erstellt `ManagedAppSpec` aus ENV/Secrets mit YAML-Metadaten als Fallback."""
-    cfg = yaml_apps.get(app_id.value, {}) if isinstance(yaml_apps.get(app_id.value), dict) else {}
-    turso_url = get_secret_or_env(
-        f"{prefix}_TURSO_URL", str(cfg.get("turso_url", "")), local_secrets=local_secrets
-    )
-    turso_key = get_secret_or_env(f"{prefix}_TURSO_KEY", local_secrets=local_secrets)
-    sec_wf = cfg.get("secondary_workflows", [])
-    secondary = (
-        tuple(str(w).strip() for w in sec_wf if str(w).strip())
-        if isinstance(sec_wf, list)
-        else ()
-    )
-    exp_tbl = cfg.get("expected_tables", [])
-    tables = (
-        tuple(str(t).strip() for t in exp_tbl if str(t).strip())
-        if isinstance(exp_tbl, list)
-        else ()
-    )
-
-    return ManagedAppSpec(
-        app_id=app_id,
-        title=str(cfg.get("title", app_id.value)),
-        icon=str(cfg.get("icon", "📦")),
-        description=str(cfg.get("description", "")),
-        streamlit_url=get_secret_or_env(
-            f"{prefix}_URL", str(cfg.get("streamlit_url", "")), local_secrets=local_secrets
-        ).strip(),
-        github_repo=get_secret_or_env(
-            f"{prefix}_REPO", str(cfg.get("github_repo", "")), local_secrets=local_secrets
-        ).strip(),
-        primary_workflow=get_secret_or_env(
-            f"{prefix}_WORKFLOW",
-            str(cfg.get("primary_workflow", "")),
-            local_secrets=local_secrets,
-        ).strip(),
-        secondary_workflows=secondary,
-        turso_url="" if _is_placeholder(turso_url) else turso_url.strip(),
-        turso_auth_token="" if _is_placeholder(turso_key) else turso_key.strip(),
-        local_sqlite_path=get_secret_or_env(
-            f"{prefix}_SQLITE_PATH",
-            str(cfg.get("local_sqlite_path", "")),
-            local_secrets=local_secrets,
-        ).strip(),
-        expected_tables=tables,
-    )
-
-
 def load_app_settings(
     yaml_path: Path | None = None,
     allow_sibling_env_fallback: bool = False,  # noqa: ARG001
 ) -> AppSettings:
-    """Lädt und validiert die Dashboard-Konfiguration ausschließlich aus ENV/Secrets/YAML."""
+    """Lädt und validiert die Dashboard-Konfiguration generisch aus ENV, Secrets & YAML."""
     data = _load_yaml_defaults(yaml_path)
-    apps = data.get("apps", {}) if isinstance(data.get("apps"), dict) else {}
     local_secrets = _load_local_secrets_mapping()
+
+    dashboard_repo = (
+        get_secret_or_env("GITHUB_REPOSITORY", local_secrets=local_secrets).strip()
+        or _detect_git_origin_repo()
+    )
+    repo_owner = dashboard_repo.split("/", 1)[0].strip() if "/" in dashboard_repo else ""
+    cloud_user = (
+        get_secret_or_env(
+            "STREAMLIT_CLOUD_USER",
+            str(data.get("streamlit_cloud_user", "") or "").strip(),
+            local_secrets=local_secrets,
+        ).strip()
+        or get_secret_or_env("GITHUB_REPOSITORY_OWNER", local_secrets=local_secrets).strip()
+        or repo_owner
+    )
 
     return AppSettings(
         gemini_api_key=_clean_secret("GEMINI_API_KEY", local_secrets),
@@ -305,10 +324,8 @@ def load_app_settings(
         ),
         app_password=get_secret_or_env("APP_PASSWORD", local_secrets=local_secrets),
         streamlit_app_url=get_secret_or_env("STREAMLIT_APP_URL", local_secrets=local_secrets),
+        streamlit_cloud_user=cloud_user,
+        dashboard_repo=dashboard_repo,
+        excluded_apps=_parse_excluded_apps(data, local_secrets),
         default_language=str(data.get("default_language", "de")),
-        managed_apps=(
-            _build_app_spec(AppId.NEWS_BOT, "NEWS_BOT", apps, local_secrets=local_secrets),
-            _build_app_spec(AppId.RESEARCH_BOT, "RESEARCH_BOT", apps, local_secrets=local_secrets),
-            _build_app_spec(AppId.ALERT_BOT, "ALERT_BOT", apps, local_secrets=local_secrets),
-        ),
     )

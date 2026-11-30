@@ -1,4 +1,4 @@
-"""Datenbank-Inspektor-Ansicht für die 3 Bot-Datenbanken (Turso Cloud & SQLite)."""
+"""Datenbank-Inspektor-Ansicht für alle angebundenen App-Datenbanken (Turso Cloud & SQLite)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,11 @@ from src.security.sanitization import sanitize_display_url
 from src.storage.repository import SqlDashboardRepository
 from src.ui.formatters import format_health_badge, format_iso_timestamp, render_markdown_table
 from src.ui.views.live_poller import render_live_status_poller
+
+
+def _format_app_label(snap: AppFleetSnapshot) -> str:
+    icon = snap.spec.icon.strip()
+    return f"{icon} {snap.spec.title}" if icon else snap.spec.title
 
 
 def _render_db_issue_breakdown(db: DatabaseHealthSummary) -> None:
@@ -37,7 +42,7 @@ def _render_db_issue_breakdown(db: DatabaseHealthSummary) -> None:
     st.warning("\n\n".join(lines))
 
 
-def _render_single_bot_db_tab(snap: AppFleetSnapshot) -> None:
+def _render_single_app_db_tab(snap: AppFleetSnapshot) -> None:
     db = snap.db_check
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("DB-Status", format_health_badge(db.status))
@@ -88,7 +93,7 @@ def render_db_view(
     coordinator: FleetCheckCoordinator | None = None,
     repository: SqlDashboardRepository | None = None,
 ) -> None:
-    """Rendert den Datenbank-Inspektor über alle überwachten Apps inkl. Fehler-Aufschlüsselung."""
+    """Rendert den Datenbank-Inspektor über alle angebundenen App-Datenbanken."""
     st.header("🗄️ Datenbank-Inspektor (Turso LibSQL & SQLite)")
     st.caption(
         "Live-Einblick in Verbindung, Tabellenbestände, offene App-Daten-Fehler, Latenzen und jüngste Einträge."
@@ -105,9 +110,21 @@ def render_db_view(
         st.session_state["fleet_snapshots"] = refreshed
         st.rerun()
 
+    configured = [s for s in snapshots if s.db_check.is_configured]
+    unconfigured = [s for s in snapshots if not s.db_check.is_configured]
+
+    if not configured:
+        st.info(
+            "Aktuell ist für keine der erkannten Apps eine Datenbank angebunden. "
+            "Setze `<APP_SLUG>_TURSO_URL` und `<APP_SLUG>_TURSO_KEY` in den Secrets, um eine App-DB zu inspizieren."
+        )
+        if coordinator is not None:
+            render_live_status_poller(snapshots, coordinator)
+        return
+
     overview_rows = [
         {
-            "App": f"{s.spec.icon} {s.spec.title}",
+            "App": _format_app_label(s),
             "Backend": s.db_check.backend_label,
             "Verbindung": "🔴 Offline" if s.db_check.status == HealthStatus.OFFLINE else "🟢 Online",
             "Status": format_health_badge(s.db_check.status),
@@ -117,22 +134,22 @@ def render_db_view(
             "Fehler": s.db_check.error_count,
             "Latenz (ms)": s.db_check.latency_ms,
         }
-        for s in snapshots
+        for s in configured
     ]
     render_markdown_table(overview_rows)
+    if unconfigured:
+        names = ", ".join(s.spec.title for s in unconfigured)
+        st.caption(f"Apps ohne angebundene DB: {names} (`<APP_SLUG>_TURSO_URL` / `_KEY`).")
     st.divider()
 
-    if not snapshots:
-        return
-
-    tab_labels = [f"{s.spec.icon} {s.spec.title} DB" for s in snapshots]
+    tab_labels = [f"{_format_app_label(s)} DB" for s in configured]
     try:
         tabs = st.tabs(tab_labels, key="db_view_tabs")
     except TypeError:
         tabs = st.tabs(tab_labels)
-    for idx, snap in enumerate(snapshots):
+    for idx, snap in enumerate(configured):
         with tabs[idx]:
-            _render_single_bot_db_tab(snap)
+            _render_single_app_db_tab(snap)
 
     if coordinator is not None:
         render_live_status_poller(snapshots, coordinator)

@@ -5,8 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from src.config.settings import _lookup_in_mapping, load_app_settings
-from src.domain.enums import AppId, AuthRole
+from src.config.settings import (
+    _lookup_in_mapping,
+    load_app_settings,
+    resolve_env_app_overrides,
+)
+from src.domain.enums import AuthRole
 from src.domain.exceptions import SSRFBlockedError, ValidationError
 from src.security.auth import (
     LoginRateLimiter,
@@ -18,10 +22,13 @@ from src.security.auth import (
 )
 from src.security.device_pop import compute_client_fingerprint
 from src.security.sanitization import (
+    normalize_app_id,
+    quote_sql_identifier,
     resolve_safe_sqlite_path,
     sanitize_display_url,
     validate_github_repo_slug,
-    validate_whitelisted_table_name,
+    validate_sql_identifier,
+    validate_streamlit_username,
     validate_workflow_filename,
 )
 from src.security.ssrf_guard import is_public_ip_address, validate_safe_external_url
@@ -38,10 +45,10 @@ def test_ssrf_guard_blocks_private_and_loopback_ips() -> None:
 
 def test_ssrf_guard_validates_external_url_and_blocks_rebinding() -> None:
     url = validate_safe_external_url(
-        "https://holli-news-bot.streamlit.app/",
+        "https://demo-app.streamlit.app/",
         dns_resolver=lambda host, port: ["34.120.10.20"],
     )
-    assert url == "https://holli-news-bot.streamlit.app/"
+    assert url == "https://demo-app.streamlit.app/"
 
     with pytest.raises(SSRFBlockedError):
         validate_safe_external_url("http://localhost:8501")
@@ -68,9 +75,10 @@ def test_hmac_tokens_and_role_resolution() -> None:
 
     assert verify_admin_token(admin_tok, secret, client_fingerprint=chrome_fp)
     assert not verify_admin_token(admin_tok, secret, client_fingerprint=firefox_fp)
-    assert not verify_admin_token(admin_tok, secret, client_fingerprint=chrome_fp, allow_session_only=False)
+    assert not verify_admin_token(
+        admin_tok, secret, client_fingerprint=chrome_fp, allow_session_only=False
+    )
     assert not verify_admin_token(admin_tok, "wrong", client_fingerprint=chrome_fp)
-    # Legacy v1-Tokens (inkl. geleakter Beispiel-Tokens) werden strikt abgelehnt
     leaked_v1 = "adm:1794570264:bd4dc085291b01b2efb01b613b65a5ac77c03e6b3b7ac477724f5ef833730957"
     assert not verify_admin_token(leaked_v1, secret)
     assert resolve_credential_role(leaked_v1, secret) == AuthRole.GUEST
@@ -122,19 +130,21 @@ def test_device_pop_ecdsa_p256_and_fingerprint() -> None:
     assert not verify_device_pop_signature(spki2, raw_sig, msg)
     assert not verify_device_pop_signature(spki1, raw_sig, "restore:other:0123456789abcdef01234567")
 
-    # Chrome-Minor/Major-Updates bleiben stabil, Browser-/OS-Wechsel erzeugt neues Merkmal
     fp_c131 = compute_client_fingerprint(
-        {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"}, "de-DE"
+        {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"},
+        "de-DE",
     )
     fp_c132 = compute_client_fingerprint(
-        {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/132.0.0.0 Safari/537.36"}, "de-DE"
+        {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/132.0.0.0 Safari/537.36"},
+        "de-DE",
     )
     fp_edge = compute_client_fingerprint(
         {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"},
         "de-DE",
     )
     fp_ios = compute_client_fingerprint(
-        {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Safari/604.1"}, "de-DE"
+        {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Safari/604.1"},
+        "de-DE",
     )
     assert fp_c131 == fp_c132
     assert len({fp_c131, fp_edge, fp_ios, compute_client_fingerprint({}, None)}) == 4
@@ -155,15 +165,23 @@ def test_login_rate_limiter_locks_after_max_attempts() -> None:
 
 
 def test_sanitization_and_path_traversal_protection(tmp_path: Path) -> None:
-    assert validate_whitelisted_table_name("articles") == "articles"
+    assert validate_sql_identifier("video_uploads") == "video_uploads"
+    assert quote_sql_identifier("video_uploads") == '"video_uploads"'
     with pytest.raises(ValidationError):
-        validate_whitelisted_table_name("users; DROP TABLE articles")
+        validate_sql_identifier("users; DROP TABLE articles")
+    with pytest.raises(ValidationError):
+        validate_sql_identifier("123_invalid")
 
-    assert validate_github_repo_slug("hschenke/news-bot") == "hschenke/news-bot"
+    assert validate_streamlit_username("demo-user1") == "demo-user1"
+    with pytest.raises(ValidationError):
+        validate_streamlit_username("../admin")
+
+    assert normalize_app_id("youtube-upload-bot") == "youtube_upload_bot"
+    assert validate_github_repo_slug("owner/sample-app") == "owner/sample-app"
     with pytest.raises(ValidationError):
         validate_github_repo_slug("invalid repo slug")
 
-    assert validate_workflow_filename("check_alerts.yaml") == "check_alerts.yaml"
+    assert validate_workflow_filename("upload_videos.yaml") == "upload_videos.yaml"
     with pytest.raises(ValidationError):
         validate_workflow_filename("../secret.txt")
 
@@ -177,25 +195,34 @@ def test_sanitization_and_path_traversal_protection(tmp_path: Path) -> None:
         resolve_safe_sqlite_path(tmp_path, "../../etc/passwd")
 
 
-def test_load_app_settings_populates_three_managed_apps(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("NEWS_BOT_URL", "https://holli-news-bot.streamlit.app/")
-    monkeypatch.setenv("NEWS_BOT_REPO", "hschenke/news-bot")
+def test_load_app_settings_is_generic_and_resolves_dynamic_app_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMLIT_CLOUD_USER", "demo-owner")
+    monkeypatch.setenv("EXCLUDED_STREAMLIT_APPS", "my-private-tool, legacy-app")
+    monkeypatch.setenv("CUSTOM_APP_TURSO_URL", "libsql://custom-app.turso.io")
+    monkeypatch.setenv("CUSTOM_APP_TURSO_KEY", "tok_abc")
+    monkeypatch.setenv("CUSTOM_APP_WORKFLOW", "sync_data.yaml")
+
     settings = load_app_settings(allow_sibling_env_fallback=False)
-    assert len(settings.managed_apps) == 3
-    ids = [spec.app_id for spec in settings.managed_apps]
-    assert ids == [AppId.NEWS_BOT, AppId.RESEARCH_BOT, AppId.ALERT_BOT]
-    news_spec = settings.get_app_spec(AppId.NEWS_BOT)
-    assert "streamlit.app" in news_spec.streamlit_url
-    assert news_spec.github_repo == "hschenke/news-bot"
+    assert settings.managed_apps == ()
+    assert settings.streamlit_cloud_user == "demo-owner"
+    assert "my-private-tool" in settings.excluded_apps
+    assert "legacy-app" in settings.excluded_apps
+
+    overrides = resolve_env_app_overrides("custom_app", local_secrets={})
+    assert overrides["turso_url"] == "libsql://custom-app.turso.io"
+    assert overrides["turso_auth_token"] == "tok_abc"
+    assert overrides["primary_workflow"] == "sync_data.yaml"
 
 
 def test_secret_mapping_lookup_flatter_and_nested() -> None:
     data = {
-        "NEWS_BOT_URL": "https://flat.example.com",
-        "research_bot": {"url": "https://nested.example.com"},
+        "SAMPLE_APP_TURSO_URL": "libsql://flat.example.com",
+        "other_app": {"turso_url": "libsql://nested.example.com"},
     }
-    assert _lookup_in_mapping(data, "NEWS_BOT_URL") == "https://flat.example.com"
-    assert _lookup_in_mapping(data, "RESEARCH_BOT_URL") == "https://nested.example.com"
+    assert _lookup_in_mapping(data, "SAMPLE_APP_TURSO_URL") == "libsql://flat.example.com"
+    assert _lookup_in_mapping(data, "OTHER_APP_TURSO_URL") == "libsql://nested.example.com"
     assert _lookup_in_mapping(data, "UNKNOWN_KEY") is None
 
 
@@ -211,7 +238,9 @@ def test_30_day_auth_token_and_storage_bridge(monkeypatch: pytest.MonkeyPatch) -
     secret = "test-secret-123"
     session_only_tok = generate_admin_token(secret)
     device_bound_tok = generate_admin_token(secret, device_key_tag="a" * 32)
-    assert verify_admin_token(device_bound_tok, secret, max_age_seconds=AUTH_COOKIE_MAX_AGE_SECONDS)
+    assert verify_admin_token(
+        device_bound_tok, secret, max_age_seconds=AUTH_COOKIE_MAX_AGE_SECONDS
+    )
     assert not auth_storage.is_valid_admin_token_format(session_only_tok)
     assert not auth_storage.is_valid_admin_token_format(f"adm:1794570264:{'b' * 64}")
     assert auth_storage.is_valid_admin_token_format(device_bound_tok)
@@ -232,4 +261,3 @@ def test_30_day_auth_token_and_storage_bridge(monkeypatch: pytest.MonkeyPatch) -
     assert auth_storage.mount_auth_storage_bridge("restore", nonce="n2", challenge="c1") == device_bound_tok
     auth_storage.mount_auth_storage_bridge("clear", nonce="n3")
     assert fake_component.call_args.kwargs["data"]["action"] == "clear"
-

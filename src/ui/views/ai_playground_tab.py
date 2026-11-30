@@ -146,9 +146,9 @@ def _render_snapshot_controls(brain: AIWebsearchBrain, is_admin: bool, ui_state:
                 _set_feedback("error", f"Import fehlgeschlagen: {exc}")
             st.rerun()
     if st.button(
-        "♻️ Standardkatalog (Research-Bot & Alert-Bot) zurücksetzen",
+        "♻️ Standardkatalog zurücksetzen",
         key="ai_reset_defaults_btn",
-        help="Setzt Modelle, Tools, ausgeschlossene Einträge und Tier-Sequenzen auf den Werkskatalog aus Research-Bot & Alert-Bot zurück. Gespeicherte API-Keys im Tresor und Benchmark-Logs bleiben erhalten.",
+        help="Setzt Modelle, Tools, ausgeschlossene Einträge und Tier-Sequenzen auf den Werkskatalog zurück. Gespeicherte API-Keys im Tresor und Benchmark-Logs bleiben erhalten.",
     ):
         brain.reset_defaults()
         invalidate_ai_ui_cache()

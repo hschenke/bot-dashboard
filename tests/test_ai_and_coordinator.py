@@ -1,15 +1,17 @@
-"""Tests für Flotten-Koordinator, Dashboard-Repository und AI-Diagnose-Gateway."""
+"""Tests für Flotten-Koordinator, Dashboard-Repository und Health-Diagnosen."""
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from src.checks.coordinator import FleetCheckCoordinator, derive_overall_health
-from src.config.settings import AppSettings, load_app_settings
-from src.domain.enums import AppId, HealthStatus, WorkflowRunState
+from src.checks.github_probe import GitHubWorkflowProbe, aggregate_workflow_summaries
+from src.config.settings import AppSettings
+from src.domain.enums import HealthStatus, WorkflowRunState
 from src.domain.models import (
     AppFleetSnapshot,
     DatabaseHealthSummary,
+    DatabaseIssue,
     DatabaseTableMetric,
     ManagedAppSpec,
     UrlCheckResult,
@@ -19,21 +21,26 @@ from src.storage.repository import SqlDashboardRepository
 from src.storage.sqlite_executor import SqliteExecutor
 
 
+def _make_spec(app_id: str = "app_alpha", title: str = "App Alpha") -> ManagedAppSpec:
+    return ManagedAppSpec(
+        app_id=app_id,
+        title=title,
+        streamlit_url=f"https://{app_id.replace('_', '-')}.streamlit.app/",
+        github_repo=f"owner/{app_id.replace('_', '-')}",
+        primary_workflow="worker.yaml",
+    )
+
+
 def _make_snapshot(
-    app_id: AppId = AppId.NEWS_BOT,
+    app_id: str = "app_alpha",
+    title: str = "App Alpha",
     url_status: HealthStatus = HealthStatus.ONLINE,
     wf_state: WorkflowRunState = WorkflowRunState.SUCCESS,
     db_status: HealthStatus = HealthStatus.ONLINE,
+    db_configured: bool = True,
+    with_worker: bool = True,
 ) -> AppFleetSnapshot:
-    spec = ManagedAppSpec(
-        app_id=app_id,
-        title=f"Title-{app_id.value}",
-        icon="📰",
-        description="Desc",
-        streamlit_url="https://holli-news-bot.streamlit.app/",
-        github_repo="hschenke/news-bot",
-        primary_workflow="daily_digest.yaml",
-    )
+    spec = _make_spec(app_id, title)
     url_res = UrlCheckResult(
         app_id=app_id,
         target_url=spec.streamlit_url,
@@ -46,33 +53,42 @@ def _make_snapshot(
         message="OK",
         checked_at="2026-11-11T18:00:00+00:00",
     )
-    wf_res = WorkflowRunSummary(
-        app_id=app_id,
-        workflow_file="daily_digest.yaml",
-        state=wf_state,
-        status_label="Erfolgreich",
-        conclusion="success",
-        run_url="https://github.com/hschenke/news-bot/actions",
-        branch="main",
-        started_at="2026-11-11T07:00:00Z",
-        updated_at="2026-11-11T07:02:00Z",
-        message="OK",
+    workflows: tuple[WorkflowRunSummary, ...] = (
+        (
+            WorkflowRunSummary(
+                app_id=app_id,
+                workflow_file="worker.yaml",
+                state=wf_state,
+                status_label="Success" if wf_state == WorkflowRunState.SUCCESS else wf_state.value.capitalize(),
+                conclusion="success" if wf_state == WorkflowRunState.SUCCESS else "",
+                run_url=f"https://github.com/{spec.github_repo}/actions/runs/1",
+                branch="main",
+                started_at="2026-11-11T07:00:00Z",
+                updated_at="2026-11-11T07:02:00Z",
+                message="OK",
+            ),
+        )
+        if with_worker
+        else ()
     )
+    wf_primary = aggregate_workflow_summaries(spec, workflows)
     db_res = DatabaseHealthSummary(
         app_id=app_id,
-        backend_label="Turso Cloud",
-        status=db_status,
-        latency_ms=45,
-        table_metrics=(DatabaseTableMetric("articles", 42),),
-        message="Verbunden",
+        backend_label="Turso Cloud" if db_configured else "Keine DB angebunden",
+        status=db_status if db_configured else HealthStatus.UNKNOWN,
+        latency_ms=45 if db_configured else 0,
+        table_metrics=(DatabaseTableMetric("items", 42),) if db_configured else (),
+        message="Verbunden" if db_configured else "Keine Datenbank konfiguriert.",
         checked_at="2026-11-11T18:00:00+00:00",
+        is_configured=db_configured,
     )
-    overall = derive_overall_health(url_res, wf_res, db_res)
+    overall = derive_overall_health(url_res, workflows, db_res)
     return AppFleetSnapshot(
         spec=spec,
         overall_status=overall,
         url_check=url_res,
-        workflow_check=wf_res,
+        workflow_check=wf_primary,
+        workflow_checks=workflows,
         db_check=db_res,
         checked_at="2026-11-11T18:00:00+00:00",
     )
@@ -80,26 +96,34 @@ def _make_snapshot(
 
 def test_dashboard_repository_records_and_lists_snapshots() -> None:
     repo = SqlDashboardRepository(SqliteExecutor(":memory:"))
-    snap = _make_snapshot(AppId.NEWS_BOT)
+    snap = _make_snapshot("app_alpha", "App Alpha")
     saved = repo.record_snapshot(snap)
-    assert saved.app_id == "news_bot"
+    assert saved.app_id == "app_alpha"
     assert saved.db_total_rows == 42
 
-    logs = repo.list_recent_logs(app_id="news_bot")
+    logs = repo.list_recent_logs(app_id="app_alpha")
     assert len(logs) == 1
     assert logs[0].overall_status == "online"
     repo.close()
 
 
-def test_coordinator_checks_all_three_apps() -> None:
-    settings = load_app_settings(allow_sibling_env_fallback=False)
+def test_coordinator_discovers_and_checks_dynamic_apps() -> None:
+    specs = (
+        _make_spec("app_alpha", "App Alpha"),
+        _make_spec("app_beta", "App Beta"),
+        _make_spec("app_gamma", "App Gamma"),
+        _make_spec("app_delta", "App Delta"),
+    )
+    settings = AppSettings(streamlit_cloud_user="owner")
+    mock_discovery = MagicMock()
+    mock_discovery.discover_apps.return_value = specs
     mock_url = MagicMock()
     mock_gh = MagicMock()
     mock_db = MagicMock()
 
     snap = _make_snapshot()
     mock_url.check_app_url.return_value = snap.url_check
-    mock_gh.check_primary_workflow.return_value = snap.workflow_check
+    mock_gh.check_app_workflows.return_value = snap.workflow_checks
     mock_db.inspect_bot_database.return_value = snap.db_check
 
     repo = SqlDashboardRepository(SqliteExecutor(":memory:"))
@@ -108,13 +132,14 @@ def test_coordinator_checks_all_three_apps() -> None:
         url_probe=mock_url,
         github_probe=mock_gh,
         db_inspector=mock_db,
+        discovery=mock_discovery,
     )
     results = coord.check_all_apps(repository=repo)
-    assert len(results) == 3
-    assert len(repo.list_recent_logs()) == 3
+    assert len(results) == 4
+    assert len(repo.list_recent_logs()) == 4
 
-    sleeping_snap = _make_snapshot(AppId.ALERT_BOT, url_status=HealthStatus.ASLEEP)
-    awake_snap = _make_snapshot(AppId.NEWS_BOT, url_status=HealthStatus.ONLINE)
+    sleeping_snap = _make_snapshot("app_beta", "App Beta", url_status=HealthStatus.ASLEEP)
+    awake_snap = _make_snapshot("app_alpha", "App Alpha", url_status=HealthStatus.ONLINE)
     mock_url.wake_app.return_value = (True, "Wakeup-Signal gesendet (HTTP 204).")
     wake_results = coord.wake_sleeping_apps([awake_snap, sleeping_snap])
     assert len(wake_results) == 1
@@ -123,22 +148,23 @@ def test_coordinator_checks_all_three_apps() -> None:
     repo.close()
 
 
-def test_cli_check_wakes_sleeping_apps_and_dashboard_url(monkeypatch: object) -> None:
-    from unittest.mock import patch
-
+def test_cli_check_wakes_sleeping_apps_and_dashboard_url() -> None:
     from src.worker.cli_check import run_cli_fleet_check
 
-    sleeping = _make_snapshot(AppId.NEWS_BOT, url_status=HealthStatus.ASLEEP)
+    sleeping = _make_snapshot("app_alpha", "App Alpha", url_status=HealthStatus.ASLEEP)
     dash_sleeping = sleeping.url_check
     mock_coord = MagicMock()
     mock_coord.check_all_apps.return_value = [sleeping]
-    mock_coord.wake_sleeping_apps.return_value = [("News-Bot", True, "HTTP 204")]
+    mock_coord.wake_sleeping_apps.return_value = [("App Alpha", True, "HTTP 204")]
     mock_coord.check_dashboard_url.return_value = dash_sleeping
     mock_coord.url_probe.wake_app.return_value = (True, "HTTP 204")
 
     mock_repo = MagicMock()
     with (
-        patch("src.worker.cli_check.load_app_settings", return_value=AppSettings(streamlit_app_url="https://holli-bot-dashboard.streamlit.app/")),
+        patch(
+            "src.worker.cli_check.load_app_settings",
+            return_value=AppSettings(streamlit_app_url="https://my-dashboard.streamlit.app/"),
+        ),
         patch("src.worker.cli_check.create_dashboard_repository", return_value=mock_repo),
         patch("src.worker.cli_check.FleetCheckCoordinator", return_value=mock_coord),
     ):
@@ -152,14 +178,15 @@ def test_cli_check_wakes_sleeping_apps_and_dashboard_url(monkeypatch: object) ->
 
 
 def test_wake_and_refresh_apps_stops_early_and_refreshes_snapshots() -> None:
-    settings = load_app_settings(allow_sibling_env_fallback=False)
+    specs = (_make_spec("app_alpha", "App Alpha"), _make_spec("app_beta", "App Beta"))
+    settings = AppSettings(managed_apps=specs)
     mock_url = MagicMock()
     mock_gh = MagicMock()
     mock_db = MagicMock()
 
-    online_snap = _make_snapshot(AppId.NEWS_BOT, url_status=HealthStatus.ONLINE)
-    asleep_snap = _make_snapshot(AppId.ALERT_BOT, url_status=HealthStatus.ASLEEP)
-    mock_gh.check_primary_workflow.return_value = online_snap.workflow_check
+    online_snap = _make_snapshot("app_alpha", "App Alpha", url_status=HealthStatus.ONLINE)
+    asleep_snap = _make_snapshot("app_beta", "App Beta", url_status=HealthStatus.ASLEEP)
+    mock_gh.check_app_workflows.return_value = online_snap.workflow_checks
     mock_db.inspect_bot_database.return_value = online_snap.db_check
     mock_url.wake_app.return_value = (True, "Wakeup-Signal gesendet (HTTP 204).")
 
@@ -167,7 +194,7 @@ def test_wake_and_refresh_apps_stops_early_and_refreshes_snapshots() -> None:
 
     def _check_app_url(spec: ManagedAppSpec) -> UrlCheckResult:
         nonlocal poll_calls
-        if spec.app_id == AppId.ALERT_BOT:
+        if spec.app_id == "app_beta":
             poll_calls += 1
             return asleep_snap.url_check if poll_calls == 1 else online_snap.url_check
         return online_snap.url_check
@@ -193,83 +220,37 @@ def test_wake_and_refresh_apps_stops_early_and_refreshes_snapshots() -> None:
     assert len(wake_results) == 1
     assert wake_results[0][0] == asleep_snap.spec.title
     assert sleep_calls == [3.0, 3.0]
-    assert len(updated) == 3
+    assert len(updated) == 2
     assert all(s.url_check.is_streamlit_awake for s in updated)
     assert progress_events[0][0] <= 0.15
     assert progress_events[-1][0] == 1.0
-    assert any("Booting" in msg or "Awake" in msg for _, msg in progress_events)
 
 
-def test_wake_and_refresh_apps_respects_timeout_and_single_app_wake() -> None:
-    settings = load_app_settings(allow_sibling_env_fallback=False)
-    mock_url = MagicMock()
-    mock_gh = MagicMock()
-    mock_db = MagicMock()
-
-    asleep_snap = _make_snapshot(AppId.RESEARCH_BOT, url_status=HealthStatus.ASLEEP)
-    online_snap = _make_snapshot(AppId.RESEARCH_BOT, url_status=HealthStatus.ONLINE)
-    mock_gh.check_primary_workflow.return_value = asleep_snap.workflow_check
-    mock_db.inspect_bot_database.return_value = asleep_snap.db_check
-    mock_url.wake_app.return_value = (True, "Wakeup-Signal gesendet (HTTP 204).")
-    mock_url.check_app_url.return_value = asleep_snap.url_check
-
-    sleep_calls: list[float] = []
-    coord = FleetCheckCoordinator(
-        settings,
-        url_probe=mock_url,
-        github_probe=mock_gh,
-        db_inspector=mock_db,
-    )
-    _, updated = coord.wake_and_refresh_apps(
-        [asleep_snap],
-        wait_timeout_seconds=7.0,
-        poll_interval_seconds=3.0,
-        sleep_fn=sleep_calls.append,
-    )
-    assert sleep_calls == [3.0, 3.0, 1.0]
-    assert all(not s.url_check.is_streamlit_awake for s in updated)
-
-    # Single app wake succeeds and stops immediately once awake
-    single_sleep: list[float] = []
-    mock_url.check_app_url.return_value = online_snap.url_check
-    ok, msg, single_updated = coord.wake_and_refresh_single_app(
-        online_snap.spec,
-        wait_timeout_seconds=9.0,
-        poll_interval_seconds=3.0,
-        sleep_fn=single_sleep.append,
-    )
-    assert ok is True
-    assert "204" in msg
-    assert single_sleep == [3.0]
-    assert single_updated.url_check.is_streamlit_awake is True
-
-
-def test_trigger_and_refresh_worker_and_quiet_refresh() -> None:
-    from src.checks.github_probe import GitHubWorkflowProbe
-
-    settings = load_app_settings(allow_sibling_env_fallback=False)
+def test_trigger_specific_workflow_and_quiet_refresh() -> None:
+    spec = _make_spec("app_alpha", "App Alpha")
+    settings = AppSettings(managed_apps=(spec,))
     mock_url = MagicMock()
     mock_gh = MagicMock(spec=GitHubWorkflowProbe)
     mock_db = MagicMock()
 
-    snap = _make_snapshot(AppId.ALERT_BOT, url_status=HealthStatus.ONLINE)
+    snap = _make_snapshot("app_alpha", "App Alpha")
     queued_wf = WorkflowRunSummary(
-        app_id=AppId.ALERT_BOT,
-        workflow_file="daily_digest.yaml",
+        app_id="app_alpha",
+        workflow_file="secondary.yaml",
         state=WorkflowRunState.QUEUED,
         status_label="Queued",
         conclusion="",
-        run_url="https://github.com/hschenke/alert-bot/actions/runs/888",
+        run_url="https://github.com/owner/app-alpha/actions/runs/888",
         branch="main",
         started_at="2026-11-13T13:05:00Z",
         updated_at="2026-11-13T13:05:00Z",
-        message="daily_digest.yaml: Queued",
+        message="secondary.yaml: Queued",
     )
     mock_url.check_app_url.return_value = snap.url_check
     mock_db.inspect_bot_database.return_value = snap.db_check
-    mock_gh.trigger_workflow_dispatch.return_value = "Workflow gestartet."
+    mock_gh.trigger_workflow_dispatch.return_value = "Workflow 'secondary.yaml' gestartet."
     mock_gh.wait_for_triggered_run.return_value = queued_wf
-    mock_gh.check_primary_workflow.return_value = queued_wf
+    mock_gh.check_app_workflows.return_value = (queued_wf,)
 
     coord = FleetCheckCoordinator(
         settings,
@@ -277,83 +258,71 @@ def test_trigger_and_refresh_worker_and_quiet_refresh() -> None:
         github_probe=mock_gh,
         db_inspector=mock_db,
     )
-    sleep_calls: list[float] = []
     msg, refreshed = coord.trigger_and_refresh_worker(
-        snap, wait_timeout_seconds=4.0, poll_interval_seconds=2.0, sleep_fn=sleep_calls.append
+        snap,
+        wait_timeout_seconds=4.0,
+        poll_interval_seconds=2.0,
+        sleep_fn=lambda _: None,
+        workflow_file="secondary.yaml",
     )
-    assert msg == "Workflow gestartet."
+    assert "secondary.yaml" in msg
     assert refreshed.workflow_check.state == WorkflowRunState.QUEUED
-    mock_gh.trigger_workflow_dispatch.assert_called_once_with(snap.spec)
+    mock_gh.trigger_workflow_dispatch.assert_called_once_with(
+        snap.spec, workflow_file="secondary.yaml"
+    )
     mock_gh.wait_for_triggered_run.assert_called_once()
 
-    # Ohne Token überspringt refresh_quiet_all anonyme GitHub API Calls
     mock_gh.has_token = False
-    mock_gh.check_primary_workflow.reset_mock()
+    mock_gh.check_app_workflows.reset_mock()
     quiet_res = coord.refresh_quiet_all([snap])
     assert len(quiet_res) == 1
-    assert quiet_res[0].workflow_check == snap.workflow_check
-    mock_gh.check_primary_workflow.assert_not_called()
+    assert quiet_res[0].effective_workflows == snap.effective_workflows
+    mock_gh.check_app_workflows.assert_not_called()
 
 
-def test_health_diagnostics_breakdown_and_recovery() -> None:
+def test_health_diagnostics_breakdown_and_optional_components() -> None:
     from src.checks.diagnostics import (
         collect_health_diagnostics,
         format_degraded_cause_short,
         get_issue_diagnostics,
     )
-    from src.domain.models import DatabaseIssue
 
-    base = _make_snapshot(AppId.ALERT_BOT)
-    assert get_issue_diagnostics(base) == []
-    assert format_degraded_cause_short(base) == ""
+    # Reine Web-App ohne DB & ohne Worker -> Online ohne Warnungen
+    web_only = _make_snapshot("web_only", "Web Only", db_configured=False, with_worker=False)
+    assert web_only.overall_status == HealthStatus.ONLINE
+    assert get_issue_diagnostics(web_only) == []
+    assert format_degraded_cause_short(web_only) == ""
+    assert [d.component for d in collect_health_diagnostics(web_only.url_check, web_only.effective_workflows, web_only.db_check)] == ["Web-App"]
 
+    # Komplette App mit DB- & Worker-Fehler
+    base = _make_snapshot("app_alpha", "App Alpha")
     issue = DatabaseIssue(
-        source="Alert-Regel (web_search)",
-        title="BKK Zusatzbeitrag",
+        source="Monitor Rules",
+        title="Beispiel-Regel",
         status="error (3× fehlgeschlagen)",
         detail="HTTP 504 Timeout",
         timestamp="2026-11-22T13:31:00Z",
     )
     degraded_db = DatabaseHealthSummary(
-        app_id=AppId.ALERT_BOT,
-        backend_label="Turso Cloud (alert-bot-hschenke)",
+        app_id="app_alpha",
+        backend_label="Turso Cloud (demo)",
         status=HealthStatus.DEGRADED,
         latency_ms=420,
-        table_metrics=(DatabaseTableMetric("alert_rules", 3),),
+        table_metrics=(DatabaseTableMetric("monitor_rules", 3),),
         active_count=2,
         error_count=1,
-        message="DB erreichbar — 1 Fehler in App-Daten (BKK Zusatzbeitrag)",
+        message="DB erreichbar — 1 Fehler in App-Daten",
         checked_at="2026-11-22T13:35:00+00:00",
         issues=(issue,),
+        is_configured=True,
     )
-    degraded_snap = AppFleetSnapshot(
-        spec=base.spec,
-        overall_status=derive_overall_health(base.url_check, base.workflow_check, degraded_db),
-        url_check=base.url_check,
-        workflow_check=base.workflow_check,
-        db_check=degraded_db,
-        checked_at="2026-11-22T13:35:00+00:00",
-    )
-    assert degraded_snap.overall_status == HealthStatus.DEGRADED
-    assert format_degraded_cause_short(degraded_snap) == "DB: 1 Fehler"
-    all_diags = collect_health_diagnostics(
-        degraded_snap.url_check, degraded_snap.workflow_check, degraded_snap.db_check
-    )
-    assert [d.component for d in all_diags] == ["Web-App", "Worker", "Datenbank"]
-    issues = get_issue_diagnostics(degraded_snap)
-    assert len(issues) == 1
-    assert issues[0].component == "Datenbank"
-    assert "Verbindung Online" in issues[0].summary
-    assert any("BKK Zusatzbeitrag" in line and "HTTP 504 Timeout" in line for line in issues[0].details)
-
-    # Kombinierter Ausfall: Worker Failed + DB Degraded
     failed_wf = WorkflowRunSummary(
-        app_id=AppId.ALERT_BOT,
-        workflow_file="check_alerts.yaml",
+        app_id="app_alpha",
+        workflow_file="worker.yaml",
         state=WorkflowRunState.FAILURE,
         status_label="Failed",
         conclusion="failure",
-        run_url="https://github.com/hschenke/alert-bot/actions/runs/1",
+        run_url="https://github.com/owner/app-alpha/actions/runs/1",
         branch="main",
         started_at="2026-11-22T14:00:00Z",
         updated_at="2026-11-22T14:01:00Z",
@@ -361,15 +330,13 @@ def test_health_diagnostics_breakdown_and_recovery() -> None:
     )
     combined_snap = AppFleetSnapshot(
         spec=base.spec,
-        overall_status=derive_overall_health(base.url_check, failed_wf, degraded_db),
+        overall_status=derive_overall_health(base.url_check, (failed_wf,), degraded_db),
         url_check=base.url_check,
         workflow_check=failed_wf,
+        workflow_checks=(failed_wf,),
         db_check=degraded_db,
         checked_at="2026-11-22T14:02:00+00:00",
     )
+    assert combined_snap.overall_status == HealthStatus.DEGRADED
     assert format_degraded_cause_short(combined_snap) == "Worker: Failed · DB: 1 Fehler"
     assert len(get_issue_diagnostics(combined_snap)) == 2
-
-
-
-

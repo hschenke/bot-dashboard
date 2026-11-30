@@ -4,29 +4,32 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from src.domain.enums import AppId, HealthStatus, WorkflowRunState
+from src.domain.enums import HealthStatus, WorkflowRunState
 
 
 @dataclass(frozen=True)
 class ManagedAppSpec:
-    """Deklarative Definition und Verbindungsdaten einer überwachten Streamlit-App."""
+    """Dynamische Definition und optionale Verbindungsdaten einer überwachten Streamlit-App."""
 
-    app_id: AppId
+    app_id: str
     title: str
-    icon: str
-    description: str
     streamlit_url: str
-    github_repo: str
-    primary_workflow: str
+    github_repo: str = ""
+    primary_workflow: str = ""
     secondary_workflows: tuple[str, ...] = ()
     turso_url: str = ""
     turso_auth_token: str = field(default="", repr=False)
     local_sqlite_path: str = ""
-    expected_tables: tuple[str, ...] = ()
+    description: str = ""
+    icon: str = ""
 
     @property
     def has_turso_credentials(self) -> bool:
         return bool(self.turso_url.strip() and self.turso_auth_token.strip())
+
+    @property
+    def has_database_configured(self) -> bool:
+        return self.has_turso_credentials or bool(self.local_sqlite_path.strip())
 
     @property
     def github_repo_url(self) -> str:
@@ -43,7 +46,7 @@ class ManagedAppSpec:
 class UrlCheckResult:
     """Ergebnis eines HTTP- & Streamlit-Health-Checks für eine Web-App."""
 
-    app_id: AppId | str
+    app_id: str
     target_url: str
     health_endpoint_url: str
     status: HealthStatus
@@ -57,9 +60,9 @@ class UrlCheckResult:
 
 @dataclass(frozen=True)
 class WorkflowRunSummary:
-    """Zusammenfassung des jüngsten GitHub Actions Laufs eines Bots."""
+    """Zusammenfassung des jüngsten GitHub Actions Laufs eines Workflows."""
 
-    app_id: AppId
+    app_id: str
     workflow_file: str
     state: WorkflowRunState
     status_label: str
@@ -69,11 +72,12 @@ class WorkflowRunSummary:
     started_at: str
     updated_at: str
     message: str
+    workflow_name: str = ""
 
 
 @dataclass(frozen=True)
 class DatabaseTableMetric:
-    """Tabellenname und Zeilenanzahl einer einzelnen Bot-Datenbanktabelle."""
+    """Tabellenname und Zeilenanzahl einer einzelnen App-Datenbanktabelle."""
 
     table_name: str
     row_count: int
@@ -81,7 +85,7 @@ class DatabaseTableMetric:
 
 @dataclass(frozen=True)
 class DatabaseRecentItem:
-    """Kompakter Vorschaueintrag aus einer Bot-Datenbank (Artikel, Job, Regel oder Event)."""
+    """Kompakter Vorschaueintrag aus einer App-Datenbank."""
 
     category: str
     title: str
@@ -93,7 +97,7 @@ class DatabaseRecentItem:
 
 @dataclass(frozen=True)
 class DatabaseIssue:
-    """Konkreter Befund oder Fehler innerhalb einer inspizierten Bot-Datenbank."""
+    """Konkreter Befund oder Fehler innerhalb einer inspizierten App-Datenbank."""
 
     source: str
     title: str
@@ -115,9 +119,9 @@ class HealthDiagnostic:
 
 @dataclass(frozen=True)
 class DatabaseHealthSummary:
-    """Ergebnis der Datenbank-Inspektion (Turso Cloud oder lokales SQLite) eines Bots."""
+    """Ergebnis der Datenbank-Inspektion (Turso Cloud oder lokales SQLite) einer App."""
 
-    app_id: AppId
+    app_id: str
     backend_label: str
     status: HealthStatus
     latency_ms: int
@@ -129,6 +133,7 @@ class DatabaseHealthSummary:
     message: str = ""
     checked_at: str = ""
     issues: tuple[DatabaseIssue, ...] = ()
+    is_configured: bool = True
 
     @property
     def total_rows(self) -> int:
@@ -145,6 +150,16 @@ class AppFleetSnapshot:
     workflow_check: WorkflowRunSummary
     db_check: DatabaseHealthSummary
     checked_at: str
+    workflow_checks: tuple[WorkflowRunSummary, ...] = ()
+
+    @property
+    def effective_workflows(self) -> tuple[WorkflowRunSummary, ...]:
+        """Liefert alle erkannten Non-CI-Workflows der App (leer, falls kein Worker existiert)."""
+        if self.workflow_checks:
+            return self.workflow_checks
+        if self.workflow_check.workflow_file.strip():
+            return (self.workflow_check,)
+        return ()
 
 
 @dataclass(frozen=True)

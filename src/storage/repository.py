@@ -75,7 +75,7 @@ class SqlDashboardRepository:
         """Speichert einen neuen Prüflauf für eine überwachte App."""
         entry = FleetCheckLog(
             id=uuid.uuid4().hex[:12],
-            app_id=snapshot.spec.app_id.value,
+            app_id=str(snapshot.spec.app_id),
             overall_status=snapshot.overall_status.value,
             url_status=snapshot.url_check.status.value,
             url_latency_ms=snapshot.url_check.latency_ms,

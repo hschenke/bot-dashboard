@@ -41,6 +41,9 @@ def _ensure_initial_snapshots(
             st.session_state["fleet_snapshots"] = coordinator.check_all_apps(
                 repository=get_repository()
             )
+            st.session_state["fleet_discovery_error"] = getattr(
+                coordinator, "last_discovery_error", ""
+            )
     snapshots = list(st.session_state["fleet_snapshots"])
     pending_persist = st.session_state.pop("_persist_snapshot_indices", None)
     if pending_persist:

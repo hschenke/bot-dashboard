@@ -28,19 +28,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-worker.txt
 
-      - name: Flotten-Checks & Wakeup für alle Apps + Dashboard ausführen
+      - name: Dynamische App-Checks & Wakeup für alle Streamlit-Apps + Dashboard ausführen
         env:
           GITHUB_TOKEN: ${{ secrets.GH_FLEET_TOKEN }}
           TURSO_URL: ${{ secrets.TURSO_URL }}
           TURSO_KEY: ${{ secrets.TURSO_KEY }}
           STREAMLIT_APP_URL: ${{ secrets.STREAMLIT_APP_URL }}
-          NEWS_BOT_URL: ${{ secrets.NEWS_BOT_URL }}
-          NEWS_BOT_TURSO_URL: ${{ secrets.NEWS_BOT_TURSO_URL }}
-          NEWS_BOT_TURSO_KEY: ${{ secrets.NEWS_BOT_TURSO_KEY }}
-          RESEARCH_BOT_URL: ${{ secrets.RESEARCH_BOT_URL }}
-          RESEARCH_BOT_TURSO_URL: ${{ secrets.RESEARCH_BOT_TURSO_URL }}
-          RESEARCH_BOT_TURSO_KEY: ${{ secrets.RESEARCH_BOT_TURSO_KEY }}
-          ALERT_BOT_URL: ${{ secrets.ALERT_BOT_URL }}
-          ALERT_BOT_TURSO_URL: ${{ secrets.ALERT_BOT_TURSO_URL }}
-          ALERT_BOT_TURSO_KEY: ${{ secrets.ALERT_BOT_TURSO_KEY }}
+          STREAMLIT_CLOUD_USER: ${{ secrets.STREAMLIT_CLOUD_USER || github.repository_owner }}
         run: python -m src.worker.cli_check --wake

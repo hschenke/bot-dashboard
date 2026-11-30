@@ -41,7 +41,7 @@ def run_check_all_action(
     coordinator: FleetCheckCoordinator,
     repository: SqlDashboardRepository,
 ) -> None:
-    """Prüft alle Apps im Task-Overlay (gibt Hintergrund bei Abschluss oder Fehler garantiert frei)."""
+    """Liest Apps neu aus und prüft sie im Task-Overlay (gibt Hintergrund garantiert frei)."""
     try:
         snapshots = cast(
             list[AppFleetSnapshot],
@@ -53,6 +53,7 @@ def run_check_all_action(
             ),
         )
         st.session_state["fleet_snapshots"] = snapshots
+        st.session_state["fleet_discovery_error"] = getattr(coordinator, "last_discovery_error", "")
         st.session_state.pop("overview_feedback", None)
     except Exception as exc:  # noqa: BLE001
         st.session_state["overview_feedback"] = {
@@ -69,7 +70,7 @@ def run_wake_all_action(
     coordinator: FleetCheckCoordinator,
     repository: SqlDashboardRepository,
 ) -> None:
-    """Weckt schlafende Apps im Task-Overlay bis alle wach sind (oder Fehler/Timeout den Hintergrund freigibt)."""
+    """Weckt schlafende Apps im Task-Overlay bis alle wach sind (mit Sicherheits-Timeout)."""
     sleeping = [
         s.spec.title
         for s in snapshots
@@ -122,19 +123,35 @@ def run_worker_trigger_action(
     idx: int,
     coordinator: FleetCheckCoordinator,
     repository: SqlDashboardRepository,
+    *,
+    workflow_file: str | None = None,
 ) -> None:
-    """Startet den GitHub Actions Worker, holt den neuen Run-Status und aktiviert Live-Polling."""
+    """Startet den gewählten GitHub Actions Worker, holt den neuen Run-Status und aktiviert Polling."""
     try:
         with st.spinner(f"Starting Worker for {snap.spec.title}..."):
-            _, updated = coordinator.trigger_and_refresh_worker(snap, repository=repository)
+            _, updated = coordinator.trigger_and_refresh_worker(
+                snap, repository=repository, workflow_file=workflow_file
+            )
         update_single_snapshot_state(idx, updated)
-        wf = updated.workflow_check
-        is_new_run = wf.run_url != snap.workflow_check.run_url or wf.started_at != snap.workflow_check.started_at
-        pending = wf.state in _ACTIVE_WORKER_STATES or not is_new_run
-        st.session_state["overview_feedback"] = build_worker_feedback(updated, pending=pending)
+        prev_wf = next(
+            (w for w in snap.effective_workflows if workflow_file and w.workflow_file == workflow_file),
+            snap.workflow_check,
+        )
+        new_wf = next(
+            (w for w in updated.effective_workflows if workflow_file and w.workflow_file == workflow_file),
+            updated.workflow_check,
+        )
+        is_new_run = new_wf.run_url != prev_wf.run_url or new_wf.started_at != prev_wf.started_at
+        pending = new_wf.state in _ACTIVE_WORKER_STATES or not is_new_run
+        st.session_state["overview_feedback"] = build_worker_feedback(
+            updated, pending=pending, workflow_file=workflow_file
+        )
     except ProbeError as exc:
         st.session_state["overview_feedback"] = {
-            "level": "error", "message": f"{snap.spec.title}: {exc}", "wake_titles": [], "worker_titles": [],
+            "level": "error",
+            "message": f"{snap.spec.title}: {exc}",
+            "wake_titles": [],
+            "worker_titles": [],
         }
     st.rerun()
 
@@ -145,6 +162,8 @@ def run_card_action(
     idx: int,
     coordinator: FleetCheckCoordinator,
     repository: SqlDashboardRepository,
+    *,
+    workflow_file: str | None = None,
 ) -> None:
     """Führt Karten-Aktionen außerhalb der Button-Spalten aus, um Verschiebungen zu vermeiden."""
     if action == "check_single":
@@ -153,6 +172,8 @@ def run_card_action(
         update_single_snapshot_state(idx, updated)
         st.rerun()
     elif action == "trigger_worker":
-        run_worker_trigger_action(snap, idx, coordinator, repository)
+        run_worker_trigger_action(
+            snap, idx, coordinator, repository, workflow_file=workflow_file
+        )
     elif action == "wake_single":
         run_wake_single_action(snap, idx, coordinator, repository)

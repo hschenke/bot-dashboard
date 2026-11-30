@@ -43,7 +43,7 @@ def _check_and_wake_dashboard(coordinator: FleetCheckCoordinator, wake_sleeping:
 
 
 def run_cli_fleet_check(wake_sleeping: bool = False) -> int:
-    """Prüft alle konfigurierten Apps + Dashboard-URL und weckt schlafende Apps optional auf."""
+    """Prüft alle dynamisch erkannten Streamlit-Apps + Dashboard-URL und weckt schlafende Apps auf."""
     settings = load_app_settings()
     repository = create_dashboard_repository(settings)
     coordinator = FleetCheckCoordinator(settings)
@@ -53,24 +53,31 @@ def run_cli_fleet_check(wake_sleeping: bool = False) -> int:
         configured_urls = sum(1 for snap in snapshots if snap.spec.streamlit_url.strip())
         if configured_urls == 0:
             logger.warning(
-                "Keine überwachten App-URLs konfiguriert! "
-                "Bitte GitHub Actions Secrets (NEWS_BOT_URL, RESEARCH_BOT_URL, ALERT_BOT_URL, STREAMLIT_APP_URL) setzen."
+                "Keine überwachten Apps auf share.streamlit.io gefunden! "
+                "Bitte STREAMLIT_CLOUD_USER (oder GITHUB_REPOSITORY_OWNER) und STREAMLIT_APP_URL prüfen."
             )
 
         for snap in snapshots:
             cause = format_degraded_cause_short(snap)
             cause_suffix = f" | Ursache={cause}" if cause else ""
+            wf_txt = (
+                snap.workflow_check.state.value if snap.effective_workflows else "none"
+            )
+            db_txt = (
+                f"{snap.db_check.status.value} ({snap.db_check.total_rows} Zeilen)"
+                if snap.db_check.is_configured
+                else "none"
+            )
             logger.info(
-                "%s (%s): Gesamt=%s | URL=%s (awake=%s, %d ms) | Worker=%s | DB=%s (%d Zeilen)%s",
+                "%s (%s): Gesamt=%s | URL=%s (awake=%s, %d ms) | Worker=%s | DB=%s%s",
                 snap.spec.title,
-                snap.spec.app_id.value,
+                snap.spec.app_id,
                 snap.overall_status.value,
                 snap.url_check.status.value,
                 snap.url_check.is_streamlit_awake,
                 snap.url_check.latency_ms,
-                snap.workflow_check.state.value,
-                snap.db_check.status.value,
-                snap.db_check.total_rows,
+                wf_txt,
+                db_txt,
                 cause_suffix,
             )
 

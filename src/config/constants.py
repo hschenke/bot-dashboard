@@ -10,7 +10,10 @@ HTTP_TIMEOUT_TUPLE: tuple[float, float] = (
     HTTP_READ_TIMEOUT_SECONDS,
 )
 MAX_HTTP_REDIRECTS: int = 5
-MAX_RESPONSE_BYTES: int = 512 * 1024  # 512 KB reichen für Health- & Startseiten-Checks
+MAX_RESPONSE_BYTES: int = 512 * 1024  # 512 KB reichen für Health- & Profil-Checks
+
+# Streamlit Community Cloud Discovery
+STREAMLIT_PROFILE_API_BASE: str = "https://share.streamlit.io/api/v2/profiles"
 
 # Turso & Datenbank-Grenzwerte
 TURSO_HTTP_TIMEOUT_SECONDS: float = 10.0
@@ -18,32 +21,31 @@ TURSO_BATCH_SIZE: int = 20
 DEFAULT_HTTP_RETRIES: int = 2
 RETRY_BACKOFF_BASE_SECONDS: float = 0.6
 SQLITE_TIMEOUT_SECONDS: float = 10.0
+MAX_INSPECTED_TABLES_PER_DB: int = 40
+MAX_SAMPLED_TABLES_PER_DB: int = 8
 
-# GitHub API Grenzwerte
+# GitHub API Grenzwerte & CI-Ausschlussliste
 GITHUB_API_TIMEOUT_SECONDS: float = 10.0
+CI_WORKFLOW_FILENAMES: frozenset[str] = frozenset(
+    {
+        "ci.yaml",
+        "ci.yml",
+        "test.yaml",
+        "test.yml",
+        "tests.yaml",
+        "tests.yml",
+        "lint.yaml",
+        "lint.yml",
+        "codeql.yaml",
+        "codeql.yml",
+        "dependabot.yaml",
+        "dependabot.yml",
+    }
+)
 
 # SSRF-Whitelist
 ALLOWED_URL_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 ALLOWED_HTTP_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
-
-# Whitelist erlaubter Tabellennamen für dynamische Zählabfragen (SQL-Injection-Schutz)
-ALLOWED_INSPECTION_TABLES: frozenset[str] = frozenset(
-    {
-        "articles",
-        "archived_articles",
-        "briefings",
-        "offline_articles",
-        "settings_backups",
-        "metadata",
-        "research_jobs",
-        "research_reports",
-        "app_domain_config",
-        "alert_rules",
-        "alert_events",
-        "alert_check_logs",
-        "alert_seen_items",
-    }
-)
 
 # Persistenz & Grenzwerte
 DEFAULT_SQLITE_REL_PATH: str = "data/bot_dashboard.db"

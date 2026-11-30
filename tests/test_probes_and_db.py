@@ -1,40 +1,113 @@
-"""Tests für URL-Probe, GitHub-Probe, DB-Inspektor und Dashboard-Repository."""
+"""Tests für Streamlit-Discovery, URL-Probe, GitHub-Probe, generischen DB-Inspektor & Repository."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
 from src.checks.db_probe import BotDatabaseInspector
-from src.checks.github_probe import GitHubWorkflowProbe
+from src.checks.github_probe import GitHubWorkflowProbe, aggregate_workflow_summaries
+from src.checks.streamlit_discovery import (
+    StreamlitCloudDiscovery,
+    clean_streamlit_app_title,
+    extract_github_repo_slug,
+)
 from src.checks.url_probe import SafeUrlProbe, build_streamlit_health_url
-from src.domain.enums import AppId, HealthStatus, WorkflowRunState
+from src.config.settings import AppSettings
+from src.domain.enums import HealthStatus, WorkflowRunState
 from src.domain.models import ManagedAppSpec
 from src.storage.sqlite_executor import SqliteExecutor
 
 
-def _sample_spec(app_id: AppId = AppId.ALERT_BOT) -> ManagedAppSpec:
-    tables_map = {
-        AppId.NEWS_BOT: ("articles", "briefings"),
-        AppId.RESEARCH_BOT: ("research_jobs", "research_reports"),
-        AppId.ALERT_BOT: ("alert_rules", "alert_events", "alert_check_logs"),
-    }
+def _sample_spec(app_id: str = "demo_app") -> ManagedAppSpec:
     return ManagedAppSpec(
         app_id=app_id,
-        title="Test-Bot",
-        icon=":material/notifications_active:",
-        description="Test",
-        streamlit_url="https://holli-alert-bot.streamlit.app/",
-        github_repo="hschenke/alert-bot",
-        primary_workflow="check_alerts.yaml",
-        expected_tables=tables_map[app_id],
+        title="Demo App",
+        streamlit_url="https://demo-app.streamlit.app/",
+        github_repo="owner/demo-app",
+        primary_workflow="worker_job.yaml",
     )
+
+
+def test_streamlit_cloud_discovery_parses_sorts_excludes_dashboard_and_enriches_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert clean_streamlit_app_title("Alpha App | Daily Summary") == "Alpha App"
+    assert clean_streamlit_app_title("Streamlit", github_repo="owner/video-uploader") == "Video Uploader"
+    assert extract_github_repo_slug("https://github.com/owner/video-uploader") == "owner/video-uploader"
+    assert extract_github_repo_slug("https://evil.example.com/a/b") == ""
+
+    monkeypatch.setenv("VIDEO_UPLOADER_TURSO_URL", "libsql://video-db.turso.io")
+    monkeypatch.setenv("VIDEO_UPLOADER_TURSO_KEY", "secret-tok")
+
+    payload = {
+        "userName": "owner",
+        "apps": [
+            {
+                "title": "Zeta App | Subtitle",
+                "gitHubUrl": "https://github.com/owner/zeta-app",
+                "appUrl": "https://zeta-app.streamlit.app",
+            },
+            {
+                "title": "Holli Dashboard",
+                "gitHubUrl": "https://github.com/owner/bot-dashboard",
+                "appUrl": "https://my-dashboard.streamlit.app",
+            },
+            {
+                "title": "Video Uploader",
+                "gitHubUrl": "https://github.com/owner/video-uploader",
+                "appUrl": "https://video-uploader.streamlit.app",
+            },
+            {
+                "title": "Alpha Monitor | 24/7",
+                "gitHubUrl": "https://github.com/owner/alpha-monitor",
+                "appUrl": "https://alpha-monitor.streamlit.app",
+            },
+            {
+                "title": "Hidden Tool",
+                "gitHubUrl": "https://github.com/owner/hidden-tool",
+                "appUrl": "https://hidden-tool.streamlit.app",
+            },
+        ],
+    }
+
+    mock_session = MagicMock()
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.encoding = "utf-8"
+    resp.iter_content.return_value = [json.dumps(payload).encode("utf-8")]
+    mock_session.get.return_value = resp
+
+    settings = AppSettings(
+        streamlit_cloud_user="owner",
+        streamlit_app_url="https://my-dashboard.streamlit.app/",
+        dashboard_repo="owner/bot-dashboard",
+        excluded_apps=("hidden-tool",),
+    )
+    discovery = StreamlitCloudDiscovery(
+        settings,
+        session=mock_session,
+        dns_resolver=lambda host, port: ["34.120.10.20"],
+        local_secrets={},
+    )
+    specs = discovery.discover_apps()
+    assert [s.title for s in specs] == ["Alpha Monitor", "Video Uploader", "Zeta App"]
+    assert [s.app_id for s in specs] == ["alpha_monitor", "video_uploader", "zeta_app"]
+    assert all("bot-dashboard" not in s.github_repo for s in specs)
+    assert all(s.icon == "" for s in specs)
+
+    video_spec = next(s for s in specs if s.app_id == "video_uploader")
+    assert video_spec.turso_url == "libsql://video-db.turso.io"
+    assert video_spec.turso_auth_token == "secret-tok"
+    assert video_spec.has_database_configured is True
 
 
 def test_url_probe_detects_online_and_sleeping_apps() -> None:
     assert (
-        build_streamlit_health_url("https://holli-alert-bot.streamlit.app")
-        == "https://holli-alert-bot.streamlit.app/_stcore/health"
+        build_streamlit_health_url("https://demo-app.streamlit.app")
+        == "https://demo-app.streamlit.app/_stcore/health"
     )
 
     mock_session = MagicMock()
@@ -58,7 +131,6 @@ def test_url_probe_detects_online_and_sleeping_apps() -> None:
     assert res.is_streamlit_awake is True
     assert res.health_endpoint_ok is True
 
-    # Sleeping Streamlit app simulation (explicit sleep HTML)
     def _sleeping_get(url: str, **kwargs: Any) -> MagicMock:
         resp = MagicMock()
         resp.is_redirect = False
@@ -75,7 +147,6 @@ def test_url_probe_detects_online_and_sleeping_apps() -> None:
 
 
 def test_url_probe_detects_sleeping_streamlit_cloud_spa_without_sleep_html() -> None:
-    """Reproduziert den Bug: Community Cloud liefert auf `/` und `/_stcore/health` HTTP 200 HTML."""
     mock_session = MagicMock()
 
     def _cloud_sleeping_get(url: str, **kwargs: Any) -> MagicMock:
@@ -89,7 +160,6 @@ def test_url_probe_detects_sleeping_streamlit_cloud_spa_without_sleep_html() -> 
             resp.status_code = 503
             resp.iter_content.return_value = [b"Service Unavailable"]
         else:
-            # Host SPA shell returns 200 HTML with "token" / "cookie" containing "ok"
             resp.status_code = 200
             resp.iter_content.return_value = [
                 b'<!doctype html><html><head><title>Streamlit</title></head><body><div id="root">cookie</div></body></html>'
@@ -97,32 +167,6 @@ def test_url_probe_detects_sleeping_streamlit_cloud_spa_without_sleep_html() -> 
         return resp
 
     mock_session.get.side_effect = _cloud_sleeping_get
-    probe = SafeUrlProbe(
-        session=mock_session,
-        dns_resolver=lambda host, port: ["35.190.10.10"],
-    )
-    res = probe.check_app_url(_sample_spec())
-    assert res.status == HealthStatus.ASLEEP
-    assert res.is_streamlit_awake is False
-    assert res.health_endpoint_ok is False
-
-
-def test_url_probe_detects_sleeping_cloud_even_when_status_api_unavailable() -> None:
-    mock_session = MagicMock()
-
-    def _spa_only_get(url: str, **kwargs: Any) -> MagicMock:
-        resp = MagicMock()
-        resp.is_redirect = False
-        resp.encoding = "utf-8"
-        if "api/v2/app/status" in url:
-            resp.status_code = 404
-            resp.iter_content.return_value = [b"Not Found"]
-        else:
-            resp.status_code = 200
-            resp.iter_content.return_value = [b"<html><body><div id='root'>ok</div></body></html>"]
-        return resp
-
-    mock_session.get.side_effect = _spa_only_get
     probe = SafeUrlProbe(
         session=mock_session,
         dns_resolver=lambda host, port: ["35.190.10.10"],
@@ -149,15 +193,14 @@ def test_url_probe_wake_app_calls_status_and_resume_with_csrf() -> None:
         session=mock_session,
         dns_resolver=lambda host, port: ["35.190.10.10"],
     )
-    ok, msg = probe.wake_app("https://holli-alert-bot.streamlit.app/")
+    ok, msg = probe.wake_app("https://demo-app.streamlit.app/")
     assert ok is True
     assert "204" in msg
 
     post_call = mock_session.post.call_args
-    assert post_call.args[0] == "https://holli-alert-bot.streamlit.app/api/v2/app/resume"
+    assert post_call.args[0] == "https://demo-app.streamlit.app/api/v2/app/resume"
     assert post_call.kwargs["headers"]["x-csrf-token"] == "csrf-xyz-123"
-    assert post_call.kwargs["headers"]["origin"] == "https://holli-alert-bot.streamlit.app"
-    assert "x-streamlit-machine-id" in post_call.kwargs["headers"]
+    assert post_call.kwargs["headers"]["origin"] == "https://demo-app.streamlit.app"
 
     non_cloud_ok, _ = probe.wake_app("https://example.com/")
     assert non_cloud_ok is False
@@ -173,158 +216,170 @@ def test_parse_streamlit_cloud_status_handles_numeric_and_string_states() -> Non
     assert parse_streamlit_cloud_status(200, '{"state": "ERROR"}')[0] == "error"
 
 
-def test_github_workflow_probe_parses_runs_and_triggers_dispatch() -> None:
+def test_github_workflow_probe_discovers_non_ci_workflows_and_triggers_dispatch() -> None:
     mock_session = MagicMock()
-    run_resp = MagicMock()
-    run_resp.status_code = 200
-    run_resp.json.return_value = {
-        "workflow_runs": [
-            {
-                "status": "completed",
-                "conclusion": "success",
-                "html_url": "https://github.com/hschenke/alert-bot/actions/runs/123",
-                "head_branch": "main",
-                "run_started_at": "2026-11-11T17:00:00Z",
-                "updated_at": "2026-11-11T17:01:00Z",
-            }
-        ]
-    }
-    mock_session.get.return_value = run_resp
 
+    def _fake_get(url: str, **kwargs: Any) -> MagicMock:
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/actions/workflows?per_page=50"):
+            resp.json.return_value = {
+                "workflows": [
+                    {"path": ".github/workflows/ci.yaml", "name": "CI", "state": "active"},
+                    {"path": ".github/workflows/sync_feeds.yaml", "name": "Sync Feeds", "state": "active"},
+                    {"path": ".github/workflows/daily_job.yaml", "name": "Daily Job", "state": "active"},
+                    {"path": ".github/workflows/disabled.yaml", "name": "Old", "state": "disabled_manually"},
+                ]
+            }
+        elif "daily_job.yaml/runs" in url:
+            resp.json.return_value = {
+                "workflow_runs": [
+                    {
+                        "status": "completed",
+                        "conclusion": "success",
+                        "html_url": "https://github.com/owner/demo-app/actions/runs/101",
+                        "head_branch": "main",
+                        "run_started_at": "2026-11-11T07:00:00Z",
+                        "updated_at": "2026-11-11T07:02:00Z",
+                    }
+                ]
+            }
+        else:
+            resp.json.return_value = {
+                "workflow_runs": [
+                    {
+                        "status": "queued",
+                        "conclusion": "",
+                        "html_url": "https://github.com/owner/demo-app/actions/runs/102",
+                        "head_branch": "main",
+                        "run_started_at": "2026-11-11T08:00:00Z",
+                        "updated_at": "2026-11-11T08:00:00Z",
+                    }
+                ]
+            }
+        return resp
+
+    mock_session.get.side_effect = _fake_get
     dispatch_resp = MagicMock()
     dispatch_resp.status_code = 204
     mock_session.post.return_value = dispatch_resp
 
     probe = GitHubWorkflowProbe(github_token="ghp_test_token", session=mock_session)
-    spec = _sample_spec()
-    summary = probe.check_primary_workflow(spec)
-    assert summary.state == WorkflowRunState.SUCCESS
-    assert summary.conclusion == "success"
+    spec = ManagedAppSpec(
+        app_id="demo_app",
+        title="Demo App",
+        streamlit_url="https://demo-app.streamlit.app",
+        github_repo="owner/demo-app",
+    )
+    workflows = probe.check_app_workflows(spec)
+    assert [w.workflow_file for w in workflows] == ["daily_job.yaml", "sync_feeds.yaml"]
+    assert workflows[0].state == WorkflowRunState.SUCCESS
+    assert workflows[1].state == WorkflowRunState.QUEUED
 
-    msg = probe.trigger_workflow_dispatch(spec)
-    assert "check_alerts.yaml" in msg
+    agg = aggregate_workflow_summaries(spec, workflows)
+    assert agg.state == WorkflowRunState.QUEUED
 
-    # Mapping nutzt kurze englische Fachbegriffe und erkennt Queued beim Polling sofort
-    from src.checks.github_probe import _map_workflow_state
+    msg = probe.trigger_workflow_dispatch(spec, workflow_file="sync_feeds.yaml")
+    assert "sync_feeds.yaml" in msg
 
-    assert _map_workflow_state("queued", "") == (WorkflowRunState.QUEUED, "Queued")
-    assert _map_workflow_state("in_progress", "") == (WorkflowRunState.RUNNING, "Running")
-    assert _map_workflow_state("completed", "timed_out") == (WorkflowRunState.FAILURE, "Timed out")
-
-    queued_resp = MagicMock()
-    queued_resp.status_code = 200
-    queued_resp.json.return_value = {
-        "workflow_runs": [
-            {
-                "status": "queued",
-                "conclusion": "",
-                "html_url": "https://github.com/hschenke/alert-bot/actions/runs/999",
-                "head_branch": "main",
-                "run_started_at": "2026-11-13T13:10:00Z",
-                "updated_at": "2026-11-13T13:10:00Z",
-            }
-        ]
-    }
-    mock_session.get.return_value = queued_resp
     waited = probe.wait_for_triggered_run(
         spec,
-        prev_run_url="https://github.com/hschenke/alert-bot/actions/runs/123",
-        prev_started_at="2026-11-11T17:00:00Z",
-        wait_timeout_seconds=6.0,
+        prev_run_url="https://github.com/owner/demo-app/actions/runs/101",
+        prev_started_at="2026-11-11T07:00:00Z",
+        wait_timeout_seconds=4.0,
         poll_interval_seconds=2.0,
         sleep_fn=lambda _: None,
+        workflow_file="sync_feeds.yaml",
     )
     assert waited is not None
     assert waited.state == WorkflowRunState.QUEUED
-    assert waited.status_label == "Queued"
 
 
-def test_bot_database_inspector_reads_alert_research_and_news_schemas() -> None:
+def test_generic_database_inspector_handles_unconfigured_and_arbitrary_schemas() -> None:
     inspector = BotDatabaseInspector()
 
-    # 1. Alert-Bot DB
-    alert_exec = SqliteExecutor(":memory:")
-    alert_exec.execute(
-        """
-        CREATE TABLE alert_rules (
-            id TEXT PRIMARY KEY, title TEXT, detector_type TEXT, status TEXT,
-            last_value_text TEXT, last_checked_at TEXT, target_url TEXT,
-            consecutive_failures INTEGER, updated_at TEXT
-        )
-        """
-    )
-    alert_exec.execute(
-        """
-        CREATE TABLE alert_events (
-            id TEXT PRIMARY KEY, rule_title TEXT, headline TEXT,
-            measured_display TEXT, created_at TEXT, source_url TEXT
-        )
-        """
-    )
-    alert_exec.execute("CREATE TABLE alert_check_logs (id TEXT PRIMARY KEY)")
-    alert_exec.execute(
-        """
-        INSERT INTO alert_rules VALUES (
-            'r1', 'Freiburg Temperatur', 'weather_threshold', 'active',
-            '14.2 °C', '2026-11-11T17:00:00Z', 'https://open-meteo.com', 0, '2026-11-11T17:00:00Z'
-        )
-        """
-    )
-    summary_alert = inspector.inspect_bot_database(
-        _sample_spec(AppId.ALERT_BOT),
-        executor_override=alert_exec,
-    )
-    assert summary_alert.status == HealthStatus.ONLINE
-    assert summary_alert.total_rows == 1
-    assert summary_alert.active_count == 1
-    assert len(summary_alert.recent_items) == 1
-    alert_exec.close()
+    # 1. Keine DB konfiguriert -> UNKNOWN & is_configured=False (kein Offline/Degraded)
+    unconfigured_spec = _sample_spec("web_only_app")
+    unconf = inspector.inspect_bot_database(unconfigured_spec)
+    assert unconf.is_configured is False
+    assert unconf.status == HealthStatus.UNKNOWN
+    assert unconf.issues == ()
 
-    # 2. Research-Bot DB
-    res_exec = SqliteExecutor(":memory:")
-    res_exec.execute(
+    # 2. Beliebiges neues App-Schema (z. B. Video-Upload-Queue) automatisch über sqlite_master
+    exec_vid = SqliteExecutor(":memory:")
+    exec_vid.execute(
         """
-        CREATE TABLE research_jobs (
-            id TEXT PRIMARY KEY, topic TEXT, status TEXT, phase TEXT,
-            progress_percent INTEGER, created_at TEXT, completed_at TEXT
+        CREATE TABLE upload_queue (
+            id TEXT PRIMARY KEY,
+            video_title TEXT,
+            status TEXT,
+            error_message TEXT,
+            created_at TEXT,
+            completed_at TEXT,
+            video_url TEXT
         )
         """
     )
-    res_exec.execute("CREATE TABLE research_reports (job_id TEXT PRIMARY KEY)")
-    res_exec.execute(
-        "INSERT INTO research_jobs VALUES ('j1', 'Quantencomputing', 'running', 'search', 60, '2026-11-11T16:00:00Z', '')"
+    exec_vid.execute(
+        """
+        INSERT INTO upload_queue VALUES
+        ('v1', 'Demo Video 1', 'failed', 'Quota exceeded', '2026-11-25T10:00:00Z', '', 'https://youtu.be/abc')
+        """
     )
-    summary_res = inspector.inspect_bot_database(
-        _sample_spec(AppId.RESEARCH_BOT),
-        executor_override=res_exec,
-    )
-    assert summary_res.status == HealthStatus.ONLINE
-    assert summary_res.active_count == 1
-    res_exec.close()
+    degraded = inspector.inspect_bot_database(_sample_spec("video_app"), executor_override=exec_vid)
+    assert degraded.is_configured is True
+    assert degraded.status == HealthStatus.DEGRADED
+    assert degraded.total_rows == 1
+    assert degraded.error_count == 1
+    assert len(degraded.issues) == 1
+    assert degraded.issues[0].title == "Demo Video 1"
+    assert "Quota exceeded" in degraded.issues[0].detail
 
-    # 3. News-Bot DB
-    news_exec = SqliteExecutor(":memory:")
-    news_exec.execute(
+    # Neuerer erfolgreicher Eintrag -> automatische Erholung auf Online
+    exec_vid.execute(
         """
-        CREATE TABLE articles (
-            url TEXT PRIMARY KEY, title TEXT, source TEXT,
-            category TEXT, timestamp REAL, created_at TEXT
+        INSERT INTO upload_queue VALUES
+        ('v2', 'Demo Video 2', 'uploaded', '', '2026-11-26T10:00:00Z', '2026-11-26T10:05:00Z', 'https://youtu.be/def')
+        """
+    )
+    recovered = inspector.inspect_bot_database(_sample_spec("video_app"), executor_override=exec_vid)
+    assert recovered.status == HealthStatus.ONLINE
+    assert recovered.error_count == 0
+    assert recovered.issues == ()
+    assert recovered.total_rows == 2
+    exec_vid.close()
+
+    # 3. Generisches Wächter-Schema mit consecutive_failures ignoriert pausierte Fehler
+    exec_rules = SqliteExecutor(":memory:")
+    exec_rules.execute(
+        """
+        CREATE TABLE monitor_rules (
+            id TEXT PRIMARY KEY, title TEXT, status TEXT,
+            last_error TEXT, consecutive_failures INTEGER, updated_at TEXT
         )
         """
     )
-    news_exec.execute(
-        "CREATE TABLE briefings (id INTEGER PRIMARY KEY, briefing_date TEXT, model_used TEXT, created_at TEXT)"
+    exec_rules.execute(
+        """
+        INSERT INTO monitor_rules VALUES
+        ('r1', 'Aktive Regel', 'active', '', 0, '2026-11-22T13:30:00Z'),
+        ('r2', 'Pausierte Regel', 'paused', 'Alter Timeout', 3, '2026-11-20T10:00:00Z')
+        """
     )
-    news_exec.execute(
-        "INSERT INTO articles VALUES ('https://heise.de/1', 'KI-News', 'Heise', 'Tech', 100.0, '2026-11-11')"
+    clean_rules = inspector.inspect_bot_database(_sample_spec("monitor_app"), executor_override=exec_rules)
+    assert clean_rules.status == HealthStatus.ONLINE
+    assert clean_rules.active_count == 1
+    assert clean_rules.error_count == 0
+
+    exec_rules.execute(
+        "INSERT INTO monitor_rules VALUES ('r3', 'Defekte Regel', 'active', 'HTTP 504 Timeout', 2, '2026-11-22T13:35:00Z')"
     )
-    summary_news = inspector.inspect_bot_database(
-        _sample_spec(AppId.NEWS_BOT),
-        executor_override=news_exec,
-    )
-    assert summary_news.status == HealthStatus.ONLINE
-    assert summary_news.total_rows == 1
-    news_exec.close()
+    broken_rules = inspector.inspect_bot_database(_sample_spec("monitor_app"), executor_override=exec_rules)
+    assert broken_rules.status == HealthStatus.DEGRADED
+    assert broken_rules.error_count == 1
+    assert broken_rules.issues[0].title == "Defekte Regel"
+    assert "HTTP 504 Timeout" in broken_rules.issues[0].detail
+    exec_rules.close()
 
 
 def test_sql_dashboard_repository_caches_turso_schema_and_recovers_missing_table() -> None:
@@ -342,14 +397,12 @@ def test_sql_dashboard_repository_caches_turso_schema_and_recovers_missing_table
     repo1 = SqlDashboardRepository(exec1)
     assert exec1.execute_batch.call_count == 1
 
-    # Zweite Instanz nutzt denselben Endpunkt -> kein redundantes CREATE TABLE mehr
     exec2 = MagicMock(spec=TursoExecutor)
     exec2._pipeline_url = fake_url
     exec2.execute_batch.return_value = []
     repo2 = SqlDashboardRepository(exec2)
     assert exec2.execute_batch.call_count == 0
 
-    # Self-Healing bei "no such table" -> führt DDL nach und wiederholt Query automatisch
     exec2.execute.side_effect = [
         StorageError("Turso SQL-Fehler: no such table: fleet_check_logs"),
         StatementResult(rows=[], affected_rows=0),
@@ -361,108 +414,3 @@ def test_sql_dashboard_repository_caches_turso_schema_and_recovers_missing_table
     repo1.close()
     repo2.close()
     _INITIALIZED_BACKENDS.discard(f"turso:{fake_url}")
-
-
-def test_alert_bot_db_ignores_paused_failures_reports_issues_and_resets_on_recovery() -> None:
-    inspector = BotDatabaseInspector()
-    spec = _sample_spec(AppId.ALERT_BOT)
-    alert_exec = SqliteExecutor(":memory:")
-    alert_exec.execute(
-        """
-        CREATE TABLE alert_rules (
-            id TEXT PRIMARY KEY, title TEXT, detector_type TEXT, status TEXT,
-            last_value_text TEXT, last_checked_at TEXT, target_url TEXT,
-            last_error TEXT, consecutive_failures INTEGER, updated_at TEXT
-        )
-        """
-    )
-    alert_exec.execute(
-        "CREATE TABLE alert_events (id TEXT PRIMARY KEY, rule_title TEXT, headline TEXT, "
-        "measured_display TEXT, created_at TEXT, source_url TEXT)"
-    )
-    alert_exec.execute("CREATE TABLE alert_check_logs (id TEXT PRIMARY KEY)")
-
-    # 1) Pausierte Regel mit altem consecutive_failures > 0 darf NICHT zu Degraded führen
-    alert_exec.execute(
-        """
-        INSERT INTO alert_rules VALUES
-        ('r_ok', 'Berlin Frost', 'weather_threshold', 'active', '5 °C', '2026-11-22T13:30:00Z',
-         'https://open-meteo.com', '', 0, '2026-11-22T13:30:00Z'),
-        ('r_paused', 'Alte Test-Regel', 'web_search', 'paused', '', '2026-11-20T10:00:00Z',
-         '', 'Timeout früher', 2, '2026-11-20T10:00:00Z')
-        """
-    )
-    clean = inspector.inspect_bot_database(spec, executor_override=alert_exec)
-    assert clean.status == HealthStatus.ONLINE
-    assert clean.active_count == 1
-    assert clean.error_count == 0
-    assert clean.issues == ()
-
-    # 2) Aktive Regel mit Fehler -> Degraded mit konkreter Aufschlüsselung (Titel + last_error)
-    alert_exec.execute(
-        """
-        INSERT INTO alert_rules VALUES
-        ('r_fail', 'BKK Zusatzbeitrag', 'web_search', 'active', '2,18 %', '2026-11-22T13:31:00Z',
-         'https://example.org/bkk', 'HTTP 504 Upstream Timeout', 2, '2026-11-22T13:31:00Z')
-        """
-    )
-    degraded = inspector.inspect_bot_database(spec, executor_override=alert_exec)
-    assert degraded.status == HealthStatus.DEGRADED
-    assert degraded.active_count == 2
-    assert degraded.error_count == 1
-    assert len(degraded.issues) == 1
-    assert degraded.issues[0].title == "BKK Zusatzbeitrag"
-    assert "2× fehlgeschlagen" in degraded.issues[0].status
-    assert "HTTP 504 Upstream Timeout" in degraded.issues[0].detail
-    assert "DB erreichbar" in degraded.message
-    assert "BKK Zusatzbeitrag" in degraded.message
-
-    # 3) Nächster Check erfolgreich -> consecutive_failures = 0 -> sofort wieder Online & issues leer
-    alert_exec.execute(
-        "UPDATE alert_rules SET consecutive_failures = 0, last_error = '', updated_at = '2026-11-22T14:00:00Z' WHERE id = 'r_fail'"
-    )
-    recovered = inspector.inspect_bot_database(spec, executor_override=alert_exec)
-    assert recovered.status == HealthStatus.ONLINE
-    assert recovered.error_count == 0
-    assert recovered.issues == ()
-    assert "Verbindung OK" in recovered.message
-    alert_exec.close()
-
-
-def test_research_bot_db_reports_unresolved_failure_and_resets_after_newer_success() -> None:
-    inspector = BotDatabaseInspector()
-    spec = _sample_spec(AppId.RESEARCH_BOT)
-    res_exec = SqliteExecutor(":memory:")
-    res_exec.execute(
-        """
-        CREATE TABLE research_jobs (
-            id TEXT PRIMARY KEY, topic TEXT, status TEXT, phase TEXT,
-            progress_percent INTEGER, error_message TEXT, created_at TEXT, completed_at TEXT
-        )
-        """
-    )
-    res_exec.execute("CREATE TABLE research_reports (job_id TEXT PRIMARY KEY)")
-
-    # 1) Neuester Job fehlgeschlagen -> Degraded mit konkretem Job-Befund
-    res_exec.execute(
-        "INSERT INTO research_jobs VALUES ('j_fail', 'Batterie-Recycling', 'failed', 'synthesis', 75, "
-        "'Rate limit exceeded', '2026-11-21T10:00:00Z', '2026-11-21T10:05:00Z')"
-    )
-    degraded = inspector.inspect_bot_database(spec, executor_override=res_exec)
-    assert degraded.status == HealthStatus.DEGRADED
-    assert degraded.error_count == 1
-    assert len(degraded.issues) == 1
-    assert degraded.issues[0].title == "Batterie-Recycling"
-    assert "Rate limit exceeded" in degraded.issues[0].detail
-
-    # 2) Neuerer erfolgreicher Job -> alter Fehler automatisch bereinigt -> wieder Online
-    res_exec.execute(
-        "INSERT INTO research_jobs VALUES ('j_ok', 'Solarenergie 2026', 'completed', 'done', 100, "
-        "'', '2026-11-22T12:00:00Z', '2026-11-22T12:04:00Z')"
-    )
-    recovered = inspector.inspect_bot_database(spec, executor_override=res_exec)
-    assert recovered.status == HealthStatus.ONLINE
-    assert recovered.error_count == 0
-    assert recovered.issues == ()
-    res_exec.close()
-

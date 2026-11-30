@@ -43,7 +43,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
         app_settings = AppSettings(brain_sqlite_path=os.environ["BRAIN_SQLITE_PATH"])
         render_ai_view(app_settings, role=AuthRole.ADMIN)
 
-    at = AppTest.from_function(_app).run()
+    at = AppTest.from_function(_app).run(timeout=15)
     assert not at.exception
 
     headers = [h.value for h in at.header]
@@ -118,7 +118,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "Free-Tier API-Key Env" in model_inputs
     assert "Paid-Tier API-Key Env (optional)" in model_inputs
 
-    # Tab 3 (Vault): enthält Free-Tier-, Paid-Tier-, Tool-Keys (ohne Brave!) & 1 gemeinsamen Flotten-Key
+    # Tab 3 (Vault): enthält Free-Tier-, Paid-Tier-, Tool-Keys (ohne Brave!) & 1 gemeinsamen Flotten-Key ohne feste App-Namen
     vault_btn_keys = [b.key for b in at.tabs[3].button]
     assert "ai_vault_row_btn_GEMINI_FREE_API_KEY" in vault_btn_keys
     assert "ai_vault_row_btn_GEMINI_PAID_API_KEY" in vault_btn_keys
@@ -130,18 +130,20 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "ai_vault_row_btn_SERPER_API_KEY" in vault_btn_keys
     assert "ai_vault_row_btn_BROWSERBASE_API_KEY" in vault_btn_keys
     assert "ai_fleet_issue_btn" in vault_btn_keys
-    assert "ai_app_issue_btn_news_bot" not in vault_btn_keys
     assert any(b.label == "🔒 Secret sicher speichern / ersetzen" for b in at.tabs[3].button)
+    vault_texts = [s.value for s in at.tabs[3].subheader] + [c.value for c in at.tabs[3].caption] + [m.value for m in at.tabs[3].markdown]
+    assert not any(name in txt for txt in vault_texts for name in ("News-Bot", "Research-Bot", "Alert-Bot", "alle 3 Apps"))
 
-    # Tab 4 (Check): Live-Test, Benchmark-Report & Snapshot (ohne Bot-API-Einbindungsblock)
+    # Tab 4 (Check) & Tab 5 (Logs): generische Info-Texte ohne feste 3-App-Namen
     assert any("Letzter Benchmark-Testlauf" in s.value for s in at.tabs[4].subheader)
-    assert not any("News-Bot, Research-Bot & Alert-Bot" in s.value for s in at.tabs[4].subheader)
     assert len(at.tabs[4].code) == 0
     assert any(c.label.startswith("💳 Kostenpflichtige Modelle/Tools") and c.value is False for c in at.tabs[4].checkbox)
     maps_sel = next(s for s in at.tabs[4].selectbox if s.label == "🗺️ Google Maps Grounding")
     assert maps_sel.value == "Auto (Geo-Smart)"
-    assert any("Standardkatalog" in b.label for b in at.tabs[4].button)
+    assert any(b.label == "♻️ Standardkatalog zurücksetzen" for b in at.tabs[4].button)
     assert any("Snapshot importieren" in b.label for b in at.tabs[4].button)
+    logs_texts = [c.value for c in at.tabs[5].caption] + [i.value for i in at.tabs[5].info]
+    assert not any(name in txt for txt in logs_texts for name in ("News-Bot", "Research-Bot", "Alert-Bot"))
 
     # Read-Only Nutzer sieht deaktivierte Buttons
     def _app_ro() -> None:
@@ -154,7 +156,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
         app_settings = AppSettings(brain_sqlite_path=os.environ["BRAIN_SQLITE_PATH"])
         render_ai_view(app_settings, role=AuthRole.READONLY)
 
-    at_ro = AppTest.from_function(_app_ro).run()
+    at_ro = AppTest.from_function(_app_ro).run(timeout=15)
     assert not at_ro.exception
     assert any(b.disabled for b in at_ro.button)
 

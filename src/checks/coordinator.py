@@ -1,17 +1,23 @@
-"""Koordinator für parallele Flotten-Prüfungen aller überwachten Streamlit-Applikationen."""
+"""Koordinator für parallele Flotten-Prüfungen aller dynamisch erkannten Streamlit-Apps."""
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 from src.checks.db_probe import BotDatabaseInspector
-from src.checks.github_probe import GitHubWorkflowProbe
+from src.checks.github_probe import (
+    GitHubWorkflowProbe,
+    aggregate_workflow_summaries,
+)
+from src.checks.streamlit_discovery import StreamlitCloudDiscovery
 from src.checks.url_probe import SafeUrlProbe
 from src.config.settings import AppSettings
 from src.domain.enums import HealthStatus, WorkflowRunState
+from src.domain.exceptions import ProbeError
 from src.domain.models import (
     AppFleetSnapshot,
     DatabaseHealthSummary,
@@ -20,6 +26,8 @@ from src.domain.models import (
     WorkflowRunSummary,
 )
 from src.storage.repository import SqlDashboardRepository
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now_iso() -> str:
@@ -37,26 +45,36 @@ def _wake_targets(snapshots: list[AppFleetSnapshot]) -> list[AppFleetSnapshot]:
 
 
 def derive_overall_health(
-    url_check: UrlCheckResult, workflow_check: WorkflowRunSummary, db_check: DatabaseHealthSummary
+    url_check: UrlCheckResult,
+    workflow_checks: WorkflowRunSummary | tuple[WorkflowRunSummary, ...],
+    db_check: DatabaseHealthSummary,
 ) -> HealthStatus:
-    """Aggregiert URL-, Worker- und DB-Status zu einem Gesamtzustand der App."""
-    if url_check.status == HealthStatus.OFFLINE and db_check.status == HealthStatus.OFFLINE:
+    """Aggregiert URL-, Worker- und optionale DB-Status zu einem Gesamtzustand der App."""
+    workflows = (
+        workflow_checks
+        if isinstance(workflow_checks, tuple)
+        else ((workflow_checks,) if workflow_checks.workflow_file.strip() else ())
+    )
+    has_wf_failure = any(wf.state == WorkflowRunState.FAILURE for wf in workflows)
+    db_active = db_check.is_configured
+
+    if url_check.status == HealthStatus.OFFLINE and (not db_active or db_check.status == HealthStatus.OFFLINE):
         return HealthStatus.OFFLINE
     if url_check.status == HealthStatus.ASLEEP:
         return HealthStatus.ASLEEP
     if (
         url_check.status in {HealthStatus.OFFLINE, HealthStatus.DEGRADED}
-        or db_check.status in {HealthStatus.OFFLINE, HealthStatus.DEGRADED}
-        or workflow_check.state == WorkflowRunState.FAILURE
+        or (db_active and db_check.status in {HealthStatus.OFFLINE, HealthStatus.DEGRADED})
+        or has_wf_failure
     ):
         return HealthStatus.DEGRADED
-    if url_check.status == HealthStatus.ONLINE or db_check.status == HealthStatus.ONLINE:
+    if url_check.status == HealthStatus.ONLINE or (db_active and db_check.status == HealthStatus.ONLINE):
         return HealthStatus.ONLINE
     return HealthStatus.UNKNOWN
 
 
 class FleetCheckCoordinator:
-    """Führt URL-, GitHub-Worker- und Datenbank-Prüfungen für alle konfigurierten Bots durch."""
+    """Führt Discovery, URL-, GitHub-Worker- und optionale DB-Prüfungen für alle Apps durch."""
 
     def __init__(
         self,
@@ -64,11 +82,15 @@ class FleetCheckCoordinator:
         url_probe: SafeUrlProbe | None = None,
         github_probe: GitHubWorkflowProbe | None = None,
         db_inspector: BotDatabaseInspector | None = None,
+        discovery: StreamlitCloudDiscovery | None = None,
     ) -> None:
         self._settings = settings
         self._url_probe = url_probe or SafeUrlProbe()
         self._github_probe = github_probe or GitHubWorkflowProbe(settings.github_token)
         self._db_inspector = db_inspector or BotDatabaseInspector()
+        self._discovery = discovery or StreamlitCloudDiscovery(settings)
+        self._cached_specs: tuple[ManagedAppSpec, ...] = settings.managed_apps
+        self.last_discovery_error: str = ""
 
     @property
     def github_probe(self) -> GitHubWorkflowProbe:
@@ -78,10 +100,28 @@ class FleetCheckCoordinator:
     def url_probe(self) -> SafeUrlProbe:
         return self._url_probe
 
+    def resolve_apps(self, *, refresh: bool = False) -> tuple[ManagedAppSpec, ...]:
+        """Ermittelt die aktuellen Apps über `share.streamlit.io` (mit Fallback auf Cache/Settings)."""
+        if self._settings.managed_apps and not self._settings.streamlit_cloud_user.strip() and not refresh:
+            return self._settings.managed_apps
+        if not refresh and self._cached_specs:
+            return self._cached_specs
+        try:
+            discovered = self._discovery.discover_apps()
+            self.last_discovery_error = ""
+            if discovered:
+                self._cached_specs = discovered
+                return discovered
+            return self._settings.managed_apps
+        except ProbeError as exc:
+            self.last_discovery_error = str(exc)
+            logger.warning("Streamlit App-Discovery fehlgeschlagen: %s", exc)
+            return self._cached_specs or self._settings.managed_apps
+
     def check_dashboard_url(self) -> UrlCheckResult | None:
         """Prüft die eigene Streamlit-URL des Dashboards (`STREAMLIT_APP_URL`)."""
         raw = self._settings.streamlit_app_url.strip()
-        return self._url_probe.check_url(raw, app_id="bot_dashboard") if raw else None
+        return self._url_probe.check_url(raw, app_id="dashboard") if raw else None
 
     def wake_sleeping_apps(self, snapshots: list[AppFleetSnapshot]) -> list[tuple[str, bool, str]]:
         """Sendet Wakeup-Signale parallel an alle nicht wachen überwachten Streamlit Cloud Apps."""
@@ -89,7 +129,12 @@ class FleetCheckCoordinator:
         if not targets:
             return []
         with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            return list(pool.map(lambda s: (s.spec.title, *self._url_probe.wake_app(s.spec.streamlit_url.strip())), targets))
+            return list(
+                pool.map(
+                    lambda s: (s.spec.title, *self._url_probe.wake_app(s.spec.streamlit_url.strip())),
+                    targets,
+                )
+            )
 
     def _wait_until_specs_awake(
         self,
@@ -107,18 +152,17 @@ class FleetCheckCoordinator:
             step = min(poll_interval_seconds, wait_timeout_seconds - elapsed)
             sleep_fn(step)
             elapsed += step
-            next_pending: list[ManagedAppSpec] = []
             with ThreadPoolExecutor(max_workers=len(pending)) as pool:
                 url_results = list(pool.map(self._safe_check_app_url, pending))
-            for spec, res in zip(pending, url_results, strict=True):
-                if res is None or not res.is_streamlit_awake:
-                    next_pending.append(spec)
-            pending = next_pending
+            pending = [
+                spec
+                for spec, res in zip(pending, url_results, strict=True)
+                if res is None or not res.is_streamlit_awake
+            ]
             if on_progress:
                 awake_cnt = total - len(pending)
                 time_ratio = min(1.0, elapsed / wait_timeout_seconds)
-                done_ratio = awake_cnt / total
-                frac = min(0.88, 0.20 + 0.68 * max(done_ratio, time_ratio * 0.75))
+                frac = min(0.88, 0.20 + 0.68 * max(awake_cnt / total, time_ratio * 0.75))
                 if pending:
                     names = ", ".join(s.title for s in pending)
                     on_progress(
@@ -126,7 +170,7 @@ class FleetCheckCoordinator:
                         f"Waking Apps ({awake_cnt}/{total} Awake) — Booting: {names} ({int(elapsed)}s / {int(wait_timeout_seconds)}s)...",
                     )
                 else:
-                    on_progress(0.88, f"All {total} woken App(s) report Awake — verifying fleet status...")
+                    on_progress(0.88, f"All {total} woken App(s) report Awake — verifying status...")
 
     def _safe_check_app_url(self, spec: ManagedAppSpec) -> UrlCheckResult | None:
         try:
@@ -143,7 +187,7 @@ class FleetCheckCoordinator:
         sleep_fn: Callable[[float], None] = time.sleep,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> tuple[list[tuple[str, bool, str]], list[AppFleetSnapshot]]:
-        """Weckt schlafende Apps, wartet bis alle wach sind (mit Sicherheits-Timeout) und aktualisiert alle Snapshots."""
+        """Weckt schlafende Apps, wartet bis alle wach sind und aktualisiert alle Snapshots."""
         targets = _wake_targets(snapshots)
         if on_progress:
             names = ", ".join(s.spec.title for s in targets)
@@ -165,7 +209,7 @@ class FleetCheckCoordinator:
             )
         if on_progress:
             on_progress(0.92, "Refreshing status of all Apps, Workers & DBs...")
-        refreshed = self.check_all_apps(repository=repository)
+        refreshed = self.check_all_apps(repository=repository, refresh_apps=False)
         if on_progress:
             on_progress(1.0, "Wake All completed.")
         return wake_results, refreshed
@@ -191,12 +235,26 @@ class FleetCheckCoordinator:
         wait_timeout_seconds: float = 6.0,
         poll_interval_seconds: float = 2.0,
         sleep_fn: Callable[[float], None] = time.sleep,
+        *,
+        workflow_file: str | None = None,
     ) -> tuple[str, AppFleetSnapshot]:
-        """Startet den Worker, wartet kurz auf den neuen Run und aktualisiert den Snapshot."""
-        wf = snapshot.workflow_check
-        msg = self._github_probe.trigger_workflow_dispatch(snapshot.spec)
+        """Startet den gewählten GitHub Actions Worker, wartet kurz und aktualisiert den Snapshot."""
+        workflows = snapshot.effective_workflows
+        target_wf = (
+            (workflow_file or "").strip()
+            or (workflows[0].workflow_file if workflows else "")
+            or snapshot.spec.primary_workflow.strip()
+        )
+        prev = next((w for w in workflows if w.workflow_file == target_wf), snapshot.workflow_check)
+        msg = self._github_probe.trigger_workflow_dispatch(snapshot.spec, workflow_file=target_wf)
         self._github_probe.wait_for_triggered_run(
-            snapshot.spec, wf.run_url, wf.started_at, wait_timeout_seconds, poll_interval_seconds, sleep_fn
+            snapshot.spec,
+            prev.run_url,
+            prev.started_at,
+            wait_timeout_seconds,
+            poll_interval_seconds,
+            sleep_fn,
+            workflow_file=target_wf,
         )
         return msg, self.check_single_app(snapshot.spec, repository=repository)
 
@@ -205,17 +263,22 @@ class FleetCheckCoordinator:
         spec: ManagedAppSpec,
         repository: SqlDashboardRepository | None = None,
         *,
-        cached_workflow: WorkflowRunSummary | None = None,
+        cached_workflows: tuple[WorkflowRunSummary, ...] | None = None,
     ) -> AppFleetSnapshot:
-        """Prüft URL, GitHub Actions Worker (optional gecacht) und DB einer einzelnen App."""
+        """Prüft URL, alle Non-CI GitHub Actions Worker und optionale DB einer einzelnen App."""
         url_res = self._url_probe.check_app_url(spec)
-        wf_res = cached_workflow or self._github_probe.check_primary_workflow(spec)
+        if cached_workflows is not None:
+            wf_checks = cached_workflows
+        else:
+            wf_checks = self._github_probe.check_app_workflows(spec)
+        wf_primary = aggregate_workflow_summaries(spec, wf_checks)
         db_res = self._db_inspector.inspect_bot_database(spec)
         snapshot = AppFleetSnapshot(
             spec=spec,
-            overall_status=derive_overall_health(url_res, wf_res, db_res),
+            overall_status=derive_overall_health(url_res, wf_checks, db_res),
             url_check=url_res,
-            workflow_check=wf_res,
+            workflow_check=wf_primary,
+            workflow_checks=wf_checks,
             db_check=db_res,
             checked_at=_utc_now_iso(),
         )
@@ -226,13 +289,23 @@ class FleetCheckCoordinator:
     def refresh_quiet_all(self, current: list[AppFleetSnapshot]) -> list[AppFleetSnapshot]:
         """Hintergrund-Refresh: prüft URLs/DBs (und Workflows falls GitHub-Token aktiv ist)."""
         if bool(getattr(self._github_probe, "has_token", True)) or not current:
-            return self.check_all_apps(repository=None)
+            return self.check_all_apps(repository=None, refresh_apps=False)
         with ThreadPoolExecutor(max_workers=len(current)) as pool:
-            return list(pool.map(lambda s: self.check_single_app(s.spec, None, cached_workflow=s.workflow_check), current))
+            return list(
+                pool.map(
+                    lambda s: self.check_single_app(s.spec, None, cached_workflows=s.effective_workflows),
+                    current,
+                )
+            )
 
-    def check_all_apps(self, repository: SqlDashboardRepository | None = None) -> list[AppFleetSnapshot]:
-        """Prüft alle überwachten Apps parallel und speichert optional das Protokoll."""
-        specs = self._settings.managed_apps
+    def check_all_apps(
+        self,
+        repository: SqlDashboardRepository | None = None,
+        *,
+        refresh_apps: bool = True,
+    ) -> list[AppFleetSnapshot]:
+        """Prüft alle dynamisch erkannten Apps parallel und speichert optional das Protokoll."""
+        specs = self.resolve_apps(refresh=refresh_apps)
         if not specs:
             return []
         with ThreadPoolExecutor(max_workers=len(specs)) as pool:

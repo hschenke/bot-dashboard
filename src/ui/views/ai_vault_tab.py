@@ -87,9 +87,9 @@ def _render_fleet_access_section(
     *,
     is_admin: bool,
 ) -> None:
-    st.subheader("🛡️ App-Zugriff (1 gemeinsamer Key für alle 3 Apps)")
+    st.subheader("🛡️ App-Zugriff (1 gemeinsamer Key für alle Apps)")
     st.caption(
-        "Genau **1 kompakter `AI_BRAIN_KEY`** für **News-Bot**, **Research-Bot** und **Alert-Bot** — "
+        "Genau **1 kompakter `AI_BRAIN_KEY`** für alle angeschlossenen Apps — "
         "inkl. Brain-DB-Verbindung & sofortiger Sperr-/Rotationsfunktion."
     )
 
@@ -98,8 +98,8 @@ def _render_fleet_access_section(
         conn_key = str(issued["connection_key"])
         has_turso = bool(issued.get("has_turso", False))
         st.warning(
-            "🔑 **Neuer `AI_BRAIN_KEY` für News-Bot, Research-Bot & Alert-Bot "
-            "(wird nur einmalig angezeigt — dieses EINE Secret in Streamlit Cloud Secrets & GitHub Repository Secrets der 3 Apps einfügen):**"
+            "🔑 **Neuer `AI_BRAIN_KEY` für alle Apps "
+            "(wird nur einmalig angezeigt — dieses EINE Secret in Streamlit Cloud Secrets & GitHub Repository Secrets der Apps einfügen):**"
         )
         st.code(f'AI_BRAIN_KEY = "{conn_key}"\n', language="toml")
         if not has_turso:
@@ -115,7 +115,7 @@ def _render_fleet_access_section(
     action_req: str | None = None
     c_app, c_state, c_issue, c_toggle = st.columns([1.8, 1.2, 1.4, 1.2], vertical_alignment="center")
     with c_app:
-        st.markdown(f"**{fleet.display_name}**")
+        st.markdown("**Alle Apps (Flotten-Key)**")
         ts_parts = [
             f"Erstellt: {format_iso_timestamp(fleet.created_at)}" if fleet.created_at else "Kein Key",
             f"Zuletzt genutzt: {format_iso_timestamp(fleet.last_used_at)}" if fleet.last_used_at else "",
@@ -150,7 +150,7 @@ def _render_fleet_access_section(
                     "connection_key": conn_key,
                     "has_turso": has_turso,
                 }
-                _set_feedback("success", "Neuer kompakter `AI_BRAIN_KEY` für alle 3 Apps erzeugt (siehe Vault).")
+                _set_feedback("success", "Neuer kompakter `AI_BRAIN_KEY` für alle Apps erzeugt (siehe Vault).")
             elif action_req == "disable":
                 brain.set_fleet_enabled(False)
                 _set_feedback("info", "Flotten-Zugriff (`AI_BRAIN_KEY`) sofort gesperrt.")

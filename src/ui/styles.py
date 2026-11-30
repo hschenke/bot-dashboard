@@ -7,9 +7,9 @@ import streamlit as st
 _STATIC_CSS = """
 <style>
 .block-container {
-    padding-top: 3.5rem;
+    padding-top: 3.2rem;
     padding-bottom: 2rem;
-    max-width: 1240px;
+    max-width: 980px;
 }
 div[data-testid="stMetric"] {
     background: rgba(30, 41, 59, 0.65);
@@ -19,31 +19,139 @@ div[data-testid="stMetric"] {
 }
 div[data-testid="stMetric"] [data-testid="stMetricValue"] { font-size: 1.45rem !important; }
 
-/* Kompakte KPI-Kacheln (Dashboard & AI-Brain) */
-.st-key-overview_kpi_row div[data-testid="stMetric"],
+/* Kompakte KPI-Kacheln (AI-Brain) */
 .st-key-ai_kpi_row div[data-testid="stMetric"] {
     padding: 5px 10px !important;
     border-radius: 9px !important;
     min-height: 0 !important;
 }
-.st-key-overview_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p,
 .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
     font-size: 0.74rem !important;
     line-height: 1.15 !important;
     white-space: nowrap !important;
 }
-.st-key-overview_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
 .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] {
     font-size: 1.08rem !important;
     line-height: 1.2 !important;
 }
 
-/* Dashboard Action-Buttons direkt unter den KPI-Boxen */
+/* Dashboard Top-Action-Buttons (Check All & Wake All) */
 .st-key-overview_action_row div[data-testid="stButton"] > button {
-    min-height: 36px !important;
-    height: 36px !important;
-    font-size: 0.88rem !important;
-    padding: 0.3rem 0.55rem !important;
+    min-height: 40px !important;
+    height: 40px !important;
+    font-size: 0.90rem !important;
+    padding: 0.35rem 0.65rem !important;
+}
+
+/* Mobile-first App-Karte: großer 2-zeiliger Launch-Button + angedockter Expander */
+[class*="st-key-overview_app_card_"] {
+    border: 1px solid rgba(148, 163, 184, 0.22) !important;
+    border-radius: 14px !important;
+    background: rgba(15, 23, 42, 0.58) !important;
+    overflow: hidden !important;
+    margin-bottom: 0.75rem !important;
+    padding: 0 !important;
+    gap: 0 !important;
+}
+[class*="st-key-overview_app_card_"] > div[data-testid="stVerticalBlock"] {
+    gap: 0 !important;
+}
+[class*="st-key-overview_app_card_"] div[data-testid="stElementContainer"] {
+    margin-bottom: 0 !important;
+}
+.app-launch-btn {
+    display: flex !important;
+    flex-direction: column;
+    gap: 0.5rem;
+    width: 100%;
+    padding: 0.95rem 1.1rem;
+    text-decoration: none !important;
+    color: #f8fafc !important;
+    box-sizing: border-box;
+    border-left: 4px solid #64748b;
+    background: rgba(30, 41, 59, 0.52);
+    transition: background 0.16s ease, transform 0.12s ease;
+    cursor: pointer;
+}
+.app-launch-btn:hover {
+    background: rgba(51, 65, 85, 0.68);
+}
+.app-launch-btn:active {
+    background: rgba(51, 65, 85, 0.85);
+}
+.app-launch-btn--online { border-left-color: #22c55e; }
+.app-launch-btn--asleep { border-left-color: #f59e0b; }
+.app-launch-btn--degraded { border-left-color: #eab308; }
+.app-launch-btn--offline { border-left-color: #ef4444; }
+.app-launch-btn--disabled { cursor: default; opacity: 0.8; }
+.app-launch-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+}
+.app-launch-title {
+    font-size: 1.14rem;
+    font-weight: 700;
+    color: #f8fafc;
+    line-height: 1.25;
+}
+.app-launch-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-shrink: 0;
+}
+.app-launch-status {
+    font-size: 0.86rem;
+    font-weight: 600;
+    padding: 0.16rem 0.62rem;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    color: #f1f5f9;
+    white-space: nowrap;
+}
+.app-launch-ext {
+    font-size: 1.05rem;
+    color: #94a3b8;
+    line-height: 1;
+}
+.app-launch-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+.app-fact-pill {
+    font-size: 0.80rem;
+    line-height: 1.25;
+    padding: 0.18rem 0.56rem;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.64);
+    border: 1px solid rgba(148, 163, 184, 0.20);
+    color: #cbd5e1;
+    white-space: nowrap;
+}
+
+/* Angedockter Expander unter dem App-Launch-Button */
+[class*="st-key-overview_app_card_"] div[data-testid="stExpander"] {
+    border: none !important;
+    border-top: 1px solid rgba(148, 163, 184, 0.16) !important;
+    border-radius: 0 !important;
+    background: rgba(15, 23, 42, 0.34) !important;
+}
+[class*="st-key-overview_app_card_"] div[data-testid="stExpander"] details {
+    border: none !important;
+    border-radius: 0 !important;
+}
+[class*="st-key-overview_app_card_"] div[data-testid="stExpander"] summary {
+    padding: 0.52rem 1.05rem !important;
+    font-size: 0.86rem !important;
+    color: #94a3b8 !important;
+}
+[class*="st-key-overview_app_card_"] div[data-testid="stExpander"] details[open] > div {
+    padding: 0.4rem 1.05rem 1rem 1.05rem !important;
 }
 
 /* Einheitliche Button-, Link- & Selectbox-Höhe für saubere horizontale Linien */
@@ -77,13 +185,13 @@ div[data-testid="stAlert"] > div {
 div[data-testid="stAlert"] p { margin: 0 !important; font-size: 0.92rem !important; line-height: 1.35 !important; }
 div[data-testid="stSpinner"] { margin: 0.25rem 0 !important; }
 
-/* Kompakte App-Cards im Dashboard */
+/* Kompakte Border-Cards */
 div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 12px; }
 div[data-testid="stVerticalBlockBorderWrapper"] > div { padding: 0.9rem 1.1rem !important; }
 div[data-testid="stVerticalBlockBorderWrapper"] ul { margin: 0.35rem 0 !important; padding-left: 1.15rem !important; }
 div[data-testid="stVerticalBlockBorderWrapper"] li { margin: 0.2rem 0 !important; line-height: 1.45 !important; font-size: 0.92rem !important; }
 
-/* Sidebar Navigation: Exakte vertikale Ausrichtung aller Icons & Labels + Trennlinie vor Logout */
+/* Sidebar Navigation */
 section[data-testid="stSidebar"] hr {
     margin: 0.85rem 0 !important;
     border-color: rgba(148, 163, 184, 0.24) !important;
@@ -144,11 +252,12 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
 
 @media (max-width: 768px) {
     .block-container {
-        padding-top: 2rem;
+        padding-top: 1.8rem;
         padding-bottom: 1.5rem;
+        padding-left: 0.75rem !important;
+        padding-right: 0.75rem !important;
     }
-    /* Dashboard & AI-Brain KPIs sowie Check All / Wake All bleiben mobil nebeneinander */
-    .st-key-overview_kpi_row div[data-testid="stHorizontalBlock"],
+    /* AI-Brain KPIs sowie Check All / Wake All bleiben mobil nebeneinander */
     .st-key-ai_kpi_row div[data-testid="stHorizontalBlock"],
     .st-key-overview_action_row div[data-testid="stHorizontalBlock"] {
         display: flex !important;
@@ -156,7 +265,6 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
         flex-wrap: nowrap !important;
         gap: 0.45rem !important;
     }
-    .st-key-overview_kpi_row :is([data-testid="stColumn"], [data-testid="column"]),
     .st-key-ai_kpi_row :is([data-testid="stColumn"], [data-testid="column"]),
     .st-key-overview_action_row :is([data-testid="stColumn"], [data-testid="column"]) {
         width: auto !important;
@@ -165,30 +273,39 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
         flex: 1 1 0 !important;
         flex-basis: 0 !important;
     }
-    .st-key-overview_kpi_row div[data-testid="stMetric"],
     .st-key-ai_kpi_row div[data-testid="stMetric"] {
         padding: 4px 6px !important;
         border-radius: 8px !important;
     }
-    .st-key-overview_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"],
     .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] {
         min-height: 0 !important;
     }
-    .st-key-overview_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p,
     .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
         font-size: 0.66rem !important;
         overflow: hidden !important;
         text-overflow: ellipsis !important;
     }
-    .st-key-overview_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
     .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] {
         font-size: 0.94rem !important;
     }
     .st-key-overview_action_row div[data-testid="stButton"] > button {
-        min-height: 34px !important;
-        height: 34px !important;
-        font-size: 0.80rem !important;
-        padding: 0.2rem 0.35rem !important;
+        min-height: 40px !important;
+        height: 40px !important;
+        font-size: 0.86rem !important;
+        padding: 0.25rem 0.45rem !important;
+    }
+    .app-launch-btn {
+        padding: 0.85rem 0.92rem;
+    }
+    .app-launch-title {
+        font-size: 1.05rem;
+    }
+    .app-launch-status {
+        font-size: 0.80rem;
+    }
+    .app-fact-pill {
+        font-size: 0.75rem;
+        padding: 0.16rem 0.48rem;
     }
     section[data-testid="stSidebar"] :is([class*="st-key-nav_page_"], [class*="st-key-nav_logout_btn"]) div[data-testid="stButton"] > button {
         min-height: 52px !important;
@@ -198,17 +315,12 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
     }
 }
 
-/* Kompakte, horizontal scrollbare Markdown-Tabellen (z. B. Health-Übersicht) */
+/* Horizontal scrollbare Markdown-Tabellen (z. B. DB-Inspektor) */
 div[data-testid="stTable"],
 div[data-testid="stTable"] > div { overflow-x: auto !important; max-width: 100% !important; }
-div[data-testid="stElementContainer"]:has(.bot-dash-health-marker)
-    + div[data-testid="stElementContainer"]
-    table[data-testid="stTableStyledTable"] :is(th, td, [data-testid="stMarkdownContainer"] p) {
-    white-space: nowrap !important;
-}
 
-/* Unsichtbare Marker & Auth-Storage-Bridge ohne Layout-Abstand */
-div[data-testid="stElementContainer"]:has(:is(.bot-dash-health-marker, .bot-dash-auth-bridge)) {
+/* Unsichtbare Auth-Storage-Bridge ohne Layout-Abstand */
+div[data-testid="stElementContainer"]:has(.bot-dash-auth-bridge) {
     display: none !important; margin: 0 !important; padding: 0 !important; height: 0 !important;
 }
 div[data-testid="stElementContainer"]:has(:is(.ai-task-backdrop, #ai-brain-instant-backdrop)) {
