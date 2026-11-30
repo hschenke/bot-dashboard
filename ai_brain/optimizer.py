@@ -8,12 +8,13 @@ from typing import Any
 
 from ai_brain.capability import (
     estimate_model_capability,
+    is_deliberate_reasoning_model,
     is_fast_class_model,
     is_small_capacity_model,
 )
 from ai_brain.enums import BrainTier, ProbeStatus, ToolCategory
 from ai_brain.models import AIModelSpec, TierSequenceConfig, ToolSpec
-from ai_brain.pricing import compute_value_score
+from ai_brain.pricing import compute_paid_power_score
 from ai_brain.quotas import evaluate_model_quota, evaluate_tool_quota
 from ai_brain.tools.registry import is_extractor_capable, is_search_capable
 
@@ -21,15 +22,16 @@ DEFAULT_TEST_QUERY = "Python AI"
 DEFAULT_TEST_URL = "https://de.wikipedia.org/wiki/Python_(Programmiersprache)"
 
 _MODEL_SPEED_WEIGHTS: dict[BrainTier, float] = {
-    BrainTier.FAST: 0.06,
+    BrainTier.FAST: 0.08,
     BrainTier.STANDARD: 0.04,
     BrainTier.DEEP: 0.02,
 }
-_PAID_VALUE_SENSITIVITY: dict[BrainTier, float] = {
-    BrainTier.FAST: 0.50,
-    BrainTier.STANDARD: 0.45,
-    BrainTier.DEEP: 0.35,
-}
+_PAID_HIGH_PRECISION_SEARCH: frozenset[str] = frozenset(
+    {"gemini_google_search", "tavily_search", "serper_search", "firecrawl_search", "gemini_google_maps"}
+)
+_PAID_HIGH_PRECISION_EXTRACTORS: frozenset[str] = frozenset(
+    {"firecrawl_scrape", "jina_reader", "browserbase_fetch"}
+)
 
 
 def compute_speed_score(latency_ms: int, max_ms: int = 6000) -> float:
@@ -65,7 +67,7 @@ def compute_model_quality(model: AIModelSpec, status: ProbeStatus, latency_ms: i
         return 12.0
     cap = estimate_model_capability(model)
     if status == ProbeStatus.UNTESTED:
-        return round(max(15.0, min(95.0, cap * 0.75)), 1)
+        return round(max(15.0, min(96.0, cap * 0.85)), 1)
     speed = compute_speed_score(latency_ms, max_ms=8000)
     struct_bonus = 2.0 if model.supports_structured_output else -2.0
     return round(max(15.0, min(100.0, 0.92 * cap + 0.08 * speed + struct_bonus)), 1)
@@ -73,6 +75,54 @@ def compute_model_quality(model: AIModelSpec, status: ProbeStatus, latency_ms: i
 
 def _is_usable_status(status: ProbeStatus) -> bool:
     return status in {ProbeStatus.OK, ProbeStatus.UNTESTED}
+
+
+def _score_tool_for_tier(
+    tool: ToolSpec,
+    tier: BrainTier,
+    *,
+    usage_state: dict[str, Any] | None = None,
+    allow_paid: bool = False,
+) -> tuple[int, float]:
+    snap = evaluate_tool_quota(tool, usage_state)
+    speed = compute_speed_score(tool.last_latency_ms or 1200)
+    qual = tool.quality_score or 55.0
+    rel = tool.reliability_score or 60.0
+
+    if allow_paid:
+        # Paid-Opt-In: Präzisions-APIs & AI-Grounding nach vorn (auch wenn im 0%-Benchmark geschont/UNTESTED)
+        is_precision = tool.id in _PAID_HIGH_PRECISION_SEARCH or tool.id in _PAID_HIGH_PRECISION_EXTRACTORS
+        status_rank = 2 if (tool.last_status == ProbeStatus.OK or (is_precision and tool.last_status == ProbeStatus.UNTESTED)) else (
+            1 if tool.last_status == ProbeStatus.UNTESTED else 0
+        )
+        precision_bonus = 24.0 if is_precision else 0.0
+        if tool.id == "gemini_google_search":
+            precision_bonus += 6.0
+        elif tool.id == "firecrawl_scrape":
+            precision_bonus += 8.0
+        elif tool.id == "jina_reader":
+            precision_bonus += 5.0
+        if tier == BrainTier.FAST:
+            val = 0.42 * speed + 0.30 * qual + 0.28 * rel + precision_bonus
+        elif tier == BrainTier.STANDARD:
+            val = 0.25 * speed + 0.45 * qual + 0.30 * rel + precision_bonus
+        else:
+            rich_cat = 8.0 if tool.category in {ToolCategory.ACADEMIC_SEARCH, ToolCategory.COMMUNITY_SEARCH} else 4.0
+            val = 0.50 * qual + 0.30 * rel + 0.20 * speed + precision_bonus + rich_cat
+        return status_rank, val
+
+    budget_score = 100.0 if (snap.is_free and snap.limit == 0) else (20.0 + 80.0 * snap.budget_ratio if snap.is_free_available else 0.0)
+    free_pref = 15.0 if snap.is_free_available else 0.0
+    status_rank = 2 if tool.last_status == ProbeStatus.OK else 1
+    keyfree_bonus = 10.0 if not tool.requires_api_key else 0.0
+    if tier == BrainTier.FAST:
+        val = 0.48 * speed + 0.22 * rel + 0.15 * qual + 0.15 * budget_score + keyfree_bonus + free_pref
+    elif tier == BrainTier.STANDARD:
+        val = 0.28 * speed + 0.30 * qual + 0.27 * rel + 0.15 * budget_score + free_pref
+    else:
+        rich_cat = 10.0 if tool.category in {ToolCategory.ACADEMIC_SEARCH, ToolCategory.COMMUNITY_SEARCH} else 5.0
+        val = 0.45 * qual + 0.30 * rel + 0.15 * speed + 0.10 * budget_score + rich_cat + free_pref
+    return status_rank, val
 
 
 def _rank_tools_for_tier(
@@ -89,36 +139,35 @@ def _rank_tools_for_tier(
     if not usable:
         usable = [t for t in enabled if t.last_status != ProbeStatus.AUTH_MISSING]
 
-    def _score(t: ToolSpec) -> tuple[int, float]:
-        snap = evaluate_tool_quota(t, usage_state)
-        budget_score = 100.0 if (snap.is_free and snap.limit == 0) else (20.0 + 80.0 * snap.budget_ratio if snap.is_free_available else 0.0)
-        free_pref = 15.0 if snap.is_free_available else 0.0
-        status_rank = 2 if t.last_status == ProbeStatus.OK else 1
-        speed = compute_speed_score(t.last_latency_ms or 1200)
-        keyfree_bonus = 10.0 if not t.requires_api_key else 0.0
-        if tier == BrainTier.FAST:
-            val = 0.48 * speed + 0.22 * (t.reliability_score or 50.0) + 0.15 * t.quality_score + 0.15 * budget_score + keyfree_bonus + free_pref
-        elif tier == BrainTier.STANDARD:
-            val = 0.28 * speed + 0.30 * (t.quality_score or 50.0) + 0.27 * (t.reliability_score or 50.0) + 0.15 * budget_score + free_pref
-        else:
-            rich_cat = 10.0 if t.category in {ToolCategory.ACADEMIC_SEARCH, ToolCategory.COMMUNITY_SEARCH} else 5.0
-            val = 0.45 * (t.quality_score or 50.0) + 0.30 * (t.reliability_score or 50.0) + 0.15 * speed + 0.10 * budget_score + rich_cat + (0.0 if allow_paid else free_pref)
-        return status_rank, val
-
-    sorted_tools = sorted(usable, key=_score, reverse=True)
+    sorted_tools = sorted(
+        usable,
+        key=lambda t: _score_tool_for_tier(t, tier, usage_state=usage_state, allow_paid=allow_paid),
+        reverse=True,
+    )
     if tier == BrainTier.FAST:
         return sorted_tools
 
-    # Für Standard/Deep zuerst besten Vertreter jeder Kategorie wählen (inkl. AI Grounding)
+    # Für Standard/Deep zuerst besten Vertreter jeder Kategorie wählen (Paid: AI_GROUNDING zuerst!)
+    cat_order = (
+        (
+            ToolCategory.AI_GROUNDING,
+            ToolCategory.WEB_SEARCH,
+            ToolCategory.ACADEMIC_SEARCH,
+            ToolCategory.NEWS_SEARCH,
+            ToolCategory.COMMUNITY_SEARCH,
+        )
+        if allow_paid
+        else (
+            ToolCategory.WEB_SEARCH,
+            ToolCategory.NEWS_SEARCH,
+            ToolCategory.ACADEMIC_SEARCH,
+            ToolCategory.COMMUNITY_SEARCH,
+            ToolCategory.AI_GROUNDING,
+        )
+    )
     picked: list[ToolSpec] = []
     seen_ids: set[str] = set()
-    for cat in (
-        ToolCategory.WEB_SEARCH,
-        ToolCategory.NEWS_SEARCH,
-        ToolCategory.ACADEMIC_SEARCH,
-        ToolCategory.COMMUNITY_SEARCH,
-        ToolCategory.AI_GROUNDING,
-    ):
+    for cat in cat_order:
         for t in sorted_tools:
             if t.category == cat and t.id not in seen_ids:
                 picked.append(t)
@@ -136,25 +185,42 @@ def _score_model_for_tier(
     *,
     allow_paid: bool,
 ) -> tuple[int, int, float, float, float]:
-    """Berechnet Ranking-Schlüssel: Free = Best→Worst (Fast bevorzugt leichte Modelle), Paid = Bestes Preis-Leistungs-Verhältnis."""
+    """Ranking: Free = Best→Worst ($0), Paid = Power-First Frontier je Tier (klar stärker als Free!)."""
     if model.is_deep_agent and tier != BrainTier.DEEP:
         return 0, -1, -10.0, 0.0, 0.0
-    status_rank = 2 if model.last_status == ProbeStatus.OK else (1 if model.last_status == ProbeStatus.UNTESTED else 0)
+
     cap = estimate_model_capability(model)
     speed = compute_speed_score(model.last_latency_ms or 1500, max_ms=8000)
     small = is_small_capacity_model(model)
+
+    if allow_paid:
+        # Im 0%-Standard-Benchmark geschonte Paid-Only-Modelle (UNTESTED) dürfen nicht hinter Free-OK abrutschen!
+        if model.last_status == ProbeStatus.OK or (not model.is_free and model.last_status == ProbeStatus.UNTESTED):
+            status_rank = 2
+        elif model.last_status == ProbeStatus.UNTESTED:
+            status_rank = 1
+        else:
+            status_rank = 0
+
+        if tier == BrainTier.FAST:
+            tier_bucket = 0 if small else (1 if is_deliberate_reasoning_model(model) else 2)
+        else:
+            tier_bucket = 1 if not small else 0
+
+        power = compute_paid_power_score(model, tier)
+        verified_nudge = 0.25 if model.last_status == ProbeStatus.OK else 0.0
+        speed_w = _MODEL_SPEED_WEIGHTS[tier]
+        primary = (1.0 - speed_w) * power + speed_w * speed + verified_nudge
+        return status_rank, tier_bucket, primary, cap, speed
+
+    status_rank = 2 if model.last_status == ProbeStatus.OK else (1 if model.last_status == ProbeStatus.UNTESTED else 0)
     if tier == BrainTier.FAST:
         tier_bucket = 2 if (is_fast_class_model(model) and not small) else (1 if not small else 0)
     else:
         tier_bucket = 1 if not small else 0
 
     speed_w = _MODEL_SPEED_WEIGHTS[tier]
-    base_metric = (
-        compute_value_score(model, price_sensitivity=_PAID_VALUE_SENSITIVITY[tier])
-        if allow_paid
-        else cap
-    )
-    primary = (1.0 - speed_w) * base_metric + speed_w * speed
+    primary = (1.0 - speed_w) * cap + speed_w * speed
     return status_rank, tier_bucket, primary, cap, speed
 
 
@@ -189,20 +255,20 @@ def _format_rationale(
     tools: Iterable[ToolSpec],
     models: Iterable[AIModelSpec],
     usage_state: dict[str, Any] | None = None,
+    *,
+    paid_model_ids: list[str] | None = None,
 ) -> str:
     skipped = [
         f"{t.id} ({t.last_status.value})"
         for t in tools
         if t.enabled and t.last_status in {ProbeStatus.QUOTA_LIMITED, ProbeStatus.AUTH_MISSING, ProbeStatus.BLOCKED, ProbeStatus.ERROR}
     ]
-    paid_only = [m.id for m in models if m.enabled and not evaluate_model_quota(m, usage_state).is_free_available]
-    exhausted_t = [t.id for t in tools if t.enabled and not evaluate_tool_quota(t, usage_state).is_free_available]
     top_s = " → ".join(search_ids[:4]) or "–"
     top_m = " → ".join(model_ids[:3]) or "Heuristik"
+    paid_top = " → ".join((paid_model_ids or [])[:3])
+    paid_note = f" | Paid Power: {paid_top}" if paid_top and paid_top != top_m else ""
     skip_note = f" | Übersprungen: {', '.join(skipped[:3])}" if skipped else ""
-    paid_count = len(paid_only) + len(exhausted_t)
-    paid_note = f" | Paid-Opt-In (Preis-Leistung): {paid_count}" if paid_count else ""
-    return f"[{tier.value.upper()} · 0% Kosten · Best→Worst] Suche: {top_s} | Modelle: {top_m}{skip_note}{paid_note}"[:1150]
+    return f"[{tier.value.upper()}] Free ($0): {top_m} (Suche: {top_s}){paid_note}{skip_note}"[:1150]
 
 
 def optimize_tier_sequences(
@@ -213,7 +279,7 @@ def optimize_tier_sequences(
     force_overwrite: bool = False,
     usage_state: dict[str, Any] | None = None,
 ) -> dict[BrainTier, TierSequenceConfig]:
-    """Berechnet 0%-kostenfreie Sequenzen (und Paid-Opt-In-Ketten) für Fast, Standard & Deep."""
+    """Berechnet 0%-kostenfreie Sequenzen (Best→Worst) & Power-First Paid-Ketten für Fast, Standard & Deep."""
     search_tools = [t for t in tools if is_search_capable(t)]
     extractors = [t for t in tools if is_extractor_capable(t)]
     now = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
@@ -236,7 +302,9 @@ def optimize_tier_sequences(
 
         has_free_deep = any(m.is_deep_agent and _is_usable_status(m.last_status) for m in free_m_objs)
         has_paid_deep = any(m.is_deep_agent and _is_usable_status(m.last_status) for m in paid_m_objs)
-        rationale = _format_rationale(tier, free_s, free_m, tools, models, usage_state)
+        rationale = _format_rationale(
+            tier, free_s, free_m, tools, models, usage_state, paid_model_ids=paid_m
+        )
 
         if tier == BrainTier.FAST:
             cfg = TierSequenceConfig(

@@ -417,6 +417,149 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
         padding: 12px 16px !important;
         margin-bottom: 8px !important;
     }
+    /* AI-Brain Tabs: sauber horizontal scrollbar auf schmalen Smartphones */
+    div[data-testid="stTabs"] [role="tablist"] {
+        overflow-x: auto !important;
+        overflow-y: hidden !important;
+        flex-wrap: nowrap !important;
+        scrollbar-width: none !important;
+        -webkit-overflow-scrolling: touch;
+        gap: 0.25rem !important;
+    }
+    div[data-testid="stTabs"] [role="tablist"]::-webkit-scrollbar { display: none; }
+    div[data-testid="stTabs"] [role="tab"] {
+        flex: 0 0 auto !important;
+        white-space: nowrap !important;
+        padding: 0.42rem 0.68rem !important;
+        font-size: 0.84rem !important;
+    }
+    /* AI-Brain Mobile 2x2 Grid für Ablauf-Schritte & Log-KPIs */
+    .st-key-ai_opt_steps_row div[data-testid="stHorizontalBlock"],
+    .st-key-ai_logs_kpi_row div[data-testid="stHorizontalBlock"] {
+        display: grid !important;
+        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+        gap: 0.45rem !important;
+    }
+    .st-key-ai_opt_steps_row :is([data-testid="stColumn"], [data-testid="column"]),
+    .st-key-ai_logs_kpi_row :is([data-testid="stColumn"], [data-testid="column"]) {
+        width: auto !important;
+        min-width: 0 !important;
+        max-width: none !important;
+    }
+    /* AI-Brain Mobile kompakte Button-Zeilen (Testen / Toggle / Entfernen) */
+    .st-key-ai_model_actions div[data-testid="stHorizontalBlock"],
+    .st-key-ai_tool_actions div[data-testid="stHorizontalBlock"],
+    .st-key-ai_logs_actions div[data-testid="stHorizontalBlock"] {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        gap: 0.4rem !important;
+    }
+    .st-key-ai_model_actions :is([data-testid="stColumn"], [data-testid="column"]),
+    .st-key-ai_tool_actions :is([data-testid="stColumn"], [data-testid="column"]),
+    .st-key-ai_logs_actions :is([data-testid="stColumn"], [data-testid="column"]) {
+        width: auto !important;
+        min-width: 0 !important;
+        max-width: none !important;
+        flex: 1 1 0 !important;
+    }
+    .st-key-ai_model_actions div[data-testid="stButton"] > button,
+    .st-key-ai_tool_actions div[data-testid="stButton"] > button,
+    .st-key-ai_logs_actions div[data-testid="stButton"] > button {
+        font-size: 0.80rem !important;
+        padding: 0.25rem 0.35rem !important;
+        min-height: 36px !important;
+        height: 36px !important;
+    }
+    .ai-seq-grid {
+        grid-template-columns: 1fr !important;
+    }
+    [class*="st-key-ai_vault_list_"] div[data-testid="stHorizontalBlock"] {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        align-items: center !important;
+        gap: 0.45rem !important;
+    }
+    [class*="st-key-ai_vault_list_"] :is([data-testid="stColumn"], [data-testid="column"]):first-child {
+        flex: 1 1 auto !important;
+        min-width: 0 !important;
+        width: auto !important;
+    }
+    [class*="st-key-ai_vault_list_"] :is([data-testid="stColumn"], [data-testid="column"]):last-child {
+        flex: 0 0 128px !important;
+        min-width: 118px !important;
+        width: 128px !important;
+    }
+    [class*="st-key-ai_vault_list_"] div[data-testid="stButton"] > button {
+        font-size: 0.78rem !important;
+        padding: 0.2rem 0.35rem !important;
+        min-height: 36px !important;
+        height: 36px !important;
+    }
+}
+
+/* AI-Brain Sequencing & Compare Cards (Desktop 2-Spalten, Mobile 1-Spalte) */
+.ai-seq-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.65rem;
+    margin: 0.35rem 0 0.45rem 0;
+}
+.ai-seq-box {
+    background: rgba(15, 23, 42, 0.56);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 10px;
+    padding: 0.62rem 0.78rem;
+}
+.ai-seq-box--paid {
+    border-color: rgba(56, 189, 248, 0.38);
+    background: linear-gradient(180deg, rgba(14, 116, 144, 0.14), rgba(15, 23, 42, 0.62));
+}
+.ai-seq-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+    margin-bottom: 0.42rem;
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: #f1f5f9;
+}
+.ai-seq-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.28rem;
+    margin: 0.22rem 0 0.38rem 0;
+}
+.ai-seq-pill {
+    display: inline-flex;
+    align-items: center;
+    font-size: 0.72rem;
+    font-weight: 500;
+    padding: 0.14rem 0.46rem;
+    border-radius: 999px;
+    background: rgba(30, 41, 59, 0.88);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    color: #e2e8f0;
+    white-space: nowrap;
+}
+.ai-seq-pill--primary {
+    background: rgba(34, 197, 94, 0.16);
+    border-color: rgba(34, 197, 94, 0.45);
+    color: #dcfce7;
+    font-weight: 600;
+}
+.ai-seq-pill--paid {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.48);
+    color: #e0f2fe;
+    font-weight: 600;
+}
+.ai-seq-meta {
+    font-size: 0.74rem;
+    color: #94a3b8;
+    line-height: 1.38;
 }
 
 /* Horizontal scrollbare Markdown-Tabellen (z. B. DB-Inspektor) */

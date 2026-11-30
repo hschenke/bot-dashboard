@@ -45,6 +45,19 @@ _GEMINI_SKIP_PARTS = (
     "computer-use",
     "customtools",
     "thinking-exp",
+    "cyber-permissive",
+    "transcribe",
+    "translate",
+    "gemini-omni",
+    "gemini-decision",
+)
+_GEMINI_DEPRECATED_EXACT = frozenset(
+    {
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-3.5-flash",
+        "gemini-3.7-flash",
+    }
 )
 _GEMINI_TEXT_SERIES_RE = re.compile(
     r"^(?:gemini-(?:2\.5|3(?:\.[0-9]+)?|4(?:\.[0-9]+)?|5(?:\.[0-9]+)?|[3-9]-)|gemma-(?:3|4)|deep-research|learnlm)",
@@ -79,7 +92,9 @@ def _rank_gemini_candidate(spec: AIModelSpec) -> tuple[int, int, int, int, int, 
     low = spec.model_id.lower()
     m = _VERSION_RE.search(low)
     major = int(m.group(1)) if m else 0
-    minor = int(m.group(2)) if (m and m.group(2)) else (5 if "hydrogen" in low else 0)
+    minor = int(m.group(2)) if (m and m.group(2)) else (
+        9 if "carbon" in low else (8 if "neon" in low else (7 if "argon" in low else (5 if "hydrogen" in low else 0)))
+    )
     is_ga = 0 if is_preview_or_experimental_model(spec.model_id, spec.name) else 1
     is_alias = 0 if _DATED_CLONE_RE.search(low) else 1
     is_gemini_family = 1 if low.startswith("gemini-") else 0
@@ -165,7 +180,7 @@ def _discover_gemini_models(client: genai.Client) -> tuple[list[AIModelSpec], li
         raw_name = str(getattr(raw, "name", "") or "").strip()
         model_id = raw_name.removeprefix("models/").strip()
         low = model_id.lower()
-        if not low or any(skip in low for skip in _GEMINI_SKIP_PARTS):
+        if not low or low in _GEMINI_DEPRECATED_EXACT or any(skip in low for skip in _GEMINI_SKIP_PARTS):
             continue
         if not _GEMINI_TEXT_SERIES_RE.match(low):
             continue
@@ -179,6 +194,7 @@ def _discover_gemini_models(client: genai.Client) -> tuple[list[AIModelSpec], li
         tier, is_deep = _guess_gemini_tier(model_id)
         prov = ModelProvider.GEMINI_DEEP_AGENT if is_deep else ModelProvider.GOOGLE_GEMINI
         is_free_flag = infer_model_is_free(model_id, display, provider=prov)
+        is_gemma = low.startswith("gemma-")
         discovered.append(
             AIModelSpec(
                 id=validate_identifier(model_id, "Modell-ID"),
@@ -190,10 +206,12 @@ def _discover_gemini_models(client: genai.Client) -> tuple[list[AIModelSpec], li
                 free_quota_period="unlimited" if is_free_flag else "none",
                 paid_api_key_env="GEMINI_PAID_API_KEY",
                 supports_structured_output=not is_deep,
-                supports_google_search=not is_deep,
-                supports_url_context=not is_deep,
+                supports_google_search=(not is_deep and not is_gemma),
+                supports_url_context=(not is_deep and not is_gemma),
                 is_deep_agent=is_deep,
-                max_rpm=4 if is_deep else 15,
+                max_rpm=4 if is_deep else (60 if not is_free_flag else 15),
+                input_cost_per_1m=0.0 if is_gemma else None,
+                output_cost_per_1m=0.0 if is_gemma else None,
                 source="auto_discovered",
                 origin_apps=["gemini-api-discovery"],
                 notes="Automatisch über Gemini API (`models.list`) erkannt.",
@@ -325,6 +343,59 @@ def _discover_openrouter_free_models(api_key: str) -> list[AIModelSpec]:
     return specs[:24]
 
 
+def _discover_openrouter_paid_models(api_key: str) -> list[AIModelSpec]:
+    """Erkennt kuratierte Top-Frontier-Paid-Modelle über OpenRouter (nur bei Paid-Opt-In)."""
+    status, _, _, body = safe_http_request(
+        "GET",
+        "https://openrouter.ai/api/v1/models",
+        headers={**API_HEADERS, "Authorization": f"Bearer {api_key}"},
+        timeout_seconds=12.0,
+        max_bytes=5_000_000,
+    )
+    if status != 200 or not body:
+        return []
+    frontier_prefixes = ("anthropic/claude-", "openai/gpt-5", "openai/o3", "deepseek/deepseek-r1")
+    specs: list[AIModelSpec] = []
+    for entry in _parse_data_entries_resilient(body):
+        mid = str(entry.get("id") or "").strip()
+        low = mid.lower()
+        if not low or low.endswith(":free") or not low.startswith(frontier_prefixes):
+            continue
+        display = str(entry.get("name") or mid).strip()
+        if is_preview_or_experimental_model(mid, display):
+            continue
+        pricing = entry.get("pricing") or {}
+        in_cost = _parse_openrouter_per_1m(pricing.get("prompt"))
+        out_cost = _parse_openrouter_per_1m(pricing.get("completion"))
+        if in_cost <= 0.0 and out_cost <= 0.0:
+            continue
+        safe_id = validate_identifier(f"or/{mid.replace(':', '-')}"[:94], "OpenRouter-Paid-ID")
+        spec = AIModelSpec(
+            id=safe_id,
+            name=f"OpenRouter: {display[:100]}",
+            provider=ModelProvider.OPENAI_COMPATIBLE,
+            model_id=mid,
+            tier_hint=infer_model_tier(mid),
+            is_free=False,
+            free_quota_period="none",
+            api_key_env="OPENROUTER_API_KEY",
+            paid_api_key_env="OPENROUTER_PAID_API_KEY",
+            base_url="https://openrouter.ai/api/v1",
+            supports_google_search=False,
+            supports_url_context=False,
+            max_rpm=45,
+            source="auto_discovered",
+            origin_apps=["openrouter-paid-discovery"],
+            notes="Paid Frontier-Modell über OpenRouter (`allow_paid=True`).",
+            input_cost_per_1m=in_cost,
+            output_cost_per_1m=out_cost,
+        )
+        if estimate_model_capability(spec) >= 88.0:
+            specs.append(spec)
+    specs.sort(key=lambda m: (estimate_model_capability(m), -(m.input_cost_per_1m or 0.0)), reverse=True)
+    return specs[:6]
+
+
 def _sync_remote_manifest(
     repo: BrainRepository,
     manifest_url: str,
@@ -357,30 +428,37 @@ def _probe_candidate_models(
     bench: BrainBenchmarkRunner,
     *,
     usage_state: dict[str, Any] | None = None,
+    include_paid: bool = False,
     on_progress: ProgressCallback | None = None,
 ) -> list[tuple[AIModelSpec, ProbeStatus]]:
     if not candidates:
         return []
-    openai_items = [m for m in candidates if m.provider == ModelProvider.OPENAI_COMPATIBLE]
-    gemini_items = [m for m in candidates if m.provider != ModelProvider.OPENAI_COMPATIBLE]
+    parallel_items = [
+        m for m in candidates if m.provider == ModelProvider.OPENAI_COMPATIBLE or (include_paid and not m.is_free)
+    ]
+    parallel_ids = {m.id for m in parallel_items}
+    paced_items = [m for m in candidates if m.id not in parallel_ids]
     results: list[tuple[AIModelSpec, ProbeStatus]] = []
     total = len(candidates)
     done = 0
-    if openai_items:
+
+    def _probe_one(m: AIModelSpec) -> tuple[AIModelSpec, Any]:
+        # Free-Modelle bleiben strikt auf Free-Key; Paid-Only nutzt Paid-Key nur wenn include_paid=True
+        use_paid = bool(include_paid and not m.is_free)
+        return bench.probe_model(m, usage_state=usage_state, include_paid=use_paid)
+
+    if parallel_items:
         with ThreadPoolExecutor(max_workers=4) as pool:
-            for probed, entry in pool.map(
-                lambda m: bench.probe_model(m, usage_state=usage_state, include_paid=False),
-                openai_items,
-            ):
+            for probed, entry in pool.map(_probe_one, parallel_items):
                 done += 1
                 if on_progress:
                     on_progress(0.55 + 0.40 * (done / total), f"Prüfe neues Modell ({done}/{total}): `{probed.id}`...")
                 results.append((probed, entry.status))
-    for spec in gemini_items:
+    for spec in paced_items:
         done += 1
         if on_progress:
             on_progress(0.55 + 0.40 * (done / total), f"Prüfe neues Gemini-Modell ({done}/{total}): `{spec.id}`...")
-        probed, entry = bench.probe_model(spec, usage_state=usage_state, include_paid=False)
+        probed, entry = _probe_one(spec)
         results.append((probed, entry.status))
     return results
 
@@ -391,6 +469,7 @@ def _recheck_unhealthy_existing(
     bench: BrainBenchmarkRunner,
     *,
     usage_state: dict[str, Any] | None = None,
+    include_paid: bool = False,
     include_quota_tools: bool = False,
     on_progress: ProgressCallback | None = None,
 ) -> tuple[list[str], int, bool]:
@@ -398,8 +477,7 @@ def _recheck_unhealthy_existing(
         m
         for m in repo.list_models(enabled_only=True)
         if m.last_status in {ProbeStatus.QUOTA_LIMITED, ProbeStatus.ERROR}
-        and m.is_free
-        and secrets.has_model_key(m, allow_paid=False)
+        and ((m.is_free and secrets.has_model_key(m, allow_paid=False)) or (include_paid and not m.is_free and secrets.has_model_key(m, allow_paid=True)))
         and not is_preview_or_experimental_model(m.model_id, m.name)
     ]
     recovered: list[str] = []
@@ -411,7 +489,8 @@ def _recheck_unhealthy_existing(
                 f"Prüfe bisher limitiertes Modell ({idx}/{len(targets)}): `{model.id}`...",
             )
         was_quota = model.last_status == ProbeStatus.QUOTA_LIMITED
-        probed, entry = bench.probe_model(model, usage_state=usage_state, include_paid=False)
+        use_paid = bool(include_paid and not model.is_free)
+        probed, entry = bench.probe_model(model, usage_state=usage_state, include_paid=use_paid)
         repo.upsert_model(probed)
         if entry.status == ProbeStatus.OK:
             recovered.append(probed.id)
@@ -456,14 +535,24 @@ def _resolve_retry_model_ids(
     excluded_reasons: dict[str, str],
     *,
     quota_recovered: bool,
+    include_paid: bool = False,
 ) -> set[str]:
+    retry: set[str] = set()
     if quota_recovered:
-        return {
+        retry.update(
             mid
             for mid in excluded_models
             if excluded_reasons.get(mid, "legacy") in {"quota_limited", "legacy"}
-        }
-    return set()
+        )
+    if include_paid:
+        # Bei Paid-Opt-In vormals fehlgeschlagene Paid-Only-Modelle (nicht manuell gelöschte) erneut zulassen
+        retry.update(
+            mid
+            for mid in excluded_models
+            if excluded_reasons.get(mid, "") in {"quota_limited", "error", "legacy"}
+            and not infer_model_is_free(mid)
+        )
+    return retry
 
 
 def _persist_discovered_candidates(
@@ -473,6 +562,7 @@ def _persist_discovered_candidates(
     *,
     verify_discovered: bool,
     usage_state: dict[str, Any] | None = None,
+    include_paid: bool = False,
     on_progress: ProgressCallback | None = None,
 ) -> tuple[list[str], list[str]]:
     if not candidates:
@@ -488,7 +578,7 @@ def _persist_discovered_candidates(
         return added, unhealthy
 
     for probed, status in _probe_candidate_models(
-        candidates, bench, usage_state=usage_state, on_progress=on_progress
+        candidates, bench, usage_state=usage_state, include_paid=include_paid, on_progress=on_progress
     ):
         if status in {ProbeStatus.ERROR, ProbeStatus.QUOTA_LIMITED}:
             unhealthy.append(probed.id)
@@ -512,10 +602,11 @@ def auto_sync_catalog(
     manifest_url: str = "",
     runner: UnifiedLLMRunner | None = None,
     verify_discovered: bool = True,
+    include_paid: bool = False,
     include_quota_tools: bool = False,
     on_progress: ProgressCallback | None = None,
 ) -> DiscoverySummary:
-    """Erkennt neue/reaktivierte stabile Modelle & Tools; schließt Preview-/Experimental-Modelle strikt aus."""
+    """Erkennt neue/reaktivierte stabile Free- & Paid-Modelle sowie Tools (ohne Previews)."""
     from ai_brain.tools.searxng import build_searxng_tool, discover_verified_searxng_pool
 
     probe_runner = runner or UnifiedLLMRunner(secrets, genai_client=genai_client)
@@ -531,6 +622,7 @@ def auto_sync_catalog(
             secrets,
             bench,
             usage_state=usage_state,
+            include_paid=include_paid,
             include_quota_tools=include_quota_tools,
             on_progress=on_progress,
         )
@@ -543,6 +635,7 @@ def auto_sync_catalog(
         excluded_models,
         excluded_m_reasons,
         quota_recovered=quota_recovered,
+        include_paid=include_paid,
     )
     added_models, added_tools, skipped_excluded = _sync_new_builtins(
         repo, secrets, excluded_models, excluded_tools, retry_model_ids=retry_ids
@@ -601,7 +694,7 @@ def auto_sync_catalog(
             for pid in gem_previews:
                 if pid not in existing_ids and pid not in skipped_previews:
                     skipped_previews.append(pid)
-            _collect(gem_found, limit=20)
+            _collect(gem_found, limit=24)
         except Exception as exc:
             warnings.append(f"Gemini Auto-Discovery: {exc}")
 
@@ -633,11 +726,21 @@ def auto_sync_catalog(
     if or_key:
         sources.append("openrouter-free")
         if on_progress:
-            on_progress(0.50, "Frage OpenRouter `:free`-Modelle ab...")
+            on_progress(0.49, "Frage OpenRouter `:free`-Modelle ab...")
         try:
             _collect(_discover_openrouter_free_models(or_key), limit=8)
         except Exception as exc:
             warnings.append(f"OpenRouter Auto-Discovery: {exc}")
+
+    or_paid_key = secrets.resolve_key("OPENROUTER_PAID_API_KEY")
+    if include_paid and or_paid_key:
+        sources.append("openrouter-paid")
+        if on_progress:
+            on_progress(0.52, "Frage OpenRouter Paid-Frontier-Modelle ab...")
+        try:
+            _collect(_discover_openrouter_paid_models(or_paid_key), limit=6)
+        except Exception as exc:
+            warnings.append(f"OpenRouter Paid-Discovery: {exc}")
 
     if manifest_url.strip():
         sources.append("remote-manifest")
@@ -656,6 +759,7 @@ def auto_sync_catalog(
         bench,
         verify_discovered=verify_discovered,
         usage_state=usage_state,
+        include_paid=include_paid,
         on_progress=on_progress,
     )
     added_models.extend(cand_added)

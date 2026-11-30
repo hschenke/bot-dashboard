@@ -608,3 +608,111 @@ def test_ai_logs_tab_renders_access_entries_and_clears_logs(
     assert any("Zugriffs-Logs geleert" in i.value for i in at.info)
 
 
+def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from ai_brain import BrainGenerationResult, BrainTier, ProbeStatus
+    from src.ui.styles import _STATIC_CSS
+    from streamlit.testing.v1 import AppTest
+
+    db_file = tmp_path / "ai_view_v024.db"
+    monkeypatch.setenv("BRAIN_SQLITE_PATH", str(db_file))
+    with create_dashboard_brain(AppSettings(brain_sqlite_path=str(db_file))) as b:
+        b.set_secret("GEMINI_FREE_API_KEY", "AIzaSyFreeUiKey123")
+        b.set_secret("GEMINI_PAID_API_KEY", "AIzaSyPaidUiKey123")
+
+    class _FakeUiGenAI:
+        def __init__(self, **_kw: object) -> None:
+            self.interactions = SimpleNamespace(
+                create=lambda **_ckw: SimpleNamespace(status="completed", output_text="OK", steps=[])
+            )
+            self.models = SimpleNamespace(list=lambda: [])
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _FakeUiGenAI)
+    monkeypatch.setattr(
+        "ai_brain.brain.AIWebsearchBrain.compare_free_vs_paid",
+        lambda self, query, **_kw: (
+            BrainGenerationResult(
+                text=f"Free-Antwort zu {query}",
+                tier=BrainTier.STANDARD,
+                model_used="gemini-4-hydrogen",
+                latency_ms=420,
+                thinking_level="medium",
+            ),
+            BrainGenerationResult(
+                text=f"Paid-Frontier-Antwort zu {query}",
+                tier=BrainTier.STANDARD,
+                model_used="gemini-4-neon",
+                latency_ms=890,
+                thinking_level="high",
+            ),
+        ),
+    )
+
+    def _app() -> None:
+        import os
+
+        from src.config.settings import AppSettings
+        from src.domain.enums import AuthRole
+        from src.ui.views.ai_view import render_ai_view
+
+        render_ai_view(AppSettings(brain_sqlite_path=os.environ["BRAIN_SQLITE_PATH"]), role=AuthRole.ADMIN)
+
+    at = AppTest.from_function(_app).run()
+    assert not at.exception
+
+    # 1. Sequencing-Tab zeigt Free-vs-Paid-Vergleichskarten & Paid-Editor
+    seq_markdowns = "\n".join(m.value for m in at.tabs[0].markdown)
+    assert "ai-seq-grid" in seq_markdowns
+    assert "ai-seq-box--paid" in seq_markdowns
+    assert "gemini-4-carbon" in seq_markdowns
+    assert any("Paid Power" in ti.label for ti in at.tabs[0].text_input)
+
+    # 2. AI-Tab zeigt alle 11 Werkskatalog-Modelle, Free/Paid-Filter & Einzel-Test-Button
+    all_models_df = at.tabs[1].dataframe[0].value
+    assert len(all_models_df) == 11
+    assert "Power" in list(all_models_df.columns)
+    budget_radio = next(r for r in at.tabs[1].radio if r.key == "ai_models_budget_filter")
+    at = budget_radio.set_value("💳 Paid").run()
+    assert not at.exception
+    paid_df = at.tabs[1].dataframe[0].value
+    assert len(paid_df) == 3
+    assert set(paid_df["Name"]) == {"Gemini 4 Carbon", "Gemini 4 Neon", "Gemini 4 Argon"}
+
+    # Einzel-Test für Paid-Modell gemini-4-carbon
+    model_sel = next(s for s in at.tabs[1].selectbox if s.key == "ai_model_quick_sel")
+    at = model_sel.set_value("gemini-4-carbon").run()
+    probe_btn = next(b for b in at.tabs[1].button if b.key == "ai_model_probe_btn")
+    at = probe_btn.click().run()
+    assert not at.exception
+    assert any("gemini-4-carbon" in s.value and "OK" in s.value for s in at.success)
+
+    reopened = create_dashboard_brain(AppSettings(brain_sqlite_path=str(db_file)))
+    carbon = reopened.get_model("gemini-4-carbon")
+    assert carbon is not None and carbon.last_status == ProbeStatus.OK
+    reopened.close()
+
+    # 3. Check-Tab unterstützt Free-vs-Paid Compare-Modus ohne Fehler
+    check_tab = at.tabs[4]
+    query_in = check_tab.text_input[0]
+    mode_sel = check_tab.selectbox[1]
+    query_in.set_value("KI Trends 2026")
+    mode_sel.set_value("compare (🆓 Free vs 💳 Paid Vergleich)")
+    at = check_tab.button[0].click().run()
+    assert not at.exception
+    check_mds = "\n".join(m.value for m in at.tabs[4].markdown)
+    assert "Free-Antwort zu KI Trends 2026" in check_mds
+    assert "Paid-Frontier-Antwort zu KI Trends 2026" in check_mds
+
+    # 4. Mobile-First CSS-Selektoren sind konsistent verankert
+    for css_hook in (
+        "ai_opt_steps_row",
+        "ai_logs_kpi_row",
+        "ai_model_actions",
+        "ai_tool_actions",
+        "ai_vault_list_",
+        ".ai-seq-grid",
+    ):
+        assert css_hook in _STATIC_CSS

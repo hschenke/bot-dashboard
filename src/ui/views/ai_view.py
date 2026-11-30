@@ -97,11 +97,6 @@ def _run_pipeline_action(
 def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> None:
     """Rendert das zentrale AI-Brain zur Modell-, Tool-, Vault- & Sequenz-Steuerung."""
     st.header("🧠 AI-Brain")
-    st.caption(
-        "Zentrale Schaltstelle für kostenfreie & optionale Paid-AI-Modelle, Websearch-Tools, "
-        "API-Key-Vault und automatischen Benchmark-Sequencer (Fast, Standard & Deep)."
-    )
-
     is_admin = role == AuthRole.ADMIN
     brain = create_dashboard_brain(settings)
     try:
@@ -112,6 +107,14 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
             ui_state.sequences,
             ui_state.latest_benchmark,
         )
+        paid_ready = any(s.is_configured and s.key_tier == "paid" for s in secret_statuses)
+        free_ready = any(s.is_configured and s.key_tier in {"free", "legacy"} for s in secret_statuses)
+        paid_count = sum(1 for m in models if m.enabled and not m.is_free)
+        st.caption(
+            f"Free: {'🟢 Ready' if free_ready else '⚪ Key missing'} · "
+            f"Paid Frontier: {'🟢 Ready' if paid_ready else '⚪ Opt-In Key missing'} ({paid_count} Paid-Modelle)"
+        )
+
         with st.container(key="ai_kpi_row"):
             k1, k2, k3 = st.columns(3)
             with k1:
@@ -131,37 +134,35 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
             key="ai_top_btn_pipeline",
             disabled=not is_admin,
             width="stretch",
-            help="Führt den kompletten Ablauf aus: Discover (stabile Modelle, ohne Previews) → Benchmark & Optimize → Unblock Tools → Prune Failing.",
+            help="Führt Discover → Benchmark & Optimize (Free + Paid Sequenzen) → Unblock → Prune aus.",
         )
 
         with st.expander("⚙️ Ablauf-Optionen (Schritte, Kontingent & Paid-Check)", expanded=False):
-            s1, s2, s3, s4 = st.columns(4)
-            with s1:
-                step_discover = st.checkbox("🔎 Discover", value=True, key="ai_opt_discover", disabled=not is_admin)
-            with s2:
-                step_bench = st.checkbox("🚀 Benchmark", value=True, key="ai_opt_benchmark", disabled=not is_admin)
-            with s3:
-                step_unblock = st.checkbox("🔓 Unblock", value=True, key="ai_opt_unblock", disabled=not is_admin)
-            with s4:
-                step_prune = st.checkbox("🧹 Prune Failing", value=True, key="ai_opt_prune", disabled=not is_admin)
+            with st.container(key="ai_opt_steps_row"):
+                s1, s2, s3, s4 = st.columns(4)
+                with s1:
+                    step_discover = st.checkbox("🔎 Discover", value=True, key="ai_opt_discover", disabled=not is_admin)
+                with s2:
+                    step_bench = st.checkbox("🚀 Benchmark", value=True, key="ai_opt_benchmark", disabled=not is_admin)
+                with s3:
+                    step_unblock = st.checkbox("🔓 Unblock", value=True, key="ai_opt_unblock", disabled=not is_admin)
+                with s4:
+                    step_prune = st.checkbox("🧹 Prune Failing", value=True, key="ai_opt_prune", disabled=not is_admin)
             include_quota_tools = st.checkbox(
                 "🎟️ Kontingent-Tools im Benchmark mittesten (verbraucht 1 Query/Session)",
                 value=False,
                 key="ai_opt_include_quota_tools",
                 disabled=not is_admin,
-                help=(
-                    "Standardmäßig AUS zum Schonen begrenzter Free-Kontingente (z. B. Browserbase 60/Mo, "
-                    "Serper 2.500 Total, Tavily 1.000/Mo, Gemini Grounding). Unlimited-Tools werden immer live geprüft."
-                ),
+                help="Standardmäßig AUS zum Schonen begrenzter Free-Kontingente (Tavily, Serper, Firecrawl, Browserbase, Grounding).",
             )
             include_paid = st.checkbox(
-                "💳 Paid-Only-Modelle im Benchmark mitprüfen (nur Paid-Key · minimale Token-Kosten)",
+                "💳 Paid-Only-Modelle in Discover & Benchmark einbeziehen (nur Paid-Key · minimale Kosten)",
                 value=False,
                 key="ai_opt_include_paid",
                 disabled=not is_admin,
                 help=(
-                    "Standardmäßig strikt $0 (nur Free-Tier-Key). Aktiviert sendet der Benchmark je 1 Mini-Prompt "
-                    "(< $0,001) an Paid-Only-Modelle über den Paid-Key; Free-Tier-Modelle & Tools bleiben kostenfrei."
+                    "Standardmäßig strikt $0 (nur Free-Tier-Key). Aktiviert werden Gemini 4 Carbon/Neon/Argon & OpenRouter-Paid "
+                    "über den Paid-Key live geprüft (< $0,001 je Probe); Free-Modelle & Tools bleiben kostenfrei."
                 ),
             )
 

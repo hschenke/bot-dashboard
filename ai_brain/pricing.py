@@ -1,4 +1,4 @@
-"""Modell-Kosten-Schätzung (USD je 1M Tokens) & Kapazitäts-Signale für kostenbewusstes Sequencing."""
+"""Modell-Kosten-Schätzung (USD je 1M Tokens) & Paid-Power-Signale für das Sequencing."""
 
 from __future__ import annotations
 
@@ -7,12 +7,14 @@ import re
 from ai_brain.capability import (
     compute_capability_adjustment,
     estimate_model_capability,
+    is_deliberate_reasoning_model,
+    is_frontier_fast_model,
     is_small_capacity_model,
 )
 from ai_brain.enums import BrainTier, ModelProvider
 from ai_brain.models import AIModelSpec
 
-# Verifizierte Token-Preise (Input, Output in USD je 1M Tokens, Stand Nov 2026).
+# Verifizierte Token-Preise (Input, Output in USD je 1M Tokens, Stand Dez 2026).
 # Spezifischere Keys stehen vor allgemeineren Präfixen.
 _KNOWN_TOKEN_RATES_PER_1M: tuple[tuple[str, tuple[float, float]], ...] = (
     ("gemini-2.0-flash-lite", (0.075, 0.30)),
@@ -31,9 +33,16 @@ _KNOWN_TOKEN_RATES_PER_1M: tuple[tuple[str, tuple[float, float]], ...] = (
     ("gemini-3.1-pro", (2.00, 12.00)),
     ("gemini-3-pro", (2.00, 12.00)),
     ("gemini-4-hydrogen", (1.50, 7.50)),
-    ("gemini-4-argon", (2.00, 10.00)),
-    ("gemini-4-carbon", (2.00, 10.00)),
+    ("gemini-4-neon", (3.00, 15.00)),
+    ("gemini-4-argon", (4.00, 20.00)),
+    ("gemini-4-carbon", (4.00, 20.00)),
     ("deep-research", (2.00, 12.00)),
+    ("claude-opus", (5.00, 25.00)),
+    ("claude-sonnet", (3.00, 15.00)),
+    ("claude-haiku", (0.80, 4.00)),
+    ("gpt-5", (2.50, 15.00)),
+    ("o3-mini", (1.10, 4.40)),
+    ("o4-mini", (1.10, 4.40)),
     ("llama-3.1-8b-instant", (0.05, 0.08)),
     ("gpt-oss-20b", (0.075, 0.30)),
     ("gpt-oss-120b", (0.15, 0.60)),
@@ -43,11 +52,18 @@ _KNOWN_TOKEN_RATES_PER_1M: tuple[tuple[str, tuple[float, float]], ...] = (
     ("qwen-qwq-32b", (0.29, 0.59)),
     ("qwen3-32b", (0.29, 0.59)),
     ("deepseek-r1-distill", (0.75, 0.99)),
+    ("deepseek-r1", (0.55, 2.19)),
+    ("deepseek-v3", (0.27, 1.10)),
 )
+
+_MINI_WORD_RE = re.compile(r"(?:^|[-_/: ])mini(?:$|[-_/: ])")
+_PAID_ONLY_PRO_RE = re.compile(r"(?:^|[-_/: ])pro(?:$|[-_/: ])")
+_PAID_ONLY_MARKERS = ("deep-research", "argon", "carbon", "neon", "ultra")
 
 __all__ = [
     "compute_capability_adjustment",
     "compute_cost_score",
+    "compute_paid_power_score",
     "compute_value_score",
     "estimate_blended_cost_per_1m",
     "estimate_model_capability",
@@ -76,9 +92,11 @@ def resolve_model_token_costs(model: AIModelSpec) -> tuple[float, float]:
     if "flash-lite" in slug:
         return 0.25, 1.25
     if "flash" in slug:
-        return 0.60, 3.00
+        return 0.75, 3.75
+    if "neon" in slug:
+        return 3.00, 15.00
     if any(tok in slug for tok in ("-pro", "argon", "carbon", "ultra")):
-        return 2.00, 10.00
+        return 4.00, 20.00
     if "hydrogen" in slug:
         return 1.50, 7.50
     if model.provider == ModelProvider.OPENAI_COMPATIBLE:
@@ -90,13 +108,8 @@ def resolve_model_token_costs(model: AIModelSpec) -> tuple[float, float]:
     if model.tier_hint == BrainTier.FAST:
         return 0.25, 1.25
     if model.tier_hint == BrainTier.DEEP:
-        return 2.00, 10.00
-    return 0.75, 3.50
-
-
-_MINI_WORD_RE = re.compile(r"(?:^|[-_/: ])mini(?:$|[-_/: ])")
-_PAID_ONLY_PRO_RE = re.compile(r"(?:^|[-_/: ])pro(?:$|[-_/: ])")
-_PAID_ONLY_MARKERS = ("deep-research", "argon", "carbon", "ultra")
+        return 3.00, 15.00
+    return 0.75, 3.75
 
 
 def infer_model_is_free(
@@ -140,6 +153,35 @@ def compute_value_score(model: AIModelSpec, *, price_sensitivity: float = 0.45) 
     return round(min(100.0, raw * 1.6), 1)
 
 
+def compute_paid_power_score(model: AIModelSpec, tier: BrainTier) -> float:
+    """Bewertet Paid-Modelle strikt nach Qualität & Tier-Eignung (Paid liefert klar mehr Power als Free)."""
+    cap = estimate_model_capability(model)
+    blended = max(0.0, estimate_blended_cost_per_1m(model))
+    deliberate = is_deliberate_reasoning_model(model)
+    fast_frontier = is_frontier_fast_model(model)
+
+    if tier == BrainTier.DEEP:
+        # Maximale Reasoning-Stärke zuerst (Carbon > Neon > Argon > Hydrogen > 3.8 Flash)
+        paid_frontier_boost = 2.0 if (not model.is_free and cap >= 92.0) else 0.0
+        return round(min(100.0, cap + paid_frontier_boost), 1)
+
+    if tier == BrainTier.STANDARD:
+        # Schnelle Frontier-Intelligenz zuerst (Neon > Carbon > Argon > Hydrogen > 3.8 Flash)
+        speed_fit = 2.2 if (fast_frontier and not model.is_free) else (0.6 if fast_frontier else 0.0)
+        deliberate_trim = -0.4 if deliberate else 0.0
+        cost_nudge = -min(1.2, blended * 0.08)
+        return round(min(100.0, cap + speed_fit + deliberate_trim + cost_nudge), 1)
+
+    # Paid FAST: Schnelle Top-Workhorses (Hydrogen / 3.8-Flash / 3.6-Flash / 3.5-Lite) vor langsamen Deep-Modellen
+    if deliberate:
+        return round(max(20.0, cap - 16.0), 1)
+    if not model.is_free and blended > 4.0:
+        return round(max(20.0, cap - 10.0), 1)
+    sweet_spot = 3.0 if ("hydrogen" in model.id.lower() or "3.8-flash" in model.id.lower()) else 0.0
+    cost_nudge = -min(3.0, blended * 0.45)
+    return round(min(100.0, cap + sweet_spot + cost_nudge), 1)
+
+
 def format_model_budget_label(model: AIModelSpec) -> str:
     """Kurze Budget-Einstufung für die AI-Modelle-Tabelle."""
     if not model.is_free:
@@ -147,4 +189,3 @@ def format_model_budget_label(model: AIModelSpec) -> str:
     if estimate_blended_cost_per_1m(model) == 0.0:
         return "🆓 $0 Forever"
     return "🆓 Free Tier"
-

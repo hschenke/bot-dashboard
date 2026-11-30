@@ -24,38 +24,38 @@ def _set_feedback(level: str, message: str) -> None:
     st.session_state["ai_brain_feedback"] = {"level": level, "message": message}
 
 
-def _render_secret_table_rows(entries: list[SecretStatusEntry], *, is_admin: bool) -> None:
-    for s in entries:
-        tier_badge = _TIER_LABELS.get(s.key_tier, "🔑 Key")
-        c_name, c_action, c_meta, c_time = st.columns([1.8, 1.35, 2.25, 1.0], vertical_alignment="center")
-        with c_name:
-            st.markdown(f"**`{s.env_name}`**")
-            st.caption(tier_badge)
-        with c_action:
-            if is_admin:
-                btn_lbl = "🔄 Set (••••••••)" if s.is_configured else "🔑 Missing Key"
-                st.button(
-                    btn_lbl,
-                    key=f"ai_vault_row_btn_{s.env_name}",
-                    help="Klicken zum Eintragen, Überschreiben & Testen",
-                    on_click=queue_secret_dialog_on_click,
-                    args=(s.env_name, None, s.model_dump()),
-                    width="stretch",
-                )
-            else:
-                st.caption("🟢 Set (••••••••)" if s.is_configured else "🔑 Missing Key")
-        with c_meta:
-            usage = ", ".join(s.affected_items[:3]) or "Optional"
-            st.caption(f"{s.source} · {usage}")
-        with c_time:
-            st.caption(format_iso_timestamp(s.updated_at) if s.updated_at else "–")
+def _render_secret_table_rows(
+    entries: list[SecretStatusEntry], *, is_admin: bool, section_key: str
+) -> None:
+    with st.container(key=f"ai_vault_list_{section_key}"):
+        for s in entries:
+            tier_badge = _TIER_LABELS.get(s.key_tier, "🔑 Key")
+            usage = ", ".join(s.affected_items[:2]) or "Optional"
+            ts_txt = f" · {format_iso_timestamp(s.updated_at)}" if s.updated_at else ""
+            c_info, c_action = st.columns([2.2, 1.2], vertical_alignment="center")
+            with c_info:
+                st.markdown(f"**`{s.env_name}`** · {tier_badge}")
+                st.caption(f"{s.source} · {usage}{ts_txt}")
+            with c_action:
+                if is_admin:
+                    btn_lbl = "🔄 Set (••••)" if s.is_configured else "🔑 Missing Key"
+                    st.button(
+                        btn_lbl,
+                        key=f"ai_vault_row_btn_{s.env_name}",
+                        help="Klicken zum Eintragen, Überschreiben & Testen",
+                        on_click=queue_secret_dialog_on_click,
+                        args=(s.env_name, None, s.model_dump()),
+                        width="stretch",
+                    )
+                else:
+                    st.caption("🟢 Set (••••)" if s.is_configured else "🔑 Missing Key")
 
 
 def _render_ai_keys_section(ai_entries: list[SecretStatusEntry], *, is_admin: bool) -> None:
     st.subheader("🧠 AI-Modelle API-Keys (Free-Tier & Paid-Tier)")
     st.caption(
-        "Strikte Kostentrennung: Standardmäßig kostenlos (`allow_paid=False`) über den **Free-Tier-Key**. "
-        "Der **Paid-Tier-Key** wird erst bei explizitem Opt-In (`allow_paid=True`) oder Paid-Only-Modellen aktiv."
+        "Strikte Kostentrennung: Free (`allow_paid=False`) nutzt nur den **Free-Tier-Key**; "
+        "**Paid-Tier-Key** schaltet Gemini 4 Carbon/Neon/Argon & Paid Frontier frei."
     )
     has_vault_gemini = any(
         s.env_name in {"GEMINI_FREE_API_KEY", "GEMINI_PAID_API_KEY", "GEMINI_API_KEY"} and "Vault" in s.source
@@ -72,13 +72,13 @@ def _render_ai_keys_section(ai_entries: list[SecretStatusEntry], *, is_admin: bo
             "`GEMINI_API_KEY` kann jetzt direkt in **Streamlit Cloud → App Settings → Secrets** gelöscht werden "
             "(die App hat dort keinen Schreibzugriff; danach verschwindet der Legacy-Eintrag automatisch)."
         )
-    _render_secret_table_rows(ai_entries, is_admin=is_admin)
+    _render_secret_table_rows(ai_entries, is_admin=is_admin, section_key="ai")
 
 
 def _render_tool_keys_section(tool_entries: list[SecretStatusEntry], *, is_admin: bool) -> None:
     st.subheader("🔧 Websearch & Tool API-Keys")
-    st.caption("Optionale API-Keys für Websearch- & Extraktions-Tools (alle Write-Only im Vault verschlüsselt).")
-    _render_secret_table_rows(tool_entries, is_admin=is_admin)
+    st.caption("Optionale API-Keys für Websearch- & Extraktions-Tools (Write-Only im Vault verschlüsselt).")
+    _render_secret_table_rows(tool_entries, is_admin=is_admin, section_key="tools")
 
 
 def _render_fleet_access_section(

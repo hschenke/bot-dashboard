@@ -336,7 +336,9 @@ class AIWebsearchBrain:
                 new_rationale = (
                     seq.optimization_rationale
                     if seq.manual_override and not rationale_stale
-                    else _format_rationale(seq.tier, new_s, new_m, all_tools, all_models, usage_state)
+                    else _format_rationale(
+                        seq.tier, new_s, new_m, all_tools, all_models, usage_state, paid_model_ids=new_pm
+                    )
                 )
                 self._repo.upsert_sequence(
                     seq.model_copy(
@@ -596,11 +598,14 @@ class AIWebsearchBrain:
 
     @staticmethod
     def _select_quick_verify_model(models: list[AIModelSpec]) -> AIModelSpec:
+        from ai_brain.capability import estimate_model_capability
+
         def _rank(m: AIModelSpec) -> tuple[bool, int, int, float, str]:
             mid = m.model_id.lower()
             tier_rank = 0 if "lite" in mid else (1 if "flash" in mid else 2)
             lat = m.last_latency_ms if m.last_latency_ms > 0 else 999_999
-            return (m.is_deep_agent, tier_rank, lat, -m.quality_score, m.id)
+            cap = estimate_model_capability(m)
+            return (m.is_deep_agent, tier_rank, lat, -cap, m.id)
 
         return min(models, key=_rank)
 
@@ -665,6 +670,42 @@ class AIWebsearchBrain:
             self._repo.upsert_tool(ut)
         updated_seqs = self._repo.list_sequences()
         if ut.last_status != tool.last_status or entry.status == ProbeStatus.OK:
+            seqs = optimize_tier_sequences(
+                self._repo.list_models(),
+                self._repo.list_tools(),
+                updated_seqs,
+                force_overwrite=False,
+                usage_state=self._repo.load_usage_quotas(),
+            )
+            updated_seqs = {t: self._repo.upsert_sequence(seq) for t, seq in seqs.items()}
+        self._merge_entries_into_latest_benchmark([entry], updated_seqs)
+        return entry
+
+    def probe_single_model(
+        self,
+        model_id: str,
+        *,
+        include_paid: bool | None = None,
+    ) -> BenchmarkEntry:
+        """Testet gezielt genau ein AI-Modell live (Paid-Only automatisch über Paid-Key)."""
+        model = self._repo.get_model(model_id)
+        if model is None:
+            raise BrainValidationError(f"Modell '{model_id}' nicht gefunden.")
+        self._refresh_runtime_secrets()
+        bench = BrainBenchmarkRunner(self._repo, self._secrets, self._runner)
+        usage_state = self._repo.load_usage_quotas()
+        use_paid = (not model.is_free) if include_paid is None else bool(include_paid)
+        um, entry = bench.probe_model(
+            model,
+            usage_state=usage_state,
+            include_paid=use_paid,
+            force_paid_key=bool(include_paid is True),
+            timeout_seconds=35.0,
+        )
+        if um != model:
+            self._repo.upsert_model(um)
+        updated_seqs = self._repo.list_sequences()
+        if um.last_status != model.last_status or entry.status == ProbeStatus.OK:
             seqs = optimize_tier_sequences(
                 self._repo.list_models(),
                 self._repo.list_tools(),
@@ -839,6 +880,7 @@ class AIWebsearchBrain:
         manifest_url: str = "",
         *,
         verify_discovered: bool = True,
+        include_paid: bool = False,
         include_quota_tools: bool = False,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> DiscoverySummary:
@@ -849,6 +891,7 @@ class AIWebsearchBrain:
             manifest_url=manifest_url,
             runner=self._runner,
             verify_discovered=verify_discovered,
+            include_paid=include_paid,
             include_quota_tools=include_quota_tools,
             on_progress=on_progress,
         )
@@ -923,6 +966,7 @@ class AIWebsearchBrain:
                 cb(0.05, "Prüfe Quota-Recovery & neue Modelle/Tools...")
                 discovery = self.auto_sync(
                     verify_discovered=True,
+                    include_paid=include_paid,
                     include_quota_tools=include_quota_tools,
                     on_progress=cb,
                 )
@@ -1285,6 +1329,39 @@ class AIWebsearchBrain:
             summary=f"{len(res.citations)} Quellen · {query[:85]}",
         )
         return res
+
+    def compare_free_vs_paid(
+        self,
+        query: str,
+        *,
+        tier: BrainTier | str = BrainTier.STANDARD,
+        language: str = "de",
+        system_instruction: str = "",
+        use_maps: bool | None = None,
+    ) -> tuple[BrainGenerationResult, BrainGenerationResult]:
+        """Führt Free- und Paid-Ask parallel für einen direkten Qualitäts- & Latenzvergleich aus."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_free = pool.submit(
+                self.ask,
+                query,
+                tier=tier,
+                language=language,
+                system_instruction=system_instruction,
+                allow_paid=False,
+                use_maps=use_maps,
+            )
+            fut_paid = pool.submit(
+                self.ask,
+                query,
+                tier=tier,
+                language=language,
+                system_instruction=system_instruction,
+                allow_paid=True,
+                use_maps=use_maps,
+            )
+            return fut_free.result(), fut_paid.result()
 
     # --- Export / Import ---
     def export_snapshot(self) -> BrainConfigSnapshot:

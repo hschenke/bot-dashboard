@@ -13,7 +13,8 @@ _MOE_PARAMS_RE = re.compile(r"(?:^|[-_/: ])(\d+)x(\d+(?:\.\d+)?)b(?:$|[-_/: ])")
 _PARAM_B_RE = re.compile(r"(?:^|[-_/: ])(\d+(?:\.\d+)?)b(?:$|[-_/: ])")
 _SMALL_MODEL_RE = re.compile(r"(?:^|[-_/: ])(?:0\.\d+b|[1-9](?:\.\d+)?b|nano|micro)(?:$|[-_/: ])")
 _REASONING_RE = re.compile(r"(?:^|[-_/: ])(?:qwq|r1|thinking|reasoner|o1|o3|o4)(?:$|[-_/: ])")
-_DEEP_FLAGSHIP_TOKENS = ("deep-research", "argon", "carbon", "ultra", "opus")
+_DEEP_FLAGSHIP_TOKENS = ("deep-research", "carbon", "neon", "argon", "ultra", "opus")
+_DELIBERATE_TOKENS = ("deep-research", "carbon", "argon", "opus", "o1", "o3")
 _FAST_CLASS_RE = re.compile(r"(?:^|[-_/: ])(?:lite|mini|instant|haiku)(?:$|[-_/: ])")
 _MINI_OR_SMALL_RE = re.compile(r"(?:^|[-_/: ])(?:mini|small)(?:$|[-_/: ])")
 _LARGE_WORD_RE = re.compile(r"(?:^|[-_/: ])large(?:$|[-_/: ])")
@@ -39,15 +40,33 @@ def is_small_capacity_model(model: AIModelSpec) -> bool:
     return bool(_SMALL_MODEL_RE.search(_model_slug(model)))
 
 
+def is_deliberate_reasoning_model(model: AIModelSpec) -> bool:
+    """Erkennt bewusst gründliche Deep-Reasoning-Modelle (Carbon/Argon/Opus/o3/Deep-Agent)."""
+    slug = _model_slug(model)
+    return model.is_deep_agent or any(tok in slug for tok in _DELIBERATE_TOKENS)
+
+
+def is_frontier_fast_model(model: AIModelSpec) -> bool:
+    """Erkennt schnelle Frontier-Modelle (Neon/Hydrogen/Sonnet), ideal für Paid Standard & Fast."""
+    slug = _model_slug(model)
+    return any(tok in slug for tok in ("neon", "hydrogen", "sonnet"))
+
+
 def _score_gemini_capability(slug: str, major: int, minor: int) -> float:
     gen = major + min(minor, 15) * 0.1
-    if any(tok in slug for tok in ("argon", "carbon", "ultra")) or _PRO_WORD_RE.search(slug):
-        return min(96.5, 72.0 + gen * 5.8)
+    if "carbon" in slug:
+        return min(97.5, 74.5 + gen * 5.75)
+    if "neon" in slug:
+        return min(96.0, 73.0 + gen * 5.75)
+    if "argon" in slug or "ultra" in slug:
+        return min(95.0, 72.0 + gen * 5.75)
+    if _PRO_WORD_RE.search(slug):
+        return min(94.5, 72.5 + gen * 5.6)
     if "hydrogen" in slug:
-        return min(95.0, 68.0 + gen * 5.8)
+        return min(92.5, 69.5 + gen * 5.75)
     if _LITE_WORD_RE.search(slug):
         return min(80.0, 49.0 + gen * 6.0)
-    return min(90.0, 60.0 + gen * 6.0)
+    return min(90.0, 62.5 + gen * 6.3)
 
 
 def _score_named_family_capability(slug: str) -> float | None:
@@ -59,22 +78,26 @@ def _score_named_family_capability(slug: str) -> float | None:
         return 78.0
     if "claude" in slug:
         if "opus" in slug:
-            return 93.0
+            return 95.5
         if "haiku" in slug:
-            return 72.0
-        return 88.0
+            return 74.0
+        return 90.0
+    if re.search(r"(?:^|[-_/: ])o[34](?:$|[-_/: ])", slug):
+        return 84.0 if _MINI_OR_SMALL_RE.search(slug) else 93.5
     if "gpt-" in slug and "gpt-oss" not in slug:
         if _SMALL_MODEL_RE.search(slug):
-            return 60.0
+            return 62.0
         if _MINI_OR_SMALL_RE.search(slug):
-            return 72.0
+            return 75.0
+        if "gpt-6" in slug:
+            return 96.0
         if "gpt-5" in slug:
-            return 94.0
+            return 94.5
         return 86.0
     if "deepseek-r1" in slug and "distill" not in slug and _extract_effective_params_b(slug) is None:
-        return 88.0
+        return 89.5
     if "deepseek-v3" in slug:
-        return 86.0
+        return 86.5
     return None
 
 
@@ -101,7 +124,7 @@ def _base_param_capability(params_b: float) -> float:
 def _score_param_sized_capability(slug: str, params_b: float) -> float:
     score = _base_param_capability(params_b)
     if "gemma-4" in slug:
-        score += 2.5
+        score += 3.0
     elif "gemma-3" in slug:
         score += 0.5
     elif "llama-4" in slug or "qwen3" in slug or "qwen-3" in slug:

@@ -41,15 +41,16 @@ def _render_log_kpis(logs: list[BrainAccessLogEntry]) -> None:
         if logs
         else "Noch kein Zugriff"
     )
-    k1, k2, k3, k4 = st.columns(4)
-    with k1:
-        st.metric("Zugriffe", str(total))
-    with k2:
-        st.metric("Success-Rate", rate_txt)
-    with k3:
-        st.metric("Paid-Calls", str(paid_count))
-    with k4:
-        st.metric("Letzter Zugriff", latest_txt)
+    with st.container(key="ai_logs_kpi_row"):
+        k1, k2, k3, k4 = st.columns(4)
+        with k1:
+            st.metric("Zugriffe", str(total))
+        with k2:
+            st.metric("Success-Rate", rate_txt)
+        with k3:
+            st.metric("Paid-Calls", str(paid_count))
+        with k4:
+            st.metric("Letzter Zugriff", latest_txt)
 
 
 def _filter_logs(
@@ -77,8 +78,7 @@ def render_logs_tab(
     """Rendert das Live-Zugriffsprotokoll aller angeschlossenen Apps und Dashboard-Tests."""
     st.subheader("📜 AI-Brain Zugriffs-Logs")
     st.caption(
-        "Protokolliert automatisch jeden Zugriff über `ai_brain` (alle angeschlossenen Apps & Dashboard) "
-        "inkl. Herkunft, Umgebung, Methode, Free/Paid-Modus, Latenz & Ergebnis (max. 500 Einträge)."
+        "Protokolliert automatisch jeden Zugriff über `ai_brain` inkl. Herkunft, Umgebung, Methode, Free/Paid-Modus & Latenz (max. 500)."
     )
 
     logs = access_logs if access_logs is not None else brain.list_access_logs(limit=200)
@@ -87,23 +87,26 @@ def render_logs_tab(
     known_callers = sorted({entry.caller_app for entry in logs if entry.caller_app})
     known_actions = sorted({entry.action for entry in logs if entry.action})
 
-    f1, f2, f3, b_refresh, b_clear = st.columns([1.4, 1.1, 1.3, 1.0, 1.0], vertical_alignment="bottom")
+    f1, f2, f3 = st.columns(3, vertical_alignment="bottom")
     with f1:
         caller_filter = st.selectbox("Wer (App)", options=["Alle", *known_callers], key="ai_logs_filter_caller")
     with f2:
         status_filter = st.selectbox("Status", options=["Alle", "Success", "Failed"], key="ai_logs_filter_status")
     with f3:
         action_filter = st.selectbox("Aktion", options=["Alle", *known_actions], key="ai_logs_filter_action")
-    with b_refresh:
-        refresh_clicked = st.button("🔄 Aktualisieren", key="ai_logs_refresh_btn", width="stretch")
-    with b_clear:
-        clear_clicked = st.button(
-            "🗑️ Leeren",
-            key="ai_logs_clear_btn",
-            disabled=(not is_admin or not logs),
-            width="stretch",
-            help="Löscht das gespeicherte Zugriffsprotokoll.",
-        )
+
+    with st.container(key="ai_logs_actions"):
+        b_refresh, b_clear = st.columns(2)
+        with b_refresh:
+            refresh_clicked = st.button("🔄 Aktualisieren", key="ai_logs_refresh_btn", width="stretch")
+        with b_clear:
+            clear_clicked = st.button(
+                "🗑️ Leeren",
+                key="ai_logs_clear_btn",
+                disabled=(not is_admin or not logs),
+                width="stretch",
+                help="Löscht das gespeicherte Zugriffsprotokoll.",
+            )
 
     # Aktionen & Feedback strikt außerhalb der schmalen Spalten ausführen
     if refresh_clicked:

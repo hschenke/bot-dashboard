@@ -212,13 +212,19 @@ class BrainBenchmarkRunner:
         else:
             t_type, prompt = "google_search", f"Suche aktuell nach: {query_to_use}"
 
+        from ai_brain.thinking import get_supported_thinking_levels
+
+        g_levels = get_supported_thinking_levels(grounding_model.model_id)
+        g_gc: dict[str, Any] | None = (
+            {"thinking_level": "minimal" if "minimal" in g_levels else "low"} if g_levels else None
+        )
         text, citations = self._runner.run_text(
             grounding_model,
             prompt,
             timeout_seconds=max(25.0, min(30.0, tool.timeout_seconds)),
             tools=[{"type": t_type}],
             allow_paid=include_paid,
-            generation_config={"thinking_level": "minimal"},
+            generation_config=g_gc,
             max_attempts=1,
         )
         g_counts = pop_last_grounding_counts()
@@ -274,6 +280,8 @@ class BrainBenchmarkRunner:
         force_paid_key: bool = False,
         timeout_seconds: float = 30.0,
     ) -> tuple[AIModelSpec, BenchmarkEntry]:
+        from ai_brain.thinking import build_probe_generation_config
+
         now = _utc_now_iso()
         m_snap = evaluate_model_quota(model, usage_state)
         if not include_paid and not force_paid_key and not m_snap.is_free_available:
@@ -302,11 +310,7 @@ class BrainBenchmarkRunner:
                 details = f"Deep-Research-Agent API erreichbar ({len(listed)} Modelle, {lat} ms)."
                 return self._record_model_result(model, ProbeStatus.OK, lat, details, now)
 
-            probe_gc: dict[str, Any] | None = (
-                {"max_output_tokens": 32, "thinking_level": "minimal"}
-                if model.provider.value == "google_gemini"
-                else None
-            )
+            probe_gc = build_probe_generation_config(model)
             text, _ = self._runner.run_text(
                 model,
                 "Antworte nur mit OK.",
@@ -362,7 +366,7 @@ class BrainBenchmarkRunner:
         include_quota_tools: bool = False,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> BenchmarkReport:
-        """Testet aktive Modelle & Unlimited-Tools (Kontingent-Tools & Paid-Only-Modelle nur per Opt-In)."""
+        """Testet aktive Modelle & Unlimited-Tools parallelisiert (Paid-Only & Kontingent-Tools per Opt-In)."""
         started = _utc_now_iso()
         models = self._repo.list_models(enabled_only=True)
         tools = self._repo.list_tools(enabled_only=True)
@@ -372,9 +376,31 @@ class BrainBenchmarkRunner:
 
         entries: list[BenchmarkEntry] = []
         updated_models: list[AIModelSpec] = []
-        for model in models:
+        orig_models_by_id = {m.id: m for m in models}
+        parallel_models = [m for m in models if m.provider.value == "openai_compatible" or (include_paid and not m.is_free)]
+        paced_models = [m for m in models if m.id not in {pm.id for pm in parallel_models}]
+
+        if parallel_models:
             if on_progress:
-                on_progress(min(0.95, max(0.03, done / total_steps)), f"Teste AI-Modell ({done + 1}/{len(models)}): `{model.id}`...")
+                on_progress(0.04, f"Teste {len(parallel_models)} Paid-/Compat-Modelle parallel...")
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [
+                    pool.submit(self.probe_model, m, usage_state=usage_state, include_paid=include_paid)
+                    for m in parallel_models
+                ]
+                for fut in as_completed(futs):
+                    um, entry = fut.result()
+                    if um != orig_models_by_id.get(um.id):
+                        self._repo.upsert_model(um)
+                    updated_models.append(um)
+                    entries.append(entry)
+                    done += 1
+                    if on_progress:
+                        on_progress(min(0.55, max(0.05, done / total_steps)), f"Modell geprüft ({done}/{len(models)}): `{um.id}` → {um.last_status.value}")
+
+        for model in paced_models:
+            if on_progress:
+                on_progress(min(0.65, max(0.05, done / total_steps)), f"Teste AI-Modell ({done + 1}/{len(models)}): `{model.id}`...")
             um, entry = self.probe_model(model, usage_state=usage_state, include_paid=include_paid)
             if um != model:
                 self._repo.upsert_model(um)
@@ -427,7 +453,7 @@ class BrainBenchmarkRunner:
             usage_state = record_quota_usage(self._repo, tool_counts=usage_deltas)
 
         if on_progress:
-            on_progress(0.96, "Optimiere 0%-Kosten-Sequenzen für Fast, Standard & Deep...")
+            on_progress(0.96, "Optimiere Free- & Paid-Sequenzen für Fast, Standard & Deep...")
         all_models = self._repo.list_models()
         all_tools = self._repo.list_tools()
         sequences = optimize_tier_sequences(

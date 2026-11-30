@@ -39,6 +39,7 @@ from ai_brain.models import (
 )
 from ai_brain.pricing import (
     compute_cost_score,
+    compute_paid_power_score,
     compute_value_score,
     estimate_blended_cost_per_1m,
     estimate_model_capability,
@@ -54,9 +55,15 @@ from ai_brain.quotas import (
     is_quota_limited_tool,
 )
 from ai_brain.storage import BrainDashboardState, BrainRepository, create_brain_repository
+from ai_brain.thinking import (
+    build_inference_generation_config,
+    build_probe_generation_config,
+    get_supported_thinking_levels,
+    resolve_thinking_level,
+)
 from ai_brain.unblock import UnblockSummary
 
-__version__ = "0.23.1"
+__version__ = "0.24.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -99,7 +106,10 @@ __all__ = [
     "ToolSpec",
     "UnblockSummary",
     "__version__",
+    "build_inference_generation_config",
+    "build_probe_generation_config",
     "compute_cost_score",
+    "compute_paid_power_score",
     "compute_value_score",
     "connect",
     "create_brain_repository",
@@ -113,10 +123,12 @@ __all__ = [
     "evaluate_tool_quota",
     "format_model_budget_label",
     "format_quota_label",
+    "get_supported_thinking_levels",
     "infer_model_is_free",
     "is_brain_configured",
     "is_configured",
     "is_geo_or_maps_query",
     "is_preview_or_experimental_model",
     "is_quota_limited_tool",
+    "resolve_thinking_level",
 ]

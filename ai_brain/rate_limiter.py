@@ -1,4 +1,4 @@
-"""Thread-sicherer Sliding-Window Rate Limiter gegen Free-Tier 429-Limits."""
+"""Thread-sicherer Sliding-Window Rate Limiter mit getrennten Free- und Paid-Lanes."""
 
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_RATE_LIMIT_RPM = 12
-DEFAULT_MIN_CALL_INTERVAL_SECONDS = 4.0
-DEFAULT_429_COOLDOWN_SECONDS = 15.0
+DEFAULT_RATE_LIMIT_RPM = 15
+DEFAULT_MIN_CALL_INTERVAL_SECONDS = 1.5
+DEFAULT_429_COOLDOWN_SECONDS = 12.0
+
+PAID_RATE_LIMIT_RPM = 60
+PAID_MIN_CALL_INTERVAL_SECONDS = 0.2
 
 
 def _is_test_environment() -> bool:
@@ -99,8 +102,16 @@ class LlmRateLimiter:
             self._cooldown_until = 0.0
 
 
-_GLOBAL_RATE_LIMITER = LlmRateLimiter()
+_GLOBAL_FREE_RATE_LIMITER = LlmRateLimiter(
+    max_rpm=DEFAULT_RATE_LIMIT_RPM,
+    min_interval_seconds=DEFAULT_MIN_CALL_INTERVAL_SECONDS,
+)
+_GLOBAL_PAID_RATE_LIMITER = LlmRateLimiter(
+    max_rpm=PAID_RATE_LIMIT_RPM,
+    min_interval_seconds=PAID_MIN_CALL_INTERVAL_SECONDS,
+)
 
 
-def get_global_rate_limiter() -> LlmRateLimiter:
-    return _GLOBAL_RATE_LIMITER
+def get_global_rate_limiter(*, paid: bool = False) -> LlmRateLimiter:
+    """Liefert den Free-Tier-Limiter oder die schnelle Paid-Tier-Lane."""
+    return _GLOBAL_PAID_RATE_LIMITER if paid else _GLOBAL_FREE_RATE_LIMITER

@@ -411,6 +411,7 @@ class BrainGenerationResult(BaseModel):
     tools_executed: list[str] = Field(default_factory=list)
     pages_fetched: int = 0
     latency_ms: int = 0
+    thinking_level: str = ""
     warnings: list[str] = Field(default_factory=list)
     used_heuristic_fallback: bool = False
 

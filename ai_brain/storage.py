@@ -212,6 +212,8 @@ class BrainRepository:
 
     def ensure_seeded(self) -> None:
         if self.get_meta("seeded_v1") == "1":
+            if self.get_meta("catalog_v2_healed") != "1":
+                self._reconcile_catalog_v2()
             return
         now = _utc_now_iso()
         stmts: list[tuple[str, tuple[str, ...]]] = [
@@ -236,7 +238,61 @@ class BrainRepository:
             for tier, seq in build_default_sequences().items()
         )
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("seeded_v1", "1")))
+        stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("catalog_v2_healed", "1")))
         self._executor.execute_batch(stmts)
+
+    def _reconcile_catalog_v2(self) -> None:
+        """Einmalige Heilung bestehender DBs: ergänzt Gemini 4/3/Gemma 4 Builtins & heilt alte Probe-Fehler."""
+        from ai_brain.enums import ProbeStatus
+        from ai_brain.optimizer import optimize_tier_sequences
+
+        excl_m, excl_t = self.list_excluded_ids()
+        m_reasons, t_reasons = self.list_excluded_reasons()
+        existing_by_id = {m.id: m for m in self.list_models()}
+        healed_models: list[AIModelSpec] = []
+        excl_changed = False
+
+        for builtin in build_default_models():
+            if builtin.id in excl_m:
+                if m_reasons.get(builtin.id) == "manual":
+                    continue
+                excl_m.discard(builtin.id)
+                m_reasons.pop(builtin.id, None)
+                excl_changed = True
+            cur = existing_by_id.get(builtin.id)
+            if cur is None:
+                healed_models.append(builtin)
+            elif cur.source != "custom" and cur.last_status in {ProbeStatus.ERROR, ProbeStatus.QUOTA_LIMITED}:
+                healed_models.append(
+                    cur.model_copy(
+                        update={
+                            "is_free": builtin.is_free,
+                            "free_quota_period": builtin.free_quota_period,
+                            "paid_api_key_env": builtin.paid_api_key_env,
+                            "supports_google_search": builtin.supports_google_search,
+                            "supports_url_context": builtin.supports_url_context,
+                            "last_status": ProbeStatus.UNTESTED,
+                            "last_error": "",
+                        }
+                    )
+                )
+
+        if healed_models:
+            self.upsert_models_batch(healed_models)
+        if excl_changed:
+            self._save_excluded_ids(excl_m, excl_t)
+            self._save_excluded_reasons(m_reasons, t_reasons)
+
+        seqs = optimize_tier_sequences(
+            self.list_models(),
+            self.list_tools(),
+            self.list_sequences(),
+            force_overwrite=False,
+            usage_state=self.load_usage_quotas(),
+        )
+        for seq in seqs.values():
+            self.upsert_sequence(seq)
+        self.set_meta("catalog_v2_healed", "1")
 
     def list_excluded_ids(self) -> tuple[set[str], set[str]]:
         """Liefert persistent ausgeschlossene (gelöschte/defekte) Modell- und Tool-IDs."""

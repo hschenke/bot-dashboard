@@ -64,17 +64,27 @@ def test_default_catalog_contains_research_and_alert_bot_models_and_tools(tmp_pa
 
     model_ids = {m.id for m in brain.list_models()}
     for expected in (
-        "gemini-3.5-flash-lite",
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
-        "gemini-4-hydrogen",
-        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
     ):
         assert expected in model_ids
     assert "deep-research-preview-04-2026" not in model_ids
     assert "gemini-2.0-flash" not in model_ids
-    assert "gemini-4-argon" not in model_ids
+    assert "gemini-2.5-flash" not in model_ids
+    for paid_id in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-argon"):
+        spec = brain.get_model(paid_id)
+        assert spec is not None and spec.is_free is False
+    gemma_spec = brain.get_model("gemma-4-31b-it")
+    assert gemma_spec is not None and gemma_spec.is_free is True and gemma_spec.supports_google_search is False
 
     tool_ids = {t.id for t in brain.list_tools()}
     for expected_tool in (
@@ -882,6 +892,7 @@ def test_discover_recovers_quota_429_and_paid_models_without_readding_previews(
         SimpleNamespace(name="models/gemini-4-hydrogen", display_name="Gemini 4 Hydrogen", supported_actions=["generateContent"]),
         SimpleNamespace(name="models/gemini-4-argon", display_name="Gemini 4 Argon", supported_actions=["generateContent"]),
         SimpleNamespace(name="models/gemini-4-carbon", display_name="Gemini 4 Carbon", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-4.5-pro", display_name="Gemini 4.5 Pro", supported_actions=["generateContent"]),
         SimpleNamespace(name="models/gemini-2.5-pro", display_name="Gemini 2.5 Pro", supported_actions=["generateContent"]),
         SimpleNamespace(name="models/gemini-3.6-flash", display_name="Gemini 3.6 Flash", supported_actions=["generateContent"]),
         SimpleNamespace(name="models/gemini-3.1-flash-lite", display_name="Gemini 3.1 Flash-Lite", supported_actions=["generateContent"]),
@@ -947,6 +958,8 @@ def test_discover_recovers_quota_429_and_paid_models_without_readding_previews(
     )
     repo.delete_model("gemini-3.6-flash")
     repo.delete_model("gemini-3.1-flash-lite")
+    repo.delete_model("gemini-4-argon")
+    repo.delete_model("gemini-4-carbon")
     repo.add_excluded_ids(model_ids=["gemini-3.6-flash", "gemini-4-argon", "gemini-2.5-flash-preview"])
     repo.add_excluded_ids(model_ids=["gemini-3.1-flash-lite"], reason="manual")
     repo.add_excluded_ids(model_ids=["gemini-4-dead"], reason="error")
@@ -961,12 +974,13 @@ def test_discover_recovers_quota_429_and_paid_models_without_readding_previews(
     # Standardmäßig schont Discover Kontingent-Tools (gemini_google_search bleibt QUOTA_LIMITED)
     assert brain.get_tool("gemini_google_search").last_status == ProbeStatus.QUOTA_LIMITED  # type: ignore[union-attr]
     # Paid-Only-Modelle wurden beim Discover NICHT kostenpflichtig angepingt (0%-Schutz!)
-    assert not ({"gemini-4-argon", "gemini-4-carbon", "gemini-2.5-pro"} & set(called_probe_models))
+    assert not ({"gemini-4-argon", "gemini-4-carbon", "gemini-4.5-pro"} & set(called_probe_models))
 
-    assert {"gemini-4-argon", "gemini-4-carbon", "gemini-2.5-pro", "gemini-3.6-flash"} <= set(summary.added_models)
+    assert {"gemini-4-argon", "gemini-4-carbon", "gemini-4.5-pro", "gemini-3.6-flash"} <= set(summary.added_models)
+    assert brain.get_model("gemini-2.5-pro") is None  # Deprecated/Rerouted wird sauber gefiltert
     assert brain.get_model("gemini-4-argon").tier_hint == BrainTier.DEEP  # type: ignore[union-attr]
     assert brain.get_model("gemini-4-argon").is_free is False  # type: ignore[union-attr]
-    assert brain.get_model("gemini-2.5-pro").is_free is False  # type: ignore[union-attr]
+    assert brain.get_model("gemini-4.5-pro").is_free is False  # type: ignore[union-attr]
     assert "deep-research-preview-04-2026" in summary.skipped_previews
     assert brain.get_model("deep-research-preview-04-2026") is None
     deep_after_sync = brain.get_sequence(BrainTier.DEEP)
@@ -1234,7 +1248,7 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
     assert estimate_blended_cost_per_1m(flash_25_lite) == 0.18
     assert estimate_blended_cost_per_1m(flash_25) == 0.85
     assert estimate_blended_cost_per_1m(hydrogen_4) == 3.0
-    assert estimate_blended_cost_per_1m(argon_4) == 4.0
+    assert estimate_blended_cost_per_1m(argon_4) == 8.0
 
     raw_fleet = [argon_4, hydrogen_4, flash_38, flash_25, flash_25_lite, llama_70b, tiny_8b, broken_free]
     scored_fleet = [
@@ -1262,18 +1276,20 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
     assert std_seq.index("gemini-2.5-flash") < std_seq.index("gemini-2.5-flash-lite")
     assert std_seq[-1] == "groq/llama-3.1-8b-instant"
 
-    # Paid-Opt-In (Standard & Deep): bestes Preis-Leistungs-Verhältnis zuerst (70B / 3.8-Flash vor teurem Hydrogen/Argon, 8B bleibt Letzter)
-    assert paid_std_seq[0] == "groq/llama-3.3-70b-versatile"
-    assert paid_std_seq.index("gemini-3.8-flash") < paid_std_seq.index("gemini-4-hydrogen")
-    assert paid_std_seq.index("gemini-4-hydrogen") < paid_std_seq.index("gemini-4-argon")
+    # Paid-Opt-In (Standard & Deep): Power-First Frontier (Argon > Hydrogen > 3.8-Flash > 70B > 8B)
+    assert paid_std_seq[0] == "gemini-4-argon"
+    assert paid_std_seq.index("gemini-4-argon") < paid_std_seq.index("gemini-4-hydrogen")
+    assert paid_std_seq.index("gemini-4-hydrogen") < paid_std_seq.index("gemini-3.8-flash")
+    assert paid_std_seq.index("gemini-3.8-flash") < paid_std_seq.index("groq/llama-3.3-70b-versatile")
     assert paid_std_seq[-1] == "groq/llama-3.1-8b-instant"
 
-    # Deep 0%-Standard schließt Paid-Only Argon aus; Paid-Opt-In platziert Argon vor 8B
+    # Deep 0%-Standard schließt Paid-Only Argon aus; Paid-Opt-In führt mit Frontier-Modell Argon
     assert "gemini-4-argon" not in deep_seq
     assert deep_seq[0] == "gemini-4-hydrogen"
-    assert paid_deep_seq[0] == "groq/llama-3.3-70b-versatile"
-    assert paid_deep_seq.index("gemini-3.8-flash") < paid_deep_seq.index("gemini-4-argon")
-    assert paid_deep_seq.index("gemini-4-argon") < paid_deep_seq.index("groq/llama-3.1-8b-instant")
+    assert paid_deep_seq[0] == "gemini-4-argon"
+    assert paid_deep_seq.index("gemini-4-argon") < paid_deep_seq.index("gemini-4-hydrogen")
+    assert paid_deep_seq.index("gemini-4-hydrogen") < paid_deep_seq.index("gemini-3.8-flash")
+    assert paid_deep_seq.index("gemini-3.8-flash") < paid_deep_seq.index("groq/llama-3.1-8b-instant")
     assert "or/broken/model-free" not in std_seq
 
 
@@ -1380,8 +1396,8 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
     assert seqs[BrainTier.STANDARD].model_sequence == expected_best_to_worst
     assert seqs[BrainTier.DEEP].model_sequence == expected_best_to_worst
 
-    # Paid-Opt-In: bestes Preis-Leistungs-Verhältnis zuerst
-    assert seqs[BrainTier.FAST].paid_model_sequence[0] == "groq/openai/gpt-oss-20b"
+    # Paid-Opt-In: Power-First (auch im Fast-Tier deutlich stärker als 20B/7B)
+    assert seqs[BrainTier.FAST].paid_model_sequence[0] == "groq/openai/gpt-oss-120b"
     assert seqs[BrainTier.FAST].paid_model_sequence[-1] == "groq/allam-2-7b"
     assert seqs[BrainTier.STANDARD].paid_model_sequence[:2] == ["groq/openai/gpt-oss-120b", "gemma-4-31b-it"]
     assert seqs[BrainTier.STANDARD].paid_model_sequence[-1] == "groq/allam-2-7b"
@@ -1635,8 +1651,8 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
             update={
                 "search_tool_sequence": ["paid_premium_api", "gemini_google_search", "wikipedia_api"],
                 "paid_search_tool_sequence": ["paid_premium_api", "gemini_google_search", "wikipedia_api"],
-                "model_sequence": ["gemini-4-argon", "deep-research-preview-04-2026", "gemini-2.5-flash"],
-                "paid_model_sequence": ["gemini-4-argon", "deep-research-preview-04-2026", "gemini-2.5-flash"],
+                "model_sequence": ["gemini-4-argon", "deep-research-preview-04-2026", "gemini-3.8-flash"],
+                "paid_model_sequence": ["gemini-4-argon", "deep-research-preview-04-2026", "gemini-3.8-flash"],
                 "enable_page_scraping": False,
                 "manual_override": True,
             }
@@ -1662,13 +1678,13 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
     assert "wikipedia_api" in res_search_free.tools_executed
 
     res_text_free = brain.generate_text("Hallo", tier=BrainTier.DEEP, allow_paid=False)
-    assert res_text_free.model_used == "gemini-2.5-flash"
+    assert res_text_free.model_used == "gemini-3.8-flash"
 
     parsed, used_struct = brain.generate_structured("Bewerte", _SampleSchema, tier=BrainTier.DEEP, allow_paid=False)
-    assert parsed.score == 100 and used_struct == "gemini-2.5-flash"
+    assert parsed.score == 100 and used_struct == "gemini-3.8-flash"
 
     res_ask_free = brain.ask("KI Trends", tier=BrainTier.DEEP, allow_paid=False)
-    assert res_ask_free.model_used == "gemini-2.5-flash"
+    assert res_ask_free.model_used == "gemini-3.8-flash"
     assert "gemini-4-argon" not in called_models
     assert "deep-research-preview-04-2026" not in called_models
 
@@ -1948,8 +1964,8 @@ def test_probe_model_minimal_thinking_fallback_and_quick_verify_single_model(tmp
         def _create(self, **kwargs: Any) -> SimpleNamespace:
             calls.append(dict(kwargs))
             gc = kwargs.get("generation_config") or {}
-            # Erstaufruf lehnt thinking_level mit HTTP 400 ab -> Runner muss sauber ohne thinking_level wiederholen
-            if len(calls) == 1 and "thinking_level" in gc:
+            # Endpunkt lehnt jedes thinking_level mit HTTP 400 ab -> Runner stuft minimal -> low (+512 Headroom) -> ohne thinking_level ab
+            if "thinking_level" in gc:
                 raise RuntimeError("400 INVALID_ARGUMENT: thinking_level is not supported for this model")
             return SimpleNamespace(status="completed", output_text="OK", steps=[])
 
@@ -1965,15 +1981,16 @@ def test_probe_model_minimal_thinking_fallback_and_quick_verify_single_model(tmp
     brain.set_secret("GEMINI_FREE_API_KEY", "AIzaSyQuickVerifyKey123")
     entries = brain.probe_items_for_secret("GEMINI_FREE_API_KEY", quick_verify=True)
 
-    # quick_verify testet nur 1 schnelles Referenzmodell (Flash-Lite) und 0 Grounding-Tools
+    # quick_verify testet nur 1 schnelles Referenzmodell (gemini-3.5-flash-lite) und 0 Grounding-Tools
     assert len(entries) == 1
     assert entries[0].item_type == "model"
-    assert "lite" in entries[0].item_id
+    assert entries[0].item_id == "gemini-3.5-flash-lite"
     assert entries[0].status == ProbeStatus.OK
-    # 1. Versuch schickte thinking_level='minimal', 2. Fallback-Versuch ohne thinking_level war OK
-    assert len(calls) == 2
-    assert calls[0]["generation_config"] == {"max_output_tokens": 32, "thinking_level": "minimal"}
-    assert "thinking_level" not in (calls[1].get("generation_config") or {})
+    # 1. Versuch: minimal (64 Tokens) -> 2. Versuch: low (512 Headroom) -> 3. Versuch: ohne thinking_level -> OK
+    assert len(calls) == 3
+    assert calls[0]["generation_config"] == {"max_output_tokens": 64, "thinking_level": "minimal"}
+    assert calls[1]["generation_config"] == {"max_output_tokens": 512, "thinking_level": "low"}
+    assert "thinking_level" not in (calls[2].get("generation_config") or {})
     brain.close()
 
 
@@ -2133,6 +2150,7 @@ def test_paid_benchmark_keeps_free_models_and_tools_on_free_key_and_blocks_disco
             self.models = SimpleNamespace(
                 list=lambda: [
                     SimpleNamespace(name="models/gemini-4-argon", display_name="Gemini 4 Argon", supported_actions=["generateContent"]),
+                    SimpleNamespace(name="models/gemini-4.5-pro", display_name="Gemini 4.5 Pro", supported_actions=["generateContent"]),
                     SimpleNamespace(name="models/gemini-2.5-pro", display_name="Gemini 2.5 Pro", supported_actions=["generateContent"]),
                     SimpleNamespace(name="models/gemini-3.5-flash-lite", display_name="Gemini 3.5 Flash-Lite", supported_actions=["generateContent"]),
                 ]
@@ -2161,7 +2179,8 @@ def test_paid_benchmark_keeps_free_models_and_tools_on_free_key_and_blocks_disco
 
     # 1. Discover mit vorhandenem Paid-Key darf KEINEN einzigen Call über den Paid-Key auslösen (Falle-2-Fix!)
     sync_res = brain.auto_sync(verify_discovered=True)
-    assert {"gemini-4-argon", "gemini-2.5-pro"} <= set(sync_res.added_models)
+    assert "gemini-4.5-pro" in set(sync_res.added_models)
+    assert "gemini-2.5-pro" not in set(sync_res.added_models)  # Deprecated/Rerouted
     assert not any(key == "AIzaSyStrictPaidKey" for key, _ in calls_by_key)
 
     # 2. Benchmark mit include_paid=True + include_quota_tools=True:
@@ -2171,10 +2190,11 @@ def test_paid_benchmark_keeps_free_models_and_tools_on_free_key_and_blocks_disco
     brain.run_benchmark(include_paid=True, include_quota_tools=True)
     paid_models_called = {mid for key, mid in calls_by_key if key == "AIzaSyStrictPaidKey"}
     free_models_called = {mid for key, mid in calls_by_key if key == "AIzaSyStrictFreeKey"}
-    assert paid_models_called == {"gemini-4-argon", "gemini-2.5-pro"}
+    expected_paid_only = {"gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-4.5-pro"}
+    assert paid_models_called == expected_paid_only
     assert "gemini-3.5-flash-lite" in free_models_called
-    assert "gemini-4-argon" not in free_models_called
-    assert "gemini-2.5-pro" not in free_models_called
+    assert "gemini-4-hydrogen" in free_models_called
+    assert not (expected_paid_only & free_models_called)
 
     # 3. Vault 'Speichern & testen' für GEMINI_PAID_API_KEY prüft gezielt den Paid-Key direkt (force_paid_key=True)
     calls_by_key.clear()
@@ -2793,3 +2813,289 @@ def test_ai_grounding_search_enriches_maps_and_search_snippets() -> None:
     assert "PEP 703" in search_hits[0].snippet
 
 
+def test_thinking_matrix_probe_configs_and_tier_levels() -> None:
+    from ai_brain.thinking import (
+        build_inference_generation_config,
+        build_probe_generation_config,
+        get_supported_thinking_levels,
+        next_fallback_generation_config,
+        resolve_thinking_level,
+    )
+
+    # Offizielle Nov/Dez 2026 Matrix: Gemini 4 & 3.8 unterstützen KEIN 'minimal'
+    assert get_supported_thinking_levels("gemini-4-carbon") == ("low", "medium", "high")
+    assert get_supported_thinking_levels("gemini-4-argon") == ("low", "medium", "high")
+    assert get_supported_thinking_levels("gemini-4-neon") == ("low", "medium", "high", "xhigh")
+    assert get_supported_thinking_levels("gemini-4-hydrogen") == ("low", "medium", "high", "xhigh")
+    assert get_supported_thinking_levels("gemini-3.8-flash") == ("low", "medium", "high")
+    assert get_supported_thinking_levels("gemini-3.5-flash-lite") == ("minimal", "low", "medium", "high")
+    assert get_supported_thinking_levels("gemma-4-31b-it") == ()
+
+    carbon = AIModelSpec(id="gemini-4-carbon", name="Carbon", model_id="gemini-4-carbon", is_free=False)
+    neon = AIModelSpec(id="gemini-4-neon", name="Neon", model_id="gemini-4-neon", is_free=False)
+    hydro = AIModelSpec(id="gemini-4-hydrogen", name="Hydrogen", model_id="gemini-4-hydrogen", is_free=True)
+    lite = AIModelSpec(id="gemini-3.5-flash-lite", name="3.5 Lite", model_id="gemini-3.5-flash-lite", is_free=True)
+    gemma = AIModelSpec(id="gemma-4-31b-it", name="Gemma 4", model_id="gemma-4-31b-it", is_free=True)
+
+    # Probe-Configs verhindern Thinking-Token-Truncation bei Gemini 4 & vermeiden 400 bei Gemma
+    assert build_probe_generation_config(carbon) == {"max_output_tokens": 512, "thinking_level": "low"}
+    assert build_probe_generation_config(neon) == {"max_output_tokens": 512, "thinking_level": "low"}
+    assert build_probe_generation_config(hydro) == {"max_output_tokens": 512, "thinking_level": "low"}
+    assert build_probe_generation_config(lite) == {"max_output_tokens": 64, "thinking_level": "minimal"}
+    assert build_probe_generation_config(gemma) == {"max_output_tokens": 64}
+
+    # Tier + Budget Thinking-Skalierung (Paid bekommt spürbar mehr Reasoning-Power)
+    assert resolve_thinking_level(lite, BrainTier.FAST, allow_paid=False) == "minimal"
+    assert resolve_thinking_level(lite, BrainTier.FAST, allow_paid=True) == "low"
+    assert resolve_thinking_level(hydro, BrainTier.STANDARD, allow_paid=False) == "medium"
+    assert resolve_thinking_level(hydro, BrainTier.STANDARD, allow_paid=True) == "high"
+    assert resolve_thinking_level(carbon, BrainTier.STANDARD, allow_paid=True) == "medium"
+    assert resolve_thinking_level(carbon, BrainTier.DEEP, allow_paid=True) == "high"
+    assert resolve_thinking_level(neon, BrainTier.DEEP, allow_paid=True) == "xhigh"
+    assert resolve_thinking_level(gemma, BrainTier.DEEP, allow_paid=True) is None
+    assert build_inference_generation_config(neon, BrainTier.DEEP, allow_paid=True) == {"thinking_level": "xhigh"}
+
+    # Fallback-Kette: minimal -> low (+512) -> strip; xhigh -> high -> strip
+    assert next_fallback_generation_config({"max_output_tokens": 64, "thinking_level": "minimal"}) == {
+        "max_output_tokens": 512,
+        "thinking_level": "low",
+    }
+    assert next_fallback_generation_config({"thinking_level": "xhigh"}) == {"thinking_level": "high"}
+    assert next_fallback_generation_config({"max_output_tokens": 512, "thinking_level": "low"}) == {"max_output_tokens": 512}
+    assert next_fallback_generation_config({"max_output_tokens": 64}) is None
+
+
+def test_paid_power_first_sequencing_and_untested_frontier_not_buried() -> None:
+    from ai_brain.catalog import build_default_models, build_default_tools
+    from ai_brain.optimizer import compute_model_quality, optimize_tier_sequences
+
+    # Realistisches Szenario nach einem $0-Benchmark: Free-Modelle sind OK, Paid-Only-Frontier bleiben UNTESTED
+    fleet: list[AIModelSpec] = []
+    for m in build_default_models():
+        if m.is_free:
+            lat = 280 if "lite" in m.id else (650 if "flash" in m.id or "hydrogen" in m.id else 1100)
+            fleet.append(
+                m.model_copy(
+                    update={
+                        "last_status": ProbeStatus.OK,
+                        "last_latency_ms": lat,
+                        "quality_score": compute_model_quality(m, ProbeStatus.OK, lat),
+                    }
+                )
+            )
+        else:
+            # Paid-Only im $0-Benchmark übersprungen -> UNTESTED
+            fleet.append(m.model_copy(update={"last_status": ProbeStatus.UNTESTED, "quality_score": 0.0}))
+
+    tools = [
+        t.model_copy(update={"last_status": ProbeStatus.OK, "last_latency_ms": 220, "quality_score": 88.0})
+        for t in build_default_tools()
+    ]
+    seqs = optimize_tier_sequences(fleet, tools, {})
+
+    # Free-Sequenzen dürfen NIEMALS Paid-Only-Modelle enthalten
+    for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
+        assert not ({"gemini-4-carbon", "gemini-4-neon", "gemini-4-argon"} & set(seqs[tier].model_sequence))
+
+    # Paid Fast: Gemini 4 Hydrogen / 3.8-Flash vor Flash-Lite
+    assert seqs[BrainTier.FAST].paid_model_sequence[0] == "gemini-4-hydrogen"
+    assert seqs[BrainTier.FAST].paid_model_sequence.index("gemini-3.8-flash") < seqs[BrainTier.FAST].paid_model_sequence.index("gemini-3.5-flash-lite")
+
+    # Paid Standard: Neon / Carbon / Argon ganz vorne (UNTESTED Paid-Only wird NICHT hinter Free-OK begraben!)
+    paid_std_top3 = set(seqs[BrainTier.STANDARD].paid_model_sequence[:3])
+    assert paid_std_top3 == {"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"}
+    assert seqs[BrainTier.STANDARD].paid_model_sequence[0] == "gemini-4-neon"
+
+    # Paid Deep: Maximale Power -> Carbon #1, Neon #2, Argon #3
+    assert seqs[BrainTier.DEEP].paid_model_sequence[:3] == [
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-argon",
+    ]
+
+    # Paid Search priorisiert Präzisions-Tools (Google Search Grounding / Tavily / Serper) vor Free-Scrapern
+    paid_search_deep = seqs[BrainTier.DEEP].paid_search_tool_sequence
+    assert paid_search_deep.index("gemini_google_search") < paid_search_deep.index("duckduckgo_html")
+    assert paid_search_deep.index("tavily_search") < paid_search_deep.index("duckduckgo_html")
+
+
+def test_catalog_v2_auto_healing_restores_errored_builtins_and_keeps_manual_exclusions(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy_pre_v024.db"
+    repo = create_brain_repository(sqlite_path=db_file)
+
+    # Simuliere beschädigte Pre-v0.24.0-DB: nur 2 Flash-Lite-Modelle übrig, Rest wegen altem Probe-Bug gelöscht/ausgeschlossen
+    for mid in (
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
+        "gemini-2.5-flash-lite",
+    ):
+        repo.delete_model(mid)
+    repo.add_excluded_ids(model_ids=["gemini-4-hydrogen", "gemini-3.8-flash"], reason="error")
+    repo.add_excluded_ids(model_ids=["gemini-3.6-flash"], reason="quota_limited")
+    repo.add_excluded_ids(model_ids=["gemini-2.5-flash-lite"], reason="manual")
+    # Setze Migrations-Flag zurück um Pre-v0.24.0-Upgrade zu simulieren
+    repo.set_meta("catalog_v2_healed", "")
+    repo.close()
+
+    # Beim nächsten Öffnen heilt _reconcile_catalog_v2() den Katalog automatisch einmalig
+    healed_repo = create_brain_repository(sqlite_path=db_file)
+    restored_ids = {m.id for m in healed_repo.list_models()}
+    for expected in (
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ):
+        assert expected in restored_ids
+
+    # Manuell vom Nutzer gelöschtes Modell bleibt strikt ausgeschlossen!
+    assert "gemini-2.5-flash-lite" not in restored_ids
+    assert healed_repo.get_meta("catalog_v2_healed") == "1"
+    deep_seq = healed_repo.get_sequence(BrainTier.DEEP)
+    assert deep_seq.paid_model_sequence[0] == "gemini-4-carbon"
+    healed_repo.close()
+
+
+def test_paid_deep_followup_grounding_single_model_probe_and_compare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain.discovery import _discover_openrouter_paid_models
+    from ai_brain.models import BrainCitation
+
+    calls: list[dict[str, Any]] = []
+
+    class _PowerGenAIClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+            self.models = SimpleNamespace(list=lambda: [])
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            rec = {"api_key": self.api_key, **kwargs}
+            calls.append(rec)
+            if kwargs.get("response_format"):
+                return SimpleNamespace(
+                    status="completed",
+                    output_text='{"queries": ["KI Agenten Benchmarks 2026 Vergleich"]}',
+                    steps=[],
+                )
+            model_name = str(kwargs.get("model") or "")
+            return SimpleNamespace(
+                status="completed",
+                output_text=f"Antwort von {model_name} (key={self.api_key})",
+                steps=[],
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _PowerGenAIClient)
+    searched_queries: list[str] = []
+
+    def _fake_search(tool: ToolSpec, q: str, **_kw: object) -> list[BrainCitation]:
+        searched_queries.append(q)
+        return [
+            BrainCitation(
+                url=f"https://example.org/{tool.id}/{len(searched_queries)}",
+                title=f"Treffer {tool.id}",
+                snippet=f"Kontext zu {q}",
+                source_tool=tool.id,
+            )
+        ]
+
+    monkeypatch.setattr("ai_brain.execution.execute_search_tool", _fake_search)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_extractor_tool",
+        lambda tool, url, **_kw: SimpleNamespace(
+            url=url, title="Artikel", text_content="Ausführlicher Volltext " * 25, extractor_used=tool.id, latency_ms=40
+        ),
+    )
+
+    secrets = BrainSecrets(
+        gemini_free_api_key="AIzaSyFreeTestKey",
+        gemini_paid_api_key="AIzaSyPaidFrontierKey",
+    )
+    brain = AIWebsearchBrain.for_dashboard(
+        create_brain_repository(sqlite_path=tmp_path / "power_paid.db"), secrets
+    )
+    # Nutze nur Wikipedia in Deep-Suche, damit noch keine Google-Treffer vorliegen -> Paid-Synthese aktiviert Google-Search-Grounding
+    deep_seq = brain.get_sequence(BrainTier.DEEP)
+    brain.update_sequence(
+        deep_seq.model_copy(
+            update={
+                "search_tool_sequence": ["wikipedia_api"],
+                "paid_search_tool_sequence": ["wikipedia_api"],
+                "manual_override": True,
+            }
+        )
+    )
+
+    # 1. Einzel-Modell-Test für Paid-Only Gemini 4 Carbon (nutzt automatisch Paid-Key & thinking_level='low' + 512 Headroom)
+    entry = brain.probe_single_model("gemini-4-carbon")
+    assert entry.status == ProbeStatus.OK
+    assert calls[-1]["api_key"] == "AIzaSyPaidFrontierKey"
+    assert calls[-1]["model"] == "gemini-4-carbon"
+    assert calls[-1]["generation_config"] == {"max_output_tokens": 512, "thinking_level": "low"}
+
+    # 2. Paid Deep Ask: Multi-Round Follow-up + Thinking 'high' + Gemini 4 Carbon über Paid-Key
+    calls.clear()
+    searched_queries.clear()
+    res_deep_paid = brain.ask("Vergleiche KI-Agenten 2026", tier=BrainTier.DEEP, allow_paid=True)
+    assert res_deep_paid.model_used == "gemini-4-carbon"
+    assert res_deep_paid.thinking_level == "high"
+    assert any("KI Agenten Benchmarks 2026 Vergleich" in q for q in searched_queries)
+    synth_calls = [c for c in calls if c.get("model") == "gemini-4-carbon"]
+    assert synth_calls and synth_calls[-1]["api_key"] == "AIzaSyPaidFrontierKey"
+    assert synth_calls[-1]["generation_config"] == {"thinking_level": "high"}
+
+    # 2b. Paid Standard ohne Google-Treffer aus der Suche -> Natives google_search-Grounding wird an Gemini 4 Neon angehängt
+    std_seq = brain.get_sequence(BrainTier.STANDARD)
+    brain.update_sequence(
+        std_seq.model_copy(
+            update={
+                "search_tool_sequence": ["wikipedia_api"],
+                "paid_search_tool_sequence": ["wikipedia_api"],
+                "manual_override": True,
+            }
+        )
+    )
+    calls.clear()
+    res_std_paid = brain.ask("Aktueller Status Quantencomputer", tier=BrainTier.STANDARD, allow_paid=True)
+    assert res_std_paid.model_used == "gemini-4-neon"
+    neon_calls = [c for c in calls if c.get("model") == "gemini-4-neon"]
+    assert neon_calls and neon_calls[-1].get("tools") == [{"type": "google_search"}]
+
+    # 3. Paralleler Free-vs-Paid-Vergleich liefert unterschiedliche Modelle & Keys (Free vs Paid Frontier)
+    res_free, res_paid = brain.compare_free_vs_paid("Aktuelle KI Entwicklungen", tier=BrainTier.STANDARD)
+    assert res_free.model_used == "gemini-4-hydrogen"
+    assert res_paid.model_used == "gemini-4-neon"
+    assert "AIzaSyFreeTestKey" in res_free.text
+    assert "AIzaSyPaidFrontierKey" in res_paid.text
+
+    # 4. OpenRouter Paid Frontier Discovery kuratiert Top-Paid-Modelle sauber mit is_free=False
+    or_payload = (
+        b'{"data": ['
+        b'{"id": "anthropic/claude-opus-4.5", "name": "Claude Opus 4.5", "pricing": {"prompt": "0.000015", "completion": "0.000075"}},'
+        b'{"id": "openai/gpt-5", "name": "GPT-5", "pricing": {"prompt": "0.000005", "completion": "0.000015"}},'
+        b'{"id": "random/tiny-free:free", "name": "Tiny Free", "pricing": {"prompt": "0", "completion": "0"}}'
+        b"]}"
+    )
+    monkeypatch.setattr(
+        "ai_brain.discovery.safe_http_request",
+        lambda *_a, **_kw: (200, "https://openrouter.ai/api/v1/models", "application/json", or_payload),
+    )
+    or_paid = _discover_openrouter_paid_models("sk-or-paid-key")
+    or_ids = [m.id for m in or_paid]
+    assert "or/anthropic/claude-opus-4.5" in or_ids
+    assert "or/openai/gpt-5" in or_ids
+    assert all(m.is_free is False and m.paid_api_key_env == "OPENROUTER_PAID_API_KEY" for m in or_paid)
+    brain.close()

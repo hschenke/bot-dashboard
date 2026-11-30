@@ -18,6 +18,7 @@ from ai_brain.exceptions import BrainProviderError
 from ai_brain.models import AIModelSpec, BrainCitation, BrainSecrets
 from ai_brain.rate_limiter import LlmRateLimiter, get_global_rate_limiter
 from ai_brain.security import sanitize_display_url
+from ai_brain.thinking import next_fallback_generation_config
 from ai_brain.tools.http_utils import API_HEADERS, safe_http_request
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -211,11 +212,16 @@ class UnifiedLLMRunner:
         *,
         genai_client: genai.Client | None = None,
         rate_limiter: LlmRateLimiter | None = None,
+        paid_rate_limiter: LlmRateLimiter | None = None,
     ) -> None:
         self._secrets = secrets
         self._genai_client = genai_client
         self._genai_clients: dict[str, genai.Client] = {}
-        self._rate_limiter = rate_limiter or get_global_rate_limiter()
+        self._rate_limiter = rate_limiter or get_global_rate_limiter(paid=False)
+        self._paid_rate_limiter = paid_rate_limiter or rate_limiter or get_global_rate_limiter(paid=True)
+
+    def _limiter_for(self, *, paid: bool) -> LlmRateLimiter:
+        return self._paid_rate_limiter if paid else self._rate_limiter
 
     def _get_genai_client(
         self,
@@ -247,29 +253,54 @@ class UnifiedLLMRunner:
         self,
         fn: Callable[[], Any],
         *,
+        paid: bool = False,
         cancel_check: Callable[[], None] | None = None,
         max_attempts: int = 3,
     ) -> Any:
+        limiter = self._limiter_for(paid=paid)
         in_pytest = "PYTEST_CURRENT_TEST" in os.environ
         last_exc: Exception | None = None
         for attempt in range(max_attempts):
             if attempt > 0:
-                delay = 0.0 if in_pytest else min(2.4, 0.8 * attempt)
+                delay = 0.0 if in_pytest else min(2.0, (0.4 if paid else 0.8) * attempt)
                 if delay > 0:
                     time.sleep(delay)
-                self._rate_limiter.acquire(cancel_check)
+                limiter.acquire(cancel_check)
             try:
                 return fn()
             except Exception as exc:
                 last_exc = exc
                 if is_quota_error(exc):
-                    self._rate_limiter.notify_rate_limit(5.0)
+                    limiter.notify_rate_limit(2.0 if paid else 5.0)
                     raise
                 if not is_transient_llm_error(exc) or attempt + 1 >= max_attempts:
                     raise
         if last_exc is not None:
             raise last_exc
         raise BrainProviderError("Unbekannter LLM-Fehler.")
+
+    @staticmethod
+    def _create_interaction_with_fallbacks(client: Any, kwargs: dict[str, Any]) -> Any:
+        cur_kwargs = dict(kwargs)
+        for _ in range(3):
+            try:
+                return client.interactions.create(**cur_kwargs)
+            except Exception as exc:
+                gc = cur_kwargs.get("generation_config")
+                msg_low = str(exc).lower()
+                if not (
+                    isinstance(gc, dict)
+                    and "thinking_level" in gc
+                    and any(tok in msg_low for tok in ("thinking", "400", "invalid_argument", "unsupported"))
+                ):
+                    raise
+                next_gc = next_fallback_generation_config(gc)
+                if next_gc is None:
+                    raise
+                cur_kwargs = {k: v for k, v in cur_kwargs.items() if k != "generation_config"}
+                if next_gc:
+                    cur_kwargs["generation_config"] = next_gc
+        return client.interactions.create(**cur_kwargs)
 
     def run_text(
         self,
@@ -285,7 +316,7 @@ class UnifiedLLMRunner:
         on_poll_tick: Callable[[], None] | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> tuple[str, list[BrainCitation]]:
-        """Führt eine Text- oder Agenten-Anfrage gegen genau ein Modell aus (tier-getrennte Keys)."""
+        """Führt eine Text- oder Agenten-Anfrage gegen genau ein Modell aus (tier-getrennte Keys & Limiter)."""
         _GROUNDING_LOCAL.counts = {}
         effective_paid = bool(allow_paid or not model.is_free)
         if model.provider == ModelProvider.OPENAI_COMPATIBLE:
@@ -295,7 +326,7 @@ class UnifiedLLMRunner:
                 model, prompt, system_instruction, timeout_seconds=timeout_seconds, allow_paid=effective_paid
             )
             return text, []
-        self._rate_limiter.acquire(cancel_check)
+        self._limiter_for(paid=effective_paid).acquire(cancel_check)
         if model.provider == ModelProvider.GEMINI_DEEP_AGENT or model.is_deep_agent:
             return self._call_gemini_deep_agent(
                 model,
@@ -315,21 +346,7 @@ class UnifiedLLMRunner:
             kwargs["generation_config"] = dict(generation_config)
 
         def _invoke() -> tuple[str, list[BrainCitation]]:
-            try:
-                interaction = client.interactions.create(**kwargs)
-            except Exception as exc:
-                gc = kwargs.get("generation_config")
-                msg_low = str(exc).lower()
-                if isinstance(gc, dict) and "thinking_level" in gc and any(
-                    tok in msg_low for tok in ("thinking", "400", "invalid_argument", "unsupported")
-                ):
-                    fb_gc = {k: v for k, v in gc.items() if k != "thinking_level"}
-                    fb_kwargs = {k: v for k, v in kwargs.items() if k != "generation_config"}
-                    if fb_gc:
-                        fb_kwargs["generation_config"] = fb_gc
-                    interaction = client.interactions.create(**fb_kwargs)
-                else:
-                    raise
+            interaction = self._create_interaction_with_fallbacks(client, kwargs)
             fail_reason = _describe_failed_interaction(interaction)
             if fail_reason:
                 raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
@@ -340,7 +357,10 @@ class UnifiedLLMRunner:
             return text, extract_citations_from_interaction(interaction)
 
         return self._run_with_transient_retry(
-            _invoke, cancel_check=cancel_check, max_attempts=max(1, int(max_attempts))
+            _invoke,
+            paid=effective_paid,
+            cancel_check=cancel_check,
+            max_attempts=max(1, int(max_attempts)),
         )
 
     def run_structured(
@@ -352,8 +372,9 @@ class UnifiedLLMRunner:
         system_instruction: str = "",
         timeout_seconds: float = 40.0,
         allow_paid: bool = False,
+        generation_config: dict[str, Any] | None = None,
     ) -> ModelT:
-        """Erzwingt gültiges Pydantic-JSON vom gewählten Modell (tier-getrennte Keys)."""
+        """Erzwingt gültiges Pydantic-JSON vom gewählten Modell (tier-getrennte Keys & Thinking)."""
         effective_paid = bool(allow_paid or not model.is_free)
         if model.provider == ModelProvider.OPENAI_COMPATIBLE:
             schema_hint = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
@@ -362,22 +383,25 @@ class UnifiedLLMRunner:
                 model, prompt, sys_txt, timeout_seconds=timeout_seconds, json_mode=True, allow_paid=effective_paid
             )
             return schema_cls.model_validate_json(strip_json_fences(raw))
-        self._rate_limiter.acquire()
+        self._limiter_for(paid=effective_paid).acquire()
 
         client = self._get_genai_client(timeout_seconds=timeout_seconds, model=model, allow_paid=effective_paid)
+        kwargs: dict[str, Any] = {
+            "model": model.model_id,
+            "input": prompt,
+            "system_instruction": system_instruction or "Liefere präzises JSON entsprechend dem Schema.",
+            "response_format": {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": schema_cls.model_json_schema(),
+            },
+            "timeout": timeout_seconds,
+        }
+        if generation_config:
+            kwargs["generation_config"] = dict(generation_config)
 
         def _invoke() -> ModelT:
-            interaction = client.interactions.create(
-                model=model.model_id,
-                input=prompt,
-                system_instruction=system_instruction or "Liefere präzises JSON entsprechend dem Schema.",
-                response_format={
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": schema_cls.model_json_schema(),
-                },
-                timeout=timeout_seconds,
-            )
+            interaction = self._create_interaction_with_fallbacks(client, kwargs)
             fail_reason = _describe_failed_interaction(interaction)
             if fail_reason:
                 raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
@@ -386,7 +410,7 @@ class UnifiedLLMRunner:
                 raise BrainProviderError(f"Leere JSON-Antwort von '{model.model_id}'.")
             return schema_cls.model_validate_json(raw_json)
 
-        return self._run_with_transient_retry(_invoke)
+        return self._run_with_transient_retry(_invoke, paid=effective_paid)
 
     def _call_gemini_deep_agent(
         self,

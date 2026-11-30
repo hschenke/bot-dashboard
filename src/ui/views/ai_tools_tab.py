@@ -65,11 +65,9 @@ def render_tools_tab(
         {
             "Name": t.name,
             "ID": t.id,
-            "Kategorie": t.category.value,
             "Status": format_probe_badge(t.last_status, enabled=t.enabled),
             "Latenz (ms)": t.last_latency_ms,
-            "Quality": t.quality_score,
-            "Reliability": t.reliability_score,
+            "Score": t.quality_score,
             "Key": t.api_key_env or "Keyless",
             "Kontingent / Kosten": format_quota_label(
                 evaluate_tool_quota(t, quotas),
@@ -79,15 +77,22 @@ def render_tools_tab(
         }
         for t in resolved
     ]
-    st.dataframe(rows, width="stretch", hide_index=True)
+    st.dataframe(
+        rows,
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "Latenz (ms)": st.column_config.NumberColumn("Latenz", format="%d ms", width="small"),
+            "Score": st.column_config.NumberColumn("Score", format="%.1f", width="small"),
+        },
+    )
     st.caption(
-        "ℹ️ **0%-Kosten & Free-Kontingente:** Gemini Search & Google Maps Grounding bieten je **5.000 Queries/Mo** im Paid Tier (ab Gemini 3+; Maps bei 2.5 sofort $25/1k, daher 0%-Schutz). "
-        "Weitere Gratisfelder: Tavily (1.000/Mo), Serper (2.500 Starter), Firecrawl (1.000 Credits/Mo), Browserbase (60/Mo) — nach Ausschöpfen nur mit `allow_paid=True`. "
-        "Kontingent-Tools werden im Benchmark standardmäßig geschont (0 Verbrauch) und im Echtbetrieb passiv mitgemessen."
+        "ℹ️ Kontingent-Tools (Gemini Search/Maps 5.000/Mo, Tavily 1.000/Mo, Serper 2.500, Firecrawl 1.000/Mo, Browserbase 60/Mo) "
+        "werden im Benchmark geschont und im Echtbetrieb passiv mitgemessen."
     )
 
     if any(t.last_status == ProbeStatus.AUTH_MISSING for t in resolved):
-        st.caption("ℹ️ Fehlende Tool API-Keys werden zentral im Tab **🔐 Vault** verwaltet.")
+        st.caption("ℹ️ Fehlende Tool API-Keys werden im Tab **🔐 Vault** verwaltet.")
 
     if is_admin:
         if st.button(
@@ -108,21 +113,21 @@ def _render_tool_controls(brain: AIWebsearchBrain, tools: list[ToolSpec]) -> Non
     if not tool_ids:
         return
     st.subheader("🔧 Tool testen, aktivieren oder löschen")
-    c_sel, c_probe, c_tog, c_del = st.columns([2.2, 1, 1, 1], vertical_alignment="bottom")
-    with c_sel:
-        sel_id = st.selectbox("Tool wählen", options=tool_ids, key="ai_tool_quick_sel")
+    sel_id = st.selectbox("Tool wählen", options=tool_ids, key="ai_tool_quick_sel")
     cur = next(t for t in tools if t.id == sel_id)
     probe_help = (
         f"Testet gezielt nur `{sel_id}` live (verbraucht 1 Einheit vom Free-Kontingent)."
         if is_quota_limited_tool(cur)
         else f"Testet gezielt nur `{sel_id}` live (Unlimited · 0 Verbrauch)."
     )
-    with c_probe:
-        do_probe = st.button("🧪 Testen", key="ai_tool_probe_btn", help=probe_help, width="stretch")
-    with c_tog:
-        do_tog = st.button("⛔ Deaktivieren" if cur.enabled else "✅ Aktivieren", key="ai_tool_tog_btn", width="stretch")
-    with c_del:
-        do_del = st.button("🗑️ Entfernen", key="ai_tool_del_btn", width="stretch")
+    with st.container(key="ai_tool_actions"):
+        c_probe, c_tog, c_del = st.columns(3)
+        with c_probe:
+            do_probe = st.button("🧪 Testen", key="ai_tool_probe_btn", help=probe_help, width="stretch")
+        with c_tog:
+            do_tog = st.button("⛔ Aus" if cur.enabled else "✅ An", key="ai_tool_tog_btn", width="stretch")
+        with c_del:
+            do_del = st.button("🗑️ Löschen", key="ai_tool_del_btn", width="stretch")
     # Spinner & Feedback strikt außerhalb schmaler Spalten rendern
     if do_probe:
         try:

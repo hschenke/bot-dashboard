@@ -1,8 +1,9 @@
-"""AI-Brain Tab 5 (Check): Live-Test (Fast/Standard/Deep), Benchmark-Report & Snapshot."""
+"""AI-Brain Tab 5 (Check): Live-Test (Fast/Standard/Deep), Free vs Paid Compare & Benchmark-Report."""
 
 from __future__ import annotations
 
 import datetime
+import html
 
 import streamlit as st
 import yaml
@@ -12,6 +13,7 @@ from ai_brain import (
     BrainConfigSnapshot,
     BrainDashboardState,
     BrainError,
+    BrainGenerationResult,
     BrainTier,
 )
 
@@ -36,28 +38,59 @@ def _snapshot_from_state(brain: AIWebsearchBrain, ui_state: BrainDashboardState 
     )
 
 
+def _render_result_meta_pills(res: BrainGenerationResult, *, budget_note: str, is_paid: bool) -> None:
+    pill_cls = "ai-seq-pill--paid" if is_paid else "ai-seq-pill--primary"
+    pills = [
+        f'<span class="ai-seq-pill {pill_cls}">{html.escape(res.model_used)}</span>',
+        f'<span class="ai-seq-pill">{html.escape(budget_note)}</span>',
+        f'<span class="ai-seq-pill">{html.escape(res.tier.value.capitalize())}</span>',
+    ]
+    if res.thinking_level:
+        pills.append(f'<span class="ai-seq-pill">🧠 {html.escape(res.thinking_level)}</span>')
+    pills.append(f'<span class="ai-seq-pill">⚡ {res.latency_ms} ms</span>')
+    if res.pages_fetched:
+        pills.append(f'<span class="ai-seq-pill">📄 {res.pages_fetched}p</span>')
+    st.markdown(f'<div class="ai-seq-pills">{"".join(pills)}</div>', unsafe_allow_html=True)
+
+
+def _render_single_ask_result(res: BrainGenerationResult, *, budget_note: str, is_paid: bool) -> None:
+    _render_result_meta_pills(res, budget_note=budget_note, is_paid=is_paid)
+    st.markdown(res.text)
+    if res.citations:
+        with st.expander(f"🔗 Verwendete Quellen ({len(res.citations)})", expanded=False):
+            for cite in res.citations:
+                st.markdown(f"- [{cite.title or cite.url}]({cite.url}) (`{cite.source_tool}`)")
+
+
 def _render_live_test_section(brain: AIWebsearchBrain, is_admin: bool) -> None:
-    st.subheader("🧪 Brain Live-Test (Search & Ask)")
+    st.subheader("🧪 Brain Live-Test (Search, Ask & Compare)")
     with st.form("ai_brain_playground_form"):
-        query = st.text_input("Such- oder Forschungsfrage", placeholder="z. B. Aktuelle Entwicklungen bei Open-Source-LLMs in Deutschland")
+        query = st.text_input("Such- oder Forschungsfrage", placeholder="z. B. Vergleich aktueller KI-Agenten-Architekturen 2026")
         c1, c2 = st.columns(2, vertical_alignment="bottom")
         with c1:
             tier = st.selectbox("Ausführungs-Stufe", options=[BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP], index=1, format_func=lambda t: t.value.capitalize())
         with c2:
-            mode = st.selectbox("Modus", options=["ask (Web + AI-Synthese)", "search (nur Tool-Sequenz)"])
+            mode = st.selectbox(
+                "Modus",
+                options=[
+                    "ask (Web + AI-Synthese)",
+                    "compare (🆓 Free vs 💳 Paid Vergleich)",
+                    "search (nur Tool-Sequenz)",
+                ],
+            )
         c3, c4 = st.columns(2, vertical_alignment="bottom")
         with c3:
             maps_mode = st.selectbox(
                 "🗺️ Google Maps Grounding",
                 options=["Auto (Geo-Smart)", "Immer aktiv", "Aus"],
                 index=0,
-                help="Geo-Smart aktiviert Google Maps Grounding (5.000/Mo in Gemini 3+) nur bei Orts-, Adress- oder Routenbezug.",
+                help="Geo-Smart aktiviert Google Maps Grounding nur bei Orts-, Adress- oder Routenbezug.",
             )
         with c4:
             allow_paid = st.checkbox(
                 "💳 Kostenpflichtige Modelle/Tools bei Bedarf einbeziehen (allow_paid)",
                 value=False,
-                help="Standard ist strikt 0% Kosten. Erst mit Opt-In werden Paid-Only-Modelle (z. B. Deep Research / Argon / Pro) und erschöpfte Kontingente genutzt.",
+                help="Standard ist $0 (Free). Mit Opt-In greifen Gemini 4 Carbon/Neon/Argon, höheres Thinking & Multi-Round-Recherche.",
             )
         submitted = st.form_submit_button("▶️ Anfrage über Brain ausführen", disabled=not is_admin, width="stretch")
 
@@ -67,9 +100,9 @@ def _render_live_test_section(brain: AIWebsearchBrain, is_admin: bool) -> None:
         st.warning("Bitte gib eine Such- oder Forschungsfrage ein.")
         return
     use_maps: bool | None = True if maps_mode == "Immer aktiv" else (False if maps_mode == "Aus" else None)
-    budget_note = "Paid Opt-In" if allow_paid else "0% Kosten"
     try:
         if mode.startswith("search"):
+            budget_note = "Paid Power" if allow_paid else "0% Kosten"
             with st.spinner(f"Führe Websearch ({tier.value.capitalize()} · {budget_note}) aus..."):
                 res_s = brain.search(query, tier=tier, allow_paid=allow_paid, use_maps=use_maps)
             invalidate_ai_ui_cache()
@@ -79,15 +112,25 @@ def _render_live_test_section(brain: AIWebsearchBrain, is_admin: bool) -> None:
             if not res_s.citations:
                 st.info("Keine Treffer von den aktiven Suchtools erhalten.")
             return
+
+        if mode.startswith("compare"):
+            with st.spinner(f"Vergleiche Free vs Paid Power parallel ({tier.value.capitalize()})..."):
+                res_free, res_paid = brain.compare_free_vs_paid(query, tier=tier, use_maps=use_maps)
+            invalidate_ai_ui_cache()
+            col_free, col_paid = st.columns(2)
+            with col_free:
+                st.markdown("#### 🆓 Free ($0)")
+                _render_single_ask_result(res_free, budget_note="🆓 Free ($0)", is_paid=False)
+            with col_paid:
+                st.markdown("#### 💳 Paid Power")
+                _render_single_ask_result(res_paid, budget_note="💳 Paid Power", is_paid=True)
+            return
+
+        budget_note = "💳 Paid Power" if allow_paid else "🆓 Free ($0)"
         with st.spinner(f"Führe Brain Ask ({tier.value.capitalize()} · {budget_note}) aus..."):
             res_a = brain.ask(query, tier=tier, allow_paid=allow_paid, use_maps=use_maps)
         invalidate_ai_ui_cache()
-        st.caption(f"Modell: `{res_a.model_used}` · Modus: `{budget_note}` · Tier: `{res_a.tier.value}` · Seiten gescraped: `{res_a.pages_fetched}` · Latenz: `{res_a.latency_ms} ms`")
-        st.markdown(res_a.text)
-        if res_a.citations:
-            with st.expander(f"🔗 Verwendete Quellen ({len(res_a.citations)})", expanded=False):
-                for cite in res_a.citations:
-                    st.markdown(f"- [{cite.title or cite.url}]({cite.url}) (`{cite.source_tool}`)")
+        _render_single_ask_result(res_a, budget_note=budget_note, is_paid=allow_paid)
     except BrainError as exc:
         st.error(f"Fehler bei Ausführung: {exc}")
 
@@ -119,7 +162,7 @@ def _render_latest_benchmark_section(brain: AIWebsearchBrain, ui_state: BrainDas
         rows,
         width="stretch",
         hide_index=True,
-        column_config={"Score": st.column_config.NumberColumn("Score", format="%.1f", help="Qualitätsscore 0–100 (höher = besser) aus Antwortzeit, Ertrag & Modell-Tier.")},
+        column_config={"Score": st.column_config.NumberColumn("Score", format="%.1f")},
     )
 
 
@@ -130,9 +173,9 @@ def _render_snapshot_controls(brain: AIWebsearchBrain, is_admin: bool, ui_state:
     snap_yaml = yaml.safe_dump(snapshot.model_dump(mode="json"), allow_unicode=True, sort_keys=False, default_flow_style=False)
     c1, c2 = st.columns(2, vertical_alignment="bottom")
     with c1:
-        st.download_button("⬇️ Brain-Snapshot (JSON)", data=snap_json, file_name="ai_brain_snapshot.json", mime="application/json", width="stretch")
+        st.download_button("⬇️ Snapshot (JSON)", data=snap_json, file_name="ai_brain_snapshot.json", mime="application/json", width="stretch")
     with c2:
-        st.download_button("⬇️ Brain-Snapshot (YAML)", data=snap_yaml, file_name="ai_brain_snapshot.yaml", mime="text/yaml", width="stretch")
+        st.download_button("⬇️ Snapshot (YAML)", data=snap_yaml, file_name="ai_brain_snapshot.yaml", mime="text/yaml", width="stretch")
     if not is_admin:
         return
     with st.expander("📥 Brain-Snapshot (JSON) importieren", expanded=False):
@@ -148,7 +191,7 @@ def _render_snapshot_controls(brain: AIWebsearchBrain, is_admin: bool, ui_state:
     if st.button(
         "♻️ Standardkatalog zurücksetzen",
         key="ai_reset_defaults_btn",
-        help="Setzt Modelle, Tools, ausgeschlossene Einträge und Tier-Sequenzen auf den Werkskatalog zurück. Gespeicherte API-Keys im Tresor und Benchmark-Logs bleiben erhalten.",
+        help="Setzt Modelle, Tools, ausgeschlossene Einträge und Tier-Sequenzen auf den Werkskatalog zurück. API-Keys im Vault bleiben erhalten.",
     ):
         brain.reset_defaults()
         invalidate_ai_ui_cache()
@@ -157,7 +200,7 @@ def _render_snapshot_controls(brain: AIWebsearchBrain, is_admin: bool, ui_state:
 
 
 def render_playground_tab(brain: AIWebsearchBrain, is_admin: bool, *, ui_state: BrainDashboardState | None = None) -> None:
-    """Ermöglicht Live-Queries in Fast/Standard/Deep, Benchmark-Report & Export/Import/Reset."""
+    """Ermöglicht Live-Queries (inkl. Free vs Paid Compare), Benchmark-Report & Export/Import/Reset."""
     _render_live_test_section(brain, is_admin)
     st.divider()
     _render_latest_benchmark_section(brain, ui_state=ui_state)

@@ -1,4 +1,4 @@
-"""Stufengesteuerte Ausführungs-Pipeline für Websearch, Extraktion & AI-Synthese."""
+"""Stufengesteuerte, parallelisierte Ausführungs-Pipeline für Websearch, Extraktion & AI-Synthese."""
 
 from __future__ import annotations
 
@@ -6,11 +6,12 @@ import datetime
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from ai_brain.enums import BrainTier, ProbeStatus
+from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus
 from ai_brain.exceptions import BrainProviderError, BrainSSRFError
 from ai_brain.llm_runner import UnifiedLLMRunner, is_quota_error, pop_last_grounding_counts
 from ai_brain.models import (
@@ -32,6 +33,7 @@ from ai_brain.quotas import (
     select_grounding_model,
 )
 from ai_brain.storage import BrainRepository
+from ai_brain.thinking import build_inference_generation_config, resolve_thinking_level
 from ai_brain.tools.registry import (
     execute_extractor_tool,
     execute_search_tool,
@@ -42,6 +44,51 @@ from ai_brain.tools.registry import (
 logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
 _AI_GROUNDING_SEARCH = frozenset({"gemini_google_search", "gemini_google_maps"})
+
+
+class _FollowupPlan(BaseModel):
+    """Kompakter Follow-up-Suchplan für Deep-Paid-Recherche."""
+
+    queries: list[str] = Field(default_factory=list, max_length=2)
+
+
+def _resolve_timeout_seconds(tier: BrainTier, *, allow_paid: bool) -> float:
+    if tier == BrainTier.FAST:
+        return 30.0 if allow_paid else 25.0
+    if tier == BrainTier.STANDARD:
+        return 75.0 if allow_paid else 45.0
+    return 120.0 if allow_paid else 65.0
+
+
+def _build_default_system_instruction(tier: BrainTier, *, allow_paid: bool) -> str:
+    if tier == BrainTier.FAST:
+        if allow_paid:
+            return (
+                "Beantworte die Anfrage präzise, direkt und faktenbasiert mit den wichtigsten Kennzahlen "
+                "und verlinke relevante Quellen knapp als `[Titel](URL)`."
+            )
+        return "Beantworte die Anfrage kompakt, präzise, faktenbasiert und zitiere relevante Quellen als `[Titel](URL)`."
+    if tier == BrainTier.STANDARD:
+        if allow_paid:
+            return (
+                "Erstelle eine klar strukturierte, tiefgehende Analyse: "
+                "1) Kurzes Fazit (Executive Summary), 2) Zentrale Fakten, Zahlen & Zeitbezug, "
+                "3) Einordnung & konkrete Implikationen. Belege Aussagen inline als `[Titel](URL)`."
+            )
+        return "Beantworte die Anfrage strukturiert, präzise, faktenbasiert und zitiere relevante Quellen als `[Titel](URL)`."
+    if allow_paid:
+        return (
+            "Du bist ein Senior Research Analyst. Erstelle einen herausragenden, fundierten Experten-Report:\n"
+            "- **Executive Summary**: Prägnante Kernaussage in 2–4 Sätzen.\n"
+            "- **Detailanalyse**: Synthetisiere alle Primär- und Follow-up-Quellen logisch, nenne konkrete Zahlen, Daten & Fakten.\n"
+            "- **Abwägung & Risiken**: Zeige unterschiedliche Perspektiven, Widersprüche oder Wissenslücken klar auf.\n"
+            "- **Fazit & Handlungsempfehlung**: Klare, belastbare Schlussfolgerung.\n"
+            "Zitiere jede wesentliche Faktenaussage sauber inline als `[Titel](URL)`."
+        )
+    return (
+        "Erstelle eine gründliche, gut strukturierte Multi-Source-Analyse mit Kernaussagen, "
+        "wichtigen Details und klarem Fazit. Zitiere relevante Quellen inline als `[Titel](URL)`."
+    )
 
 
 def _build_passive_tool_update(
@@ -171,6 +218,48 @@ def _resolve_tool_usage_delta(tool: ToolSpec) -> int:
     return 1 if tool.free_quota_limit > 0 else 0
 
 
+def _run_single_search_tool(
+    tool: ToolSpec,
+    clean_q: str,
+    *,
+    language: str,
+    secrets: BrainSecrets,
+    runner: Any,
+    grounding_model: AIModelSpec | None,
+    latitude: float | None,
+    longitude: float | None,
+    allow_paid: bool,
+) -> tuple[ToolSpec, list[BrainCitation], int, int, Exception | None]:
+    etype = tool.executor_type.strip().lower()
+    if etype in _AI_GROUNDING_SEARCH:
+        pop_last_grounding_counts()
+    t_call = time.monotonic()
+    try:
+        if etype in _AI_GROUNDING_SEARCH:
+            hits = execute_search_tool(
+                tool,
+                clean_q,
+                language=language,
+                secrets=secrets,
+                limit=tool.max_results,
+                runner=runner,
+                grounding_model=grounding_model,
+                latitude=latitude,
+                longitude=longitude,
+                allow_paid=allow_paid,
+            )
+        else:
+            hits = execute_search_tool(tool, clean_q, language=language, secrets=secrets, limit=tool.max_results)
+        call_ms = int((time.monotonic() - t_call) * 1000)
+        delta = _resolve_tool_usage_delta(tool)
+        return tool, hits, call_ms, delta, None
+    except Exception as exc:  # noqa: BLE001
+        if etype in _AI_GROUNDING_SEARCH:
+            pop_last_grounding_counts()
+        call_ms = int((time.monotonic() - t_call) * 1000)
+        return tool, [], call_ms, 0, exc
+
+
 def execute_tiered_search(
     repo: BrainRepository,
     secrets: BrainSecrets,
@@ -186,7 +275,7 @@ def execute_tiered_search(
     longitude: float | None = None,
     on_action: Callable[[str], None] | None = None,
 ) -> BrainSearchResult:
-    """Durchsucht Tools in optimierter Sequenz (Standard: strikt 0% Kosten, Maps Geo-Smart)."""
+    """Durchsucht Tools parallelisiert in optimierter Sequenz (0%-Standard oder Paid Precision)."""
     t0 = time.monotonic()
     clean_q = " ".join((query or "").split())[:240]
     if not clean_q:
@@ -201,17 +290,8 @@ def execute_tiered_search(
     candidates = _prioritize_maps_tools(ordered, wants_maps=wants_maps, max_search_tools=seq.max_search_tools)
     enabled_models = repo.list_models(enabled_only=True)
 
-    citations: list[BrainCitation] = []
-    seen_urls: set[str] = set()
-    executed: list[str] = []
-    errors: dict[str, str] = {}
-    usage_deltas: dict[str, int] = {}
-    health_updates: list[ToolSpec] = []
-    tools_with_hits = 0
-
+    eligible: list[tuple[ToolSpec, AIModelSpec | None]] = []
     for tool in candidates:
-        if tools_with_hits >= seq.max_search_tools:
-            break
         if tool.requires_api_key and not secrets.has_tool_key(tool, allow_paid=allow_paid):
             continue
         etype = tool.executor_type.strip().lower()
@@ -220,22 +300,55 @@ def execute_tiered_search(
             g_model = select_grounding_model(enabled_models, secrets, executor_type=etype, allow_paid=allow_paid)
             if g_model is None:
                 continue
-            pop_last_grounding_counts()
+        eligible.append((tool, g_model))
+
+    citations: list[BrainCitation] = []
+    seen_urls: set[str] = set()
+    executed: list[str] = []
+    errors: dict[str, str] = {}
+    usage_deltas: dict[str, int] = {}
+    health_updates: list[ToolSpec] = []
+    tools_with_hits = 0
+    cursor = 0
+
+    while cursor < len(eligible) and tools_with_hits < seq.max_search_tools:
+        needed = seq.max_search_tools - tools_with_hits
+        wave = eligible[cursor : cursor + needed]
+        cursor += len(wave)
+        if not wave:
+            break
         if on_action:
-            on_action(f"🔎 Suche via {tool.name}...")
-        executed.append(tool.id)
-        t_call = time.monotonic()
-        try:
-            if etype in _AI_GROUNDING_SEARCH:
-                hits = execute_search_tool(
-                    tool, clean_q, language=language, secrets=secrets, limit=tool.max_results,
-                    runner=runner, grounding_model=g_model, latitude=latitude, longitude=longitude,
-                    allow_paid=allow_paid,
+            names = ", ".join(t.name for t, _ in wave[:3])
+            on_action(f"🔎 Suche parallel via {names}...")
+
+        if len(wave) == 1:
+            t_one, gm_one = wave[0]
+            wave_results = [
+                _run_single_search_tool(
+                    t_one, clean_q, language=language, secrets=secrets, runner=runner,
+                    grounding_model=gm_one, latitude=latitude, longitude=longitude, allow_paid=allow_paid,
                 )
-            else:
-                hits = execute_search_tool(tool, clean_q, language=language, secrets=secrets, limit=tool.max_results)
-            call_ms = int((time.monotonic() - t_call) * 1000)
-            delta = _resolve_tool_usage_delta(tool)
+            ]
+        else:
+            with ThreadPoolExecutor(max_workers=min(6, len(wave))) as pool:
+                futs = [
+                    pool.submit(
+                        _run_single_search_tool,
+                        tool, clean_q, language=language, secrets=secrets, runner=runner,
+                        grounding_model=gm, latitude=latitude, longitude=longitude, allow_paid=allow_paid,
+                    )
+                    for tool, gm in wave
+                ]
+                wave_results = [f.result() for f in futs]
+
+        for tool, hits, call_ms, delta, exc in wave_results:
+            executed.append(tool.id)
+            if exc is not None:
+                upd = _build_passive_tool_update(tool, ok=False, latency_ms=call_ms, exc=exc)
+                if upd is not None:
+                    health_updates.append(upd)
+                errors[tool.id] = str(exc)[:220]
+                continue
             if delta > 0:
                 usage_deltas[tool.id] = usage_deltas.get(tool.id, 0) + delta
             if hits:
@@ -250,13 +363,6 @@ def execute_tiered_search(
                     added_here += 1
             if added_here > 0:
                 tools_with_hits += 1
-        except Exception as exc:
-            pop_last_grounding_counts()
-            call_ms = int((time.monotonic() - t_call) * 1000)
-            upd = _build_passive_tool_update(tool, ok=False, latency_ms=call_ms, exc=exc)
-            if upd is not None:
-                health_updates.append(upd)
-            errors[tool.id] = str(exc)[:220]
 
     if usage_deltas:
         record_quota_usage(repo, tool_counts=usage_deltas)
@@ -288,7 +394,7 @@ def execute_tiered_fetch_page(
     last_exc: Exception | None = None
     health_updates: list[ToolSpec] = []
     for tool in candidates:
-        if tool.requires_api_key and not secrets.has_key(tool.api_key_env):
+        if tool.requires_api_key and not secrets.has_tool_key(tool, allow_paid=allow_paid):
             continue
         t_call = time.monotonic()
         try:
@@ -314,6 +420,36 @@ def execute_tiered_fetch_page(
             last_exc = exc
     _persist_passive_tool_health(repo, health_updates)
     raise BrainProviderError(f"Alle Seiten-Extraktoren für '{url}' fehlgeschlagen: {last_exc}")
+
+
+def _fetch_pages_parallel(
+    repo: BrainRepository,
+    secrets: BrainSecrets,
+    urls: list[str],
+    *,
+    allow_paid: bool = False,
+    on_action: Callable[[str], None] | None = None,
+) -> list[BrainFetchedPage]:
+    clean_urls = [u for u in urls if u.strip()]
+    if not clean_urls:
+        return []
+    if on_action:
+        on_action(f"📄 Extrahiere {len(clean_urls)} Quellen parallel...")
+    if len(clean_urls) == 1:
+        try:
+            return [execute_tiered_fetch_page(repo, secrets, clean_urls[0], allow_paid=allow_paid)]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _safe_fetch(target_url: str) -> BrainFetchedPage | None:
+        try:
+            return execute_tiered_fetch_page(repo, secrets, target_url, allow_paid=allow_paid)
+        except Exception:  # noqa: BLE001
+            return None
+
+    with ThreadPoolExecutor(max_workers=min(5, len(clean_urls))) as pool:
+        results = list(pool.map(_safe_fetch, clean_urls))
+    return [page for page in results if page is not None]
 
 
 def _build_heuristic_answer(
@@ -366,15 +502,24 @@ def execute_tiered_text(
 ) -> BrainGenerationResult:
     t0 = time.monotonic()
     usage_state = repo.load_usage_quotas()
+    timeout_s = _resolve_timeout_seconds(tier, allow_paid=allow_paid)
     warnings: list[str] = []
     for model in _ordered_models(repo, tier, allow_paid=allow_paid, usage_state=usage_state):
         if model.is_deep_agent or not secrets.has_model_key(model, allow_paid=allow_paid):
             continue
+        gen_cfg = build_inference_generation_config(model, tier, allow_paid=allow_paid)
+        thinking = str((gen_cfg or {}).get("thinking_level") or "")
         if on_action:
-            on_action(f"🤖 AI-Synthese via {model.name}...")
+            t_lbl = f" · thinking={thinking}" if thinking else ""
+            on_action(f"🤖 AI-Synthese via {model.name}{t_lbl}...")
         try:
             text, citations = runner.run_text(
-                model, prompt, system_instruction=system_instruction, allow_paid=allow_paid
+                model,
+                prompt,
+                system_instruction=system_instruction,
+                timeout_seconds=timeout_s,
+                allow_paid=allow_paid,
+                generation_config=gen_cfg,
             )
             if model.free_quota_limit > 0:
                 record_quota_usage(repo, model_counts={model.id: 1})
@@ -384,6 +529,7 @@ def execute_tiered_text(
                 model_used=model.id,
                 citations=citations,
                 latency_ms=int((time.monotonic() - t0) * 1000),
+                thinking_level=thinking,
                 warnings=warnings,
             )
         except Exception as exc:
@@ -404,13 +550,21 @@ def execute_tiered_structured(
     allow_paid: bool = False,
 ) -> tuple[ModelT, str]:
     usage_state = repo.load_usage_quotas()
+    timeout_s = _resolve_timeout_seconds(tier, allow_paid=allow_paid)
     warnings: list[str] = []
     for model in _ordered_models(repo, tier, allow_paid=allow_paid, usage_state=usage_state):
         if not model.supports_structured_output or not secrets.has_model_key(model, allow_paid=allow_paid):
             continue
+        gen_cfg = build_inference_generation_config(model, tier, allow_paid=allow_paid, structured=True)
         try:
             parsed = runner.run_structured(
-                model, prompt, schema_cls, system_instruction=system_instruction, allow_paid=allow_paid
+                model,
+                prompt,
+                schema_cls,
+                system_instruction=system_instruction,
+                timeout_seconds=timeout_s,
+                allow_paid=allow_paid,
+                generation_config=gen_cfg,
             )
             if model.free_quota_limit > 0:
                 record_quota_usage(repo, model_counts={model.id: 1})
@@ -418,6 +572,107 @@ def execute_tiered_structured(
         except Exception as exc:
             warnings.append(f"{model.id}: {str(exc)[:120]}")
     raise BrainProviderError(f"Structured Output fehlgeschlagen: {'; '.join(warnings)}")
+
+
+def _run_paid_followup_research(
+    repo: BrainRepository,
+    secrets: BrainSecrets,
+    runner: UnifiedLLMRunner,
+    query: str,
+    initial_citations: list[BrainCitation],
+    *,
+    language: str,
+    use_maps: bool | None,
+    latitude: float | None,
+    longitude: float | None,
+    on_action: Callable[[str], None] | None = None,
+) -> tuple[list[BrainCitation], list[str]]:
+    """Plant und führt im Paid-Deep-Modus gezielte Follow-up-Suchen für fehlende Fakten/Zahlen aus."""
+    usage_state = repo.load_usage_quotas()
+    planner_candidates = _ordered_models(repo, BrainTier.FAST, allow_paid=True, usage_state=usage_state)
+    planner = next(
+        (m for m in planner_candidates if m.supports_structured_output and secrets.has_model_key(m, allow_paid=True)),
+        None,
+    )
+    if planner is None:
+        return [], []
+
+    brief = "\n".join(f"- {c.title}: {c.snippet[:140]}" for c in initial_citations[:6])
+    plan_prompt = (
+        f"Hauptfrage: {query}\n\nBisherige Treffer:\n{brief}\n\n"
+        "Nenne maximal 2 kurze, präzise Folge-Suchanfragen für noch fehlende Zahlen, Daten, "
+        "Gegenargumente oder Primärquellen. Falls alles bereits vollständig abgedeckt ist, gib eine leere Liste zurück."
+    )
+    try:
+        plan = runner.run_structured(
+            planner,
+            plan_prompt,
+            _FollowupPlan,
+            system_instruction="Liefere 0–2 prägnante Web-Suchanfragen als JSON.",
+            timeout_seconds=12.0,
+            allow_paid=True,
+            generation_config=build_inference_generation_config(planner, BrainTier.FAST, allow_paid=True, structured=True),
+        )
+    except Exception:  # noqa: BLE001
+        return [], []
+
+    follow_queries = [" ".join(q.split())[:140] for q in plan.queries if q.strip() and q.strip().lower() != query.strip().lower()][:2]
+    if not follow_queries:
+        return [], []
+
+    if on_action:
+        on_action(f"🔬 Deep Follow-up-Recherche ({len(follow_queries)} Detail-Queries)...")
+
+    def _run_q(fq: str) -> BrainSearchResult:
+        return execute_tiered_search(
+            repo,
+            secrets,
+            fq,
+            BrainTier.FAST,
+            language=language,
+            max_results=5,
+            runner=runner,
+            allow_paid=True,
+            use_maps=use_maps,
+            latitude=latitude,
+            longitude=longitude,
+        )
+
+    with ThreadPoolExecutor(max_workers=len(follow_queries)) as pool:
+        follow_results = list(pool.map(_run_q, follow_queries))
+
+    extra_cites: list[BrainCitation] = []
+    extra_tools: list[str] = []
+    seen_urls = {c.url for c in initial_citations}
+    for res in follow_results:
+        for tid in res.tools_executed:
+            if tid not in extra_tools:
+                extra_tools.append(tid)
+        for cite in res.citations:
+            if cite.url not in seen_urls:
+                seen_urls.add(cite.url)
+                extra_cites.append(cite)
+    return extra_cites, extra_tools
+
+
+def _should_attach_synthesis_grounding(
+    repo: BrainRepository,
+    model: AIModelSpec,
+    tier: BrainTier,
+    *,
+    allow_paid: bool,
+    citations: list[BrainCitation],
+) -> bool:
+    """Aktiviert natives Gemini Google-Search-Grounding bei Paid Standard/Deep, falls noch keine Google-Treffer vorliegen."""
+    if not allow_paid or tier == BrainTier.FAST:
+        return False
+    if model.provider != ModelProvider.GOOGLE_GEMINI or not model.supports_google_search or model.is_deep_agent:
+        return False
+    gs_tool = repo.get_tool("gemini_google_search")
+    if gs_tool is not None and not gs_tool.enabled:
+        return False
+    has_google_hits = any(c.source_tool == "gemini_google_search" for c in citations)
+    return (not has_google_hits) or len(citations) < 3
 
 
 def execute_tiered_ask(
@@ -435,10 +690,10 @@ def execute_tiered_ask(
     longitude: float | None = None,
     on_action: Callable[[str], None] | None = None,
 ) -> BrainGenerationResult:
-    """Vollständige Brain-Anfrage: Websuche (+ Geo-Smart Maps) -> Scraping -> AI-Synthese (0%-Standard)."""
+    """Vollständige Brain-Anfrage: Parallele Suche -> Follow-up (Paid Deep) -> Paralleles Scraping -> Frontier-Synthese."""
     t0 = time.monotonic()
     seq = repo.get_sequence(tier)
-    max_hits = 12 if tier == BrainTier.DEEP else (8 if tier == BrainTier.STANDARD else 5)
+    max_hits = (16 if allow_paid else 12) if tier == BrainTier.DEEP else ((10 if allow_paid else 8) if tier == BrainTier.STANDARD else 5)
     search_res = execute_tiered_search(
         repo,
         secrets,
@@ -454,27 +709,48 @@ def execute_tiered_ask(
         on_action=on_action,
     )
 
-    pages: list[BrainFetchedPage] = []
-    if seq.enable_page_scraping and seq.max_pages_to_scrape > 0 and search_res.citations:
-        for cite in search_res.citations[: seq.max_pages_to_scrape]:
-            try:
-                if on_action:
-                    on_action(f"📄 Extrahiere Volltext: {cite.url[:55]}...")
-                pages.append(execute_tiered_fetch_page(repo, secrets, cite.url, allow_paid=allow_paid))
-            except Exception:  # noqa: S110
-                pass
+    combined_citations = list(search_res.citations)
+    tools_executed = list(search_res.tools_executed)
 
+    if allow_paid and tier == BrainTier.DEEP and seq.max_followup_rounds >= 1 and combined_citations:
+        extra_cites, extra_tools = _run_paid_followup_research(
+            repo,
+            secrets,
+            runner,
+            query,
+            combined_citations,
+            language=language,
+            use_maps=use_maps,
+            latitude=latitude,
+            longitude=longitude,
+            on_action=on_action,
+        )
+        combined_citations.extend(extra_cites)
+        for tid in extra_tools:
+            if tid not in tools_executed:
+                tools_executed.append(tid)
+
+    pages: list[BrainFetchedPage] = []
+    if seq.enable_page_scraping and seq.max_pages_to_scrape > 0 and combined_citations:
+        target_pages = seq.max_pages_to_scrape + (1 if allow_paid and tier in {BrainTier.STANDARD, BrainTier.DEEP} else 0)
+        urls_to_fetch = [c.url for c in combined_citations[: min(8, target_pages)]]
+        pages = _fetch_pages_parallel(repo, secrets, urls_to_fetch, allow_paid=allow_paid, on_action=on_action)
+
+    max_cite_lines = 16 if (allow_paid and tier == BrainTier.DEEP) else 12
+    page_char_budget = 4500 if (allow_paid and tier == BrainTier.DEEP) else (3200 if allow_paid else 2200)
     sources_block = "\n".join(
         f"{i}. [{c.title}]({c.url}) ({c.source_tool}): {c.snippet}"
-        for i, c in enumerate(search_res.citations[:12], start=1)
+        for i, c in enumerate(combined_citations[:max_cite_lines], start=1)
     )
-    pages_block = "\n\n".join(f"### Quelle: {p.title} ({p.url})\n{p.text_content[:2200]}" for p in pages)
+    pages_block = "\n\n".join(f"### Quelle: {p.title} ({p.url})\n{p.text_content[:page_char_budget]}" for p in pages)
+    mode_tag = "PAID FRONTIER" if allow_paid else "FREE"
     full_prompt = (
-        f"Anfrage ({tier.value.upper()}):\n{query}\n\n"
+        f"Anfrage ({tier.value.upper()} · {mode_tag}):\n{query}\n\n"
         f"Gefundene Quellen:\n{sources_block or 'Keine externen Suchtreffer.'}"
         + (f"\n\nExtrahierte Seiteninhalte:\n{pages_block}" if pages_block else "")
     )
-    sys_msg = system_instruction or "Beantworte die Anfrage präzise, faktenbasiert und zitiere relevante Quellen als `[Titel](URL)`."
+    sys_msg = system_instruction or _build_default_system_instruction(tier, allow_paid=allow_paid)
+    timeout_s = _resolve_timeout_seconds(tier, allow_paid=allow_paid)
 
     usage_state = repo.load_usage_quotas()
     warnings: list[str] = [f"{k}: {v}" for k, v in search_res.tool_errors.items()]
@@ -483,15 +759,52 @@ def execute_tiered_ask(
             continue
         if model.is_deep_agent and tier != BrainTier.DEEP:
             continue
+        gen_cfg = build_inference_generation_config(model, tier, allow_paid=allow_paid)
+        thinking = resolve_thinking_level(model, tier, allow_paid=allow_paid) or ""
+        attach_search = _should_attach_synthesis_grounding(
+            repo, model, tier, allow_paid=allow_paid, citations=combined_citations
+        )
+        synth_tools = [{"type": "google_search"}] if attach_search else None
         if on_action:
-            on_action(f"🤖 Synthese via {model.name}...")
+            t_lbl = f" · thinking={thinking}" if thinking else ""
+            g_lbl = " + Google Search" if attach_search else ""
+            on_action(f"🤖 Synthese via {model.name}{t_lbl}{g_lbl}...")
         try:
-            text, extra_cites = runner.run_text(
-                model, full_prompt, system_instruction=sys_msg, allow_paid=allow_paid
-            )
+            try:
+                text, extra_cites = runner.run_text(
+                    model,
+                    full_prompt,
+                    system_instruction=sys_msg,
+                    timeout_seconds=timeout_s,
+                    tools=synth_tools,
+                    allow_paid=allow_paid,
+                    generation_config=gen_cfg,
+                )
+            except Exception as exc:
+                if synth_tools and not is_quota_error(exc):
+                    text, extra_cites = runner.run_text(
+                        model,
+                        full_prompt,
+                        system_instruction=sys_msg,
+                        timeout_seconds=timeout_s,
+                        allow_paid=allow_paid,
+                        generation_config=gen_cfg,
+                    )
+                    synth_tools = None
+                else:
+                    raise
+
+            if synth_tools:
+                g_counts = pop_last_grounding_counts()
+                g_used = int(g_counts.get("google_search", 0))
+                if g_used > 0:
+                    record_quota_usage(repo, tool_counts={"gemini_google_search": g_used})
+                if "gemini_google_search" not in tools_executed:
+                    tools_executed.append("gemini_google_search")
+
             if model.free_quota_limit > 0:
                 record_quota_usage(repo, model_counts={model.id: 1})
-            all_cites = list(search_res.citations)
+            all_cites = list(combined_citations)
             seen = {c.url for c in all_cites}
             for ec in extra_cites:
                 if ec.url not in seen:
@@ -502,14 +815,15 @@ def execute_tiered_ask(
                 tier=tier,
                 model_used=model.id,
                 citations=all_cites,
-                tools_executed=search_res.tools_executed,
+                tools_executed=tools_executed,
                 pages_fetched=len(pages),
                 latency_ms=int((time.monotonic() - t0) * 1000),
+                thinking_level=thinking,
                 warnings=warnings,
             )
         except Exception as exc:
             warnings.append(f"{model.id}: {str(exc)[:140]}")
 
     return _build_heuristic_answer(
-        query, tier, search_res.citations, pages, warnings, int((time.monotonic() - t0) * 1000), search_res.tools_executed
+        query, tier, combined_citations, pages, warnings, int((time.monotonic() - t0) * 1000), tools_executed
     )
