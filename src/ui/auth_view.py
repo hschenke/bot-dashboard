@@ -69,6 +69,7 @@ def clear_auth_cookie(settings: AppSettings | None = None) -> None:
         "remember_me",
         "_auth_restore_nonce",
         "_auth_restore_challenge",
+        "_auth_restore_checked",
         "_auth_bind_challenge",
         "_auth_bind_nonce",
     ):
@@ -96,6 +97,7 @@ def _complete_admin_login(settings: AppSettings, remember_me: bool, client_fp: s
     )
     st.session_state.pop("_auth_restore_nonce", None)
     st.session_state.pop("_auth_restore_challenge", None)
+    st.session_state.pop("_auth_restore_checked", None)
     if "token" in st.query_params:
         del st.query_params["token"]
     if remember_me:
@@ -113,26 +115,27 @@ def _complete_admin_login(settings: AppSettings, remember_me: bool, client_fp: s
 
 def _render_login_form(settings: AppSettings) -> None:
     limiter = _get_rate_limiter()
-    st.subheader("🔒 Bot-Dashboard")
+    with st.container(key="auth_login_gate"):
+        st.subheader("🔒 Bot-Dashboard")
 
-    locked, remaining_sec = limiter.is_locked_out("web")
-    if locked:
-        st.error(f"Zu viele Fehlversuche. Bitte warte {remaining_sec} Sekunden.")
-        return
+        locked, remaining_sec = limiter.is_locked_out("web")
+        if locked:
+            st.error(f"Zu viele Fehlversuche. Bitte warte {remaining_sec} Sekunden.")
+            return
 
-    with st.form("dashboard_login_form", clear_on_submit=True):
-        entered = st.text_input("Dashboard-Passwort", type="password")
-        remember_me = st.checkbox("Angemeldet bleiben", value=True)
-        submitted = st.form_submit_button("Anmelden", type="primary", width="stretch")
+        with st.form("dashboard_login_form", clear_on_submit=True):
+            entered = st.text_input("Dashboard-Passwort", type="password")
+            remember_me = st.checkbox("Angemeldet bleiben", value=True)
+            submitted = st.form_submit_button("Anmelden", type="primary", width="stretch")
 
-    if not submitted:
-        return
-    if not verify_password_secret(entered, settings.app_password):
-        limiter.record_failure("web")
-        st.error("Ungültiges Passwort.")
-        return
-    limiter.reset("web")
-    _complete_admin_login(settings, remember_me, _current_client_fingerprint())
+        if not submitted:
+            return
+        if not verify_password_secret(entered, settings.app_password):
+            limiter.record_failure("web")
+            st.error("Ungültiges Passwort.")
+            return
+        limiter.reset("web")
+        _complete_admin_login(settings, remember_me, _current_client_fingerprint())
 
 
 def enforce_authentication(settings: AppSettings) -> AuthRole:
@@ -142,6 +145,7 @@ def enforce_authentication(settings: AppSettings) -> AuthRole:
 
     if st.session_state.pop("just_logged_out", False):
         clear_auth_cookie(settings)
+        st.session_state["_auth_restore_checked"] = True
         st.session_state.pop("_pending_storage_action", None)
         clear_nonce = str(st.session_state.pop("_storage_sync_nonce", "") or secrets.token_hex(4))
         mount_auth_storage_bridge(action="clear", nonce=clear_nonce)
@@ -177,7 +181,12 @@ def enforce_authentication(settings: AppSettings) -> AuthRole:
     cookie_cand = "" if st.session_state.get("_ignore_context_cookie") else _get_cookie_val()
     if cookie_cand and not is_valid_admin_token_format(cookie_cand):
         cookie_cand = ""
-    sync_unauthenticated_storage(settings, client_fp, cookie_cand, mount_auth_storage_bridge)
-    _render_login_form(settings)
+    restore_pending = sync_unauthenticated_storage(
+        settings, client_fp, cookie_cand, mount_auth_storage_bridge
+    )
+    if restore_pending:
+        st.caption("🔐 Anmeldung wird geprüft...")
+    else:
+        _render_login_form(settings)
     st.stop()
     return AuthRole.GUEST

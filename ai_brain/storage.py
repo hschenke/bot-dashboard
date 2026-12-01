@@ -16,6 +16,7 @@ from ai_brain.exceptions import BrainStorageError
 from ai_brain.models import (
     AIModelSpec,
     AppBrainPolicy,
+    BasicCheckReport,
     BenchmarkReport,
     BrainAccessLogEntry,
     TierSequenceConfig,
@@ -30,6 +31,7 @@ _INITIALIZED_LOCK = threading.Lock()
 ACCESS_LOG_RETENTION_DAYS: int = 90
 MAX_ACCESS_LOG_ENTRIES: int = 5000
 APP_POLICIES_META_KEY: str = "app_policies"
+LATEST_BASIC_CHECK_META_KEY: str = "latest_basic_check_v1"
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,7 @@ class BrainDashboardState:
     usage_quotas: dict[str, dict[str, dict[str, Any]]] = field(default_factory=lambda: {"tools": {}, "models": {}})
     fleet_client: dict[str, Any] | None = None
     access_logs: list[BrainAccessLogEntry] = field(default_factory=list)
+    latest_basic_check: BasicCheckReport | None = None
 
 
 _SCHEMA_SQL: tuple[str, ...] = (
@@ -828,8 +831,22 @@ class BrainRepository:
             self._init_schema()
             return 0
 
+    def save_basic_check_report(self, report: BasicCheckReport) -> None:
+        """Speichert das jüngste Ergebnis des automatischen Basic-Checks in `brain_meta`."""
+        self.set_meta(LATEST_BASIC_CHECK_META_KEY, report.model_dump_json())
+
+    def get_latest_basic_check(self) -> BasicCheckReport | None:
+        """Lädt das jüngste Ergebnis des automatischen Basic-Checks (falls vorhanden)."""
+        raw = self.get_meta(LATEST_BASIC_CHECK_META_KEY, "")
+        if not raw:
+            return None
+        try:
+            return BasicCheckReport.model_validate_json(raw)
+        except Exception:  # noqa: BLE001
+            return None
+
     def load_dashboard_state(self) -> BrainDashboardState:
-        """Lädt Modelle, Tools, Sequenzen, Benchmark, Secrets, Kontingente, Flotten-Key & Logs in einem Batch."""
+        """Lädt Modelle, Tools, Sequenzen, Benchmark, Basic-Check, Secrets, Kontingente, Flotten-Key & Logs in einem Batch."""
         from ai_brain.access import FLEET_CLIENT_ID
 
         cutoff_iso = self._retention_cutoff_iso(ACCESS_LOG_RETENTION_DAYS)
@@ -839,7 +856,10 @@ class BrainRepository:
             ("SELECT tier, payload_json FROM brain_sequences", ()),
             ("SELECT payload_json FROM brain_benchmark_runs ORDER BY started_at DESC LIMIT 1", ()),
             ("SELECT env_name, updated_at FROM brain_secrets ORDER BY env_name ASC", ()),
-            ("SELECT key, value FROM brain_meta WHERE key IN (?, ?, ?)", ("excluded_ids", "excluded_reasons", USAGE_QUOTAS_META_KEY)),
+            (
+                "SELECT key, value FROM brain_meta WHERE key IN (?, ?, ?, ?)",
+                ("excluded_ids", "excluded_reasons", USAGE_QUOTAS_META_KEY, LATEST_BASIC_CHECK_META_KEY),
+            ),
             ("SELECT app_id, token_hash, enabled, created_at, last_used_at FROM brain_app_clients WHERE app_id = ?", (FLEET_CLIENT_ID,)),
             (
                 "SELECT id, created_at, caller_app, environment, action, tier, "
@@ -876,6 +896,13 @@ class BrainRepository:
         excl_m, _ = _parse_excluded_payload(meta_map.get("excluded_ids", "{}"))
         reasons_m, _ = _parse_reasons_payload(meta_map.get("excluded_reasons", "{}"))
         quotas = parse_usage_quotas(meta_map.get(USAGE_QUOTAS_META_KEY, "{}"))
+        latest_basic: BasicCheckReport | None = None
+        raw_basic = meta_map.get(LATEST_BASIC_CHECK_META_KEY, "")
+        if raw_basic:
+            try:
+                latest_basic = BasicCheckReport.model_validate_json(raw_basic)
+            except Exception:  # noqa: BLE001
+                latest_basic = None
         fleet_client: dict[str, Any] | None = None
         if res_fleet.rows:
             r = res_fleet.rows[0]
@@ -898,6 +925,7 @@ class BrainRepository:
             usage_quotas=quotas,
             fleet_client=fleet_client,
             access_logs=access_logs,
+            latest_basic_check=latest_basic,
         )
 
     def close(self) -> None:

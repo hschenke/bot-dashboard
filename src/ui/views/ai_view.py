@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import streamlit as st
-from ai_brain import AIWebsearchBrain, BrainError
+from ai_brain import AIWebsearchBrain, BasicCheckReport, BrainError
 
 from src.ai.brain_bridge import create_dashboard_brain
 from src.config.settings import AppSettings
 from src.domain.enums import AuthRole
 from src.ui.views.ai_logs_tab import render_logs_tab
 from src.ui.views.ai_models_tab import render_models_tab
-from src.ui.views.ai_playground_tab import render_playground_tab
 from src.ui.views.ai_secret_dialog import render_active_secret_dialog
 from src.ui.views.ai_sequences_tab import render_sequences_tab
 from src.ui.views.ai_task_overlay import (
@@ -27,20 +26,18 @@ AI_TAB_SEQ = "🎯 Sequencing"
 AI_TAB_MODELS = "🧩 AI"
 AI_TAB_TOOLS = "🔧 Tools"
 AI_TAB_VAULT = "🔐 Vault"
-AI_TAB_CHECK = "🧪 Check"
 AI_TAB_LOGS = "📜 Logs"
 AI_TAB_LABELS: tuple[str, ...] = (
     AI_TAB_SEQ,
     AI_TAB_MODELS,
     AI_TAB_TOOLS,
     AI_TAB_VAULT,
-    AI_TAB_CHECK,
     AI_TAB_LOGS,
 )
 
 
 def _open_ai_tabs() -> tuple[object, ...]:
-    """Rendert die 6 AI-Brain-Tabs mit stabiler Client-ID ohne Server-Reload beim Wechsel."""
+    """Rendert die 5 AI-Brain-Tabs mit stabiler Client-ID ohne Server-Reload beim Wechsel."""
     try:
         return tuple(st.tabs(list(AI_TAB_LABELS), key="ai_brain_tabs"))
     except TypeError:
@@ -60,6 +57,16 @@ def _render_feedback_banner() -> None:
         getattr(st, level if level in {"success", "warning", "error"} else "info")(msg)
 
 
+def _format_basic_check_caption(report: BasicCheckReport | None) -> str:
+    if report is None:
+        return "Basic-Check: ⚪ Ausstehend"
+    executed = report.passed_count + report.failed_count
+    scope_lbl = "Free+Paid" if report.include_paid else "Free"
+    if report.failed_count == 0:
+        return f"Basic-Check: 🟢 {report.passed_count}/{executed} {scope_lbl} OK"
+    return f"Basic-Check: 🔴 {report.passed_count}/{executed} {scope_lbl} ({report.failed_count} Fehler)"
+
+
 def _run_pipeline_action(
     brain: AIWebsearchBrain,
     *,
@@ -76,12 +83,13 @@ def _run_pipeline_action(
     try:
         summary = run_with_task_overlay(
             "🚀 Sync & Optimize",
-            "Starte kombinierten AI-Brain-Ablauf (Discover → Benchmark → Unblock → Prune)...",
+            "Starte kombinierten AI-Brain-Ablauf (Discover → Benchmark → Unblock → Prune → Basic Check)...",
             lambda cb: brain.run_full_pipeline(
                 run_discover=run_discover,
                 run_benchmark=run_benchmark,
                 run_unblock=run_unblock,
                 run_prune=run_prune,
+                run_basic_check=True,
                 include_paid=include_paid,
                 include_quota_tools=include_quota_tools,
                 on_progress=cb,
@@ -101,18 +109,20 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
     brain = create_dashboard_brain(settings)
     try:
         ui_state, secret_statuses = load_cached_ui_state(brain)
-        models, tools, seqs, latest_bench = (
+        models, tools, seqs, latest_bench, latest_basic = (
             ui_state.models,
             ui_state.tools,
             ui_state.sequences,
             ui_state.latest_benchmark,
+            ui_state.latest_basic_check,
         )
         paid_ready = any(s.is_configured and s.key_tier == "paid" for s in secret_statuses)
         free_ready = any(s.is_configured and s.key_tier in {"free", "legacy"} for s in secret_statuses)
         paid_count = sum(1 for m in models if m.enabled and not m.is_free)
         st.caption(
             f"Free: {'🟢 Ready' if free_ready else '⚪ Key missing'} · "
-            f"Paid Frontier: {'🟢 Ready' if paid_ready else '⚪ Opt-In Key missing'} ({paid_count} Paid-Modelle)"
+            f"Paid Frontier: {'🟢 Ready' if paid_ready else '⚪ Opt-In Key missing'} ({paid_count} Paid-Modelle) · "
+            f"{_format_basic_check_caption(latest_basic)}"
         )
 
         with st.container(key="ai_kpi_row"):
@@ -134,10 +144,13 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
             key="ai_top_btn_pipeline",
             disabled=not is_admin,
             width="stretch",
-            help="Führt Discover → Benchmark & Optimize (Free + Paid Sequenzen) → Unblock → Prune aus.",
+            help=(
+                "Führt Discover → Benchmark & Optimize (Free + Paid Best-P/L Sequenzen) → Unblock → Prune "
+                "und abschließend automatisch den Basic Check aller Funktionen aus."
+            ),
         )
 
-        with st.expander("⚙️ Ablauf-Optionen (Schritte, Kontingent & Paid-Check)", expanded=False):
+        with st.expander("⚙️ Ablauf-Optionen (Schritte, Kontingent & Paid-Option)", expanded=False):
             with st.container(key="ai_opt_steps_row"):
                 s1, s2, s3, s4 = st.columns(4)
                 with s1:
@@ -156,13 +169,13 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 help="Standardmäßig AUS zum Schonen begrenzter Free-Kontingente (Tavily, Serper, Firecrawl, Browserbase, Grounding).",
             )
             include_paid = st.checkbox(
-                "💳 Paid-Only-Modelle in Discover & Benchmark einbeziehen (nur Paid-Key · minimale Kosten)",
+                "💳 Paid-Konstrukte in Discover, Benchmark & Basic Check einbeziehen (Best-P/L · minimale Kosten)",
                 value=False,
                 key="ai_opt_include_paid",
                 disabled=not is_admin,
                 help=(
-                    "Standardmäßig strikt $0 (nur Free-Tier-Key). Aktiviert werden Gemini 4 Carbon/Neon/Argon & OpenRouter-Paid "
-                    "über den Paid-Key live geprüft (< $0,001 je Probe); Free-Modelle & Tools bleiben kostenfrei."
+                    "Standardmäßig strikt $0 (nur Free-Tier-Key & Free Basic Check). Aktiviert werden auch Paid-Modelle "
+                    "(Gemini 4 Neon/Carbon/Argon & OpenRouter-Paid) sowie alle Paid-Best-P/L-Konstrukte im Basic Check geprüft."
                 ),
             )
 
@@ -185,7 +198,7 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
         if not is_admin:
             st.caption("Modus: Read-Only")
 
-        tab_seq, tab_mod, tab_tool, tab_vault, tab_check, tab_logs = _open_ai_tabs()
+        tab_seq, tab_mod, tab_tool, tab_vault, tab_logs = _open_ai_tabs()
         with tab_seq:
             render_sequences_tab(brain, is_admin=is_admin, models=models, tools=tools, sequences=seqs)
         with tab_mod:
@@ -204,8 +217,6 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 statuses=secret_statuses,
                 fleet_client_record=ui_state.fleet_client,
             )
-        with tab_check:
-            render_playground_tab(brain, is_admin=is_admin, ui_state=ui_state)
         with tab_logs:
             render_logs_tab(brain, is_admin=is_admin, access_logs=ui_state.access_logs)
     finally:

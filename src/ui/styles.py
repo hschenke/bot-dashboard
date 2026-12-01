@@ -6,17 +6,29 @@ import streamlit as st
 
 _STATIC_CSS = """
 <style>
-.block-container {
-    padding-top: 2.1rem;
-    padding-bottom: 2rem;
+.block-container,
+[data-testid="stMainBlockContainer"] {
+    padding-top: calc(3.75rem + 0.9rem) !important;
+    padding-bottom: 2rem !important;
     max-width: 980px;
 }
-.block-container h1 {
+.block-container h1,
+[data-testid="stMainBlockContainer"] h1 {
     margin-top: 0 !important;
-    padding-top: 0 !important;
-    margin-bottom: 0.2rem !important;
-    font-size: 2rem !important;
-    line-height: 1.15 !important;
+    padding-top: 0.15rem !important;
+    margin-bottom: 0.25rem !important;
+    font-size: 1.95rem !important;
+    line-height: 1.22 !important;
+    overflow-wrap: break-word;
+}
+.block-container h2,
+[data-testid="stMainBlockContainer"] h2 {
+    margin-top: 0 !important;
+    padding-top: 0.15rem !important;
+    margin-bottom: 0.25rem !important;
+    font-size: 1.55rem !important;
+    line-height: 1.25 !important;
+    overflow-wrap: break-word;
 }
 div[data-testid="stMetric"] {
     background: rgba(30, 41, 59, 0.65);
@@ -278,7 +290,7 @@ div[data-testid="stAlert"] > div {
     min-height: 38px !important;
 }
 div[data-testid="stAlert"] p { margin: 0 !important; font-size: 0.88rem !important; line-height: 1.35 !important; }
-div[data-testid="stSpinner"] { margin: 0.25rem 0 !important; }
+div[data-testid="stSpinner"] { margin: 0.35rem 0 0.25rem 0 !important; }
 
 /* Kompakte Border-Cards */
 div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 12px; }
@@ -346,14 +358,22 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
 }
 
 @media (max-width: 768px) {
-    .block-container {
-        padding-top: 1.4rem;
-        padding-bottom: 1.5rem;
-        padding-left: 0.7rem !important;
-        padding-right: 0.7rem !important;
+    .block-container,
+    [data-testid="stMainBlockContainer"] {
+        padding-top: calc(3.75rem + env(safe-area-inset-top, 0px) + 1rem) !important;
+        padding-bottom: 1.75rem !important;
+        padding-left: 0.75rem !important;
+        padding-right: 0.75rem !important;
     }
-    .block-container h1 {
-        font-size: 1.55rem !important;
+    .block-container h1,
+    [data-testid="stMainBlockContainer"] h1 {
+        font-size: 1.5rem !important;
+        line-height: 1.22 !important;
+    }
+    .block-container h2,
+    [data-testid="stMainBlockContainer"] h2 {
+        font-size: 1.32rem !important;
+        line-height: 1.25 !important;
     }
     /* AI-Brain KPIs sowie Check All / Wake All bleiben mobil nebeneinander */
     .st-key-ai_kpi_row div[data-testid="stHorizontalBlock"],
@@ -518,7 +538,7 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
     }
 }
 
-/* AI-Brain Sequencing & Compare Cards (Desktop 2-Spalten, Mobile 1-Spalte) */
+/* AI-Brain Sequencing Cards (Desktop 2-Spalten, Mobile 1-Spalte) */
 .ai-seq-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -638,6 +658,21 @@ div[data-testid="stTable"] > div { overflow-x: auto !important; max-width: 100% 
 /* Unsichtbare Auth-Storage-Bridge & Overlay-Container ohne Layout-Abstand */
 div[data-testid="stElementContainer"]:has(.bot-dash-auth-bridge) {
     display: none !important; margin: 0 !important; padding: 0 !important; height: 0 !important;
+}
+/* Login-Box während Auto-Login/Rerun niemals abgeschwächt (stale) anzeigen */
+.st-key-auth_login_gate[data-stale="true"],
+.st-key-auth_login_gate:has([data-stale="true"]),
+[data-stale="true"]:has(.st-key-auth_login_gate),
+[data-stale="true"] .st-key-auth_login_gate,
+body:has([data-testid="stSpinner"]) .st-key-auth_login_gate,
+html.bot-dash-autologin-pending .st-key-auth_login_gate {
+    display: none !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: hidden !important;
 }
 div[data-testid="stElementContainer"]:has(:is(.ai-task-backdrop, #ai-brain-instant-backdrop)) {
     height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: visible !important;

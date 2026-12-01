@@ -22,6 +22,8 @@ from ai_brain.exceptions import (
 from ai_brain.models import (
     AIModelSpec,
     AppBrainPolicy,
+    BasicCheckItem,
+    BasicCheckReport,
     BenchmarkEntry,
     BenchmarkReport,
     BrainAccessLogEntry,
@@ -69,7 +71,7 @@ from ai_brain.thinking import (
 )
 from ai_brain.unblock import UnblockSummary
 
-__version__ = "0.25.0"
+__version__ = "0.26.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -79,6 +81,8 @@ __all__ = [
     "AIModelSpec",
     "ALLOWED_CLIENT_APPS",
     "AppBrainPolicy",
+    "BasicCheckItem",
+    "BasicCheckReport",
     "BenchmarkEntry",
     "BenchmarkReport",
     "BrainAccessLogEntry",

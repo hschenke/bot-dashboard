@@ -16,9 +16,9 @@ Zusätzlich stellt dieses Repository mit [`ai_brain`](ai_brain/__init__.py) ein 
 - **🗄️ Generischer Datenbank-Inspektor (`Turso Cloud` & `SQLite`)**:
   - Bindet App-Datenbanken generisch über `<APP_SLUG>_TURSO_URL` / `<APP_SLUG>_TURSO_KEY` an und liest Tabellen, Zeilenzahlen, jüngste Aktivitäten und Fehler dynamisch über `sqlite_master` aus.
 - **🧠 AI-Brain (Zentrales AI & Websearch Brain)**:
-  - **Einheitlicher Ablauf (`🚀 Sync & Optimize`)**: Kombiniert Discover, Benchmark & Optimize, Unblock Tools und Prune Failing mit wählbaren Optionen.
-  - **6 strukturierte Tabs (`Sequencing | AI | Tools | Vault | Check | Logs`)**: Free- & Paid-Tier API-Keys sowie **1 gemeinsamer kompakter Flotten-Key (`AI_BRAIN_KEY`)** für alle Apps werden zentral & Write-Only im **Vault** verwaltet; der Tab **📜 Logs** protokolliert jeden Zugriff (Wann, Wer, Wo, Aktion, Free/Paid, Latenz & Erfolg).
-  - **Strikte 0%-Kosten-Priorität & Free-/Paid-Key-Trennung**: Standardanfragen (`allow_paid=False`) nutzen ausschließlich den Free-Tier-Key; der Paid-Tier-Key und Paid-Only-Modelle werden erst bei explizitem `allow_paid=True` aktiv.
+  - **Einheitlicher Ablauf (`🚀 Sync & Optimize`)**: Kombiniert Discover, Benchmark & Optimize, Unblock Tools, Prune Failing und anschließend automatisch einen **Basic Check aller Kernfunktionen** (`search`, `fetch_page`, `generate_text`, `generate_structured`, `ask`) — standardmäßig Free ($0) und bei Paid-Auswahl inkl. Paid-Best-P/L-Konstrukten.
+  - **5 strukturierte Tabs (`Sequencing | AI | Tools | Vault | Logs`)**: Free- & Paid-Tier API-Keys sowie **1 gemeinsamer kompakter Flotten-Key (`AI_BRAIN_KEY`)** für alle Apps werden zentral & Write-Only im **Vault** verwaltet; der Tab **📜 Logs** protokolliert jeden Zugriff (Wann, Wer, Wo, Aktion, Free/Paid, Token-/USD-Verbrauch, Latenz & Erfolg; 90-Tage-Auto-Bereinigung).
+  - **Strikte 0%-Kosten-Priorität & Free-/Paid-Key-Trennung**: Standardanfragen (`allow_paid=False`) nutzen ausschließlich den Free-Tier-Key; der Paid-Tier-Key und Paid-Only-Modelle werden erst bei explizitem `allow_paid=True` nach bestem Preis-Leistungs-Verhältnis aktiv.
 
 ---
 

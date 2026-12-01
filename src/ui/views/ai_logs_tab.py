@@ -1,4 +1,4 @@
-"""AI-Brain Tab 6 (Logs): Zugriffsprotokoll inkl. Paid-Verbrauch & automatischer 90-Tage-Bereinigung."""
+"""AI-Brain Tab 5 (Logs): Zugriffsprotokoll inkl. Paid-Verbrauch & automatischer 90-Tage-Bereinigung."""
 
 from __future__ import annotations
 
@@ -157,7 +157,7 @@ def render_logs_tab(
     if not filtered:
         st.info(
             "Noch keine passenden Zugriffs-Logs vorhanden. Sobald eine angeschlossene App oder der "
-            "Tab **🧪 Check** eine Anfrage über `ai_brain` ausführen, erscheinen alle Details automatisch hier."
+            "automatische Basic-Check nach **Sync & Optimize** eine Anfrage über `ai_brain` ausführen, erscheinen alle Details automatisch hier."
         )
         return
 

@@ -150,13 +150,16 @@ def sync_unauthenticated_storage(
     client_fp: str,
     cookie_candidate: str,
     bridge_fn: BridgeFn,
-) -> None:
-    """Prüft gespeicherte Tokens per WebCrypto-Challenge-Response und stellt sie sicher wieder her."""
+) -> bool:
+    """Prüft gespeicherte Tokens per WebCrypto-Challenge-Response; liefert True solange Auto-Login läuft."""
     pending = st.session_state.pop("_pending_storage_action", None)
     sync_nonce = str(st.session_state.pop("_storage_sync_nonce", "") or "")
     if pending == "clear":
         bridge_fn(action="clear", nonce=sync_nonce or secrets.token_hex(4))
-        return
+        return False
+    if st.session_state.get("_auth_restore_checked"):
+        bridge_fn(action="noop")
+        return False
 
     restore_nonce = str(st.session_state.setdefault("_auth_restore_nonce", secrets.token_hex(4)))
     challenge = str(st.session_state.setdefault("_auth_restore_challenge", secrets.token_hex(16)))
@@ -167,17 +170,26 @@ def sync_unauthenticated_storage(
         candidate_token=cookie_candidate,
     )
     if not raw:
-        return
+        return bool(cookie_candidate and not st.session_state.get("_auth_restore_checked"))
 
     st.session_state.pop("_auth_restore_nonce", None)
     expected_challenge = str(st.session_state.pop("_auth_restore_challenge", "") or "")
     msg = parse_bridge_message(raw)
+    if msg is not None and msg.get("kind") == "restore" and msg.get("empty"):
+        st.session_state["_auth_restore_checked"] = True
+        st.session_state["_ignore_context_cookie"] = True
+        return False
+
     verified = _verify_restore_payload(settings, msg, expected_challenge, client_fp) if msg else ""
     if verified:
         st.session_state["auth_token"] = verified
         st.session_state["remember_me"] = True
         st.session_state.pop("_ignore_context_cookie", None)
+        st.session_state.pop("_auth_restore_checked", None)
         schedule_storage_sync("save")
     else:
+        st.session_state["_auth_restore_checked"] = True
+        st.session_state["_ignore_context_cookie"] = True
         schedule_storage_sync("clear")
     st.rerun()
+    return False

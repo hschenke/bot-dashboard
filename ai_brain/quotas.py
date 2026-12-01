@@ -176,13 +176,23 @@ def select_grounding_model(
     executor_type: str = "gemini_google_search",
     allow_paid: bool = False,
 ) -> AIModelSpec | None:
-    """Wählt das passende Gemini-Modell für Grounding (Maps erzwingt bei `allow_paid=False` Gemini 3+)."""
-    need_gen3 = executor_type == "gemini_google_maps" and not allow_paid
+    """Wählt das passende Gemini-Modell für Grounding (nie Gemma; Paid nutzt bestes P/L-Modell)."""
+    clean_exec = (executor_type or "gemini_google_search").strip().lower()
+    need_gen3 = clean_exec == "gemini_google_maps" and not allow_paid
+    need_url_ctx = clean_exec == "gemini_url_context"
+
+    def _supports_grounding(model: AIModelSpec) -> bool:
+        if "gemma-" in f"{model.id} {model.model_id}".lower():
+            return False
+        return model.supports_url_context if need_url_ctx else model.supports_google_search
+
     candidates = [
-        m for m in models
+        m
+        for m in models
         if m.enabled
         and m.provider == ModelProvider.GOOGLE_GEMINI
         and not m.is_deep_agent
+        and _supports_grounding(m)
         and secrets.has_model_key(m, allow_paid=allow_paid)
         and (allow_paid or m.is_free)
         and (not need_gen3 or is_gemini_3_or_newer(m))
@@ -190,17 +200,40 @@ def select_grounding_model(
     if not candidates:
         return None
     from ai_brain.capability import estimate_model_capability
+    from ai_brain.pricing import estimate_blended_cost_per_1m
 
-    candidates.sort(
-        key=lambda m: (
-            1 if m.last_status == ProbeStatus.OK else (0 if m.last_status == ProbeStatus.UNTESTED else -1),
-            1 if is_gemini_3_or_newer(m) else 0,
-            1 if "lite" in m.id.lower() else 0,
-            estimate_model_capability(m),
-            -(m.last_latency_ms or 1500),
-        ),
-        reverse=True,
-    )
+    def _status_priority(m: AIModelSpec) -> int:
+        if m.last_status == ProbeStatus.OK:
+            return 2
+        if m.last_status == ProbeStatus.UNTESTED:
+            return 1
+        if allow_paid and m.is_free and m.last_status == ProbeStatus.QUOTA_LIMITED:
+            return 1
+        return -1
+
+    if allow_paid:
+        candidates.sort(
+            key=lambda m: (
+                _status_priority(m),
+                1 if is_gemini_3_or_newer(m) else 0,
+                1 if ("lite" in m.id.lower() or "flash" in m.id.lower()) else 0,
+                -estimate_blended_cost_per_1m(m),
+                estimate_model_capability(m),
+                -(m.last_latency_ms or 1500),
+            ),
+            reverse=True,
+        )
+    else:
+        candidates.sort(
+            key=lambda m: (
+                _status_priority(m),
+                1 if is_gemini_3_or_newer(m) else 0,
+                1 if "lite" in m.id.lower() else 0,
+                estimate_model_capability(m),
+                -(m.last_latency_ms or 1500),
+            ),
+            reverse=True,
+        )
     return candidates[0]
 
 

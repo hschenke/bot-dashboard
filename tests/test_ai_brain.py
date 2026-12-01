@@ -1894,10 +1894,16 @@ def test_free_and_paid_tier_keys_isolation_and_cross_app_vault_decryption(
     assert created_keys == ["AIzaSyFreeA", "AIzaSyPaidB"]
 
 
-def test_run_full_pipeline_executes_all_four_steps_with_progress_and_options(tmp_path: Path) -> None:
+def test_run_full_pipeline_executes_all_steps_with_automatic_basic_check(tmp_path: Path) -> None:
     from unittest.mock import MagicMock
 
-    from ai_brain import BenchmarkReport, DiscoverySummary, UnblockSummary
+    from ai_brain import (
+        BasicCheckItem,
+        BasicCheckReport,
+        BenchmarkReport,
+        DiscoverySummary,
+        UnblockSummary,
+    )
 
     brain = AIWebsearchBrain.for_dashboard(create_brain_repository(sqlite_path=tmp_path / "pipe.db"), BrainSecrets())
     brain.auto_sync = MagicMock(  # type: ignore[method-assign]
@@ -1915,6 +1921,15 @@ def test_run_full_pipeline_executes_all_four_steps_with_progress_and_options(tmp
     brain.cleanup_unhealthy_items_with_status = MagicMock(  # type: ignore[method-assign]
         return_value=([("bad-m", ProbeStatus.ERROR)], [])
     )
+    brain.run_basic_check = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda **kw: BasicCheckReport(
+            checked_at="2026-11-19T10:00:04+00:00",
+            include_paid=bool(kw.get("include_paid")),
+            items=[BasicCheckItem(check_id="free_search", label="Search (Free · Fast)", scope="free", passed=True)],
+            passed_count=1,
+            failed_count=0,
+        )
+    )
 
     progress_events: list[tuple[float, str]] = []
     summary = brain.run_full_pipeline(
@@ -1922,21 +1937,27 @@ def test_run_full_pipeline_executes_all_four_steps_with_progress_and_options(tmp
         include_quota_tools=True,
         on_progress=lambda f, m: progress_events.append((f, m)),
     )
-    assert summary.executed_steps == ("discover", "benchmark", "unblock", "prune")
+    assert summary.executed_steps == ("discover", "benchmark", "unblock", "prune", "basic_check")
     assert summary.discovery is not None and summary.discovery.added_models == ["m1"]
     assert summary.benchmark is not None and summary.benchmark.run_id == "pipe01"
     assert summary.unblock is not None and summary.unblock.unblocked_ids == ["ddg"]
     assert summary.pruned_models == (("bad-m", ProbeStatus.ERROR),)
+    assert summary.basic_check is not None and summary.basic_check.include_paid is False
     assert progress_events[-1][0] == 1.0
     brain.auto_sync.assert_called_once()
     assert brain.auto_sync.call_args.kwargs["include_quota_tools"] is True
     assert brain.run_benchmark.call_args.kwargs["include_paid"] is False
     assert brain.run_benchmark.call_args.kwargs["include_quota_tools"] is True
+    assert brain.run_basic_check.call_args.kwargs["include_paid"] is False
 
-    # Optionen erlauben gezieltes Abwählen einzelner Schritte
-    partial = brain.run_full_pipeline(run_discover=False, run_benchmark=True, run_unblock=False, run_prune=False)
-    assert partial.executed_steps == ("benchmark",)
+    # Auch bei Teilauswahl läuft der Basic Check automatisch mit (inkl. Paid-Option-Weitergabe)
+    partial = brain.run_full_pipeline(
+        run_discover=False, run_benchmark=True, run_unblock=False, run_prune=False, include_paid=True
+    )
+    assert partial.executed_steps == ("benchmark", "basic_check")
     assert partial.discovery is None and partial.unblock is None
+    assert partial.basic_check is not None and partial.basic_check.include_paid is True
+    assert brain.run_basic_check.call_args.kwargs["include_paid"] is True
     brain.close()
 
 
@@ -3135,8 +3156,10 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
     hydro_over_calls = [c for c in calls if c.get("model") == "gemini-4-hydrogen"]
     assert hydro_over_calls and hydro_over_calls[-1].get("tools") is None
 
-    # 3. Paralleler Free-vs-Paid-Vergleich auf Deep liefert Free Hydrogen (high) vs Paid Best-P/L Neon (xhigh) über getrennte Keys
-    res_free, res_paid = brain.compare_free_vs_paid("Aktuelle KI Entwicklungen", tier=BrainTier.DEEP)
+    # 3. Free- vs Paid-Deep-Aufrufe nutzen sauber getrennte Keys & Best-P/L-Modelle (compare_free_vs_paid entfernt)
+    assert not hasattr(brain, "compare_free_vs_paid")
+    res_free = brain.ask("Aktuelle KI Entwicklungen", tier=BrainTier.DEEP, allow_paid=False)
+    res_paid = brain.ask("Aktuelle KI Entwicklungen", tier=BrainTier.DEEP, allow_paid=True)
     assert res_free.model_used == "gemini-4-hydrogen"
     assert res_paid.model_used == "gemini-4-neon"
     assert res_free.thinking_level == "high"
@@ -3310,3 +3333,458 @@ def test_v025_resilient_sync_empty_text_retry_paid_token_cost_and_90_day_log_ret
     assert migrated_logs[0].id == "leg1"
     assert migrated_logs[0].estimated_cost_usd == 0.0
     migrated_repo.close()
+
+
+def test_v026_automatic_basic_check_free_and_paid_best_pl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain.exceptions import BrainProviderError
+    from ai_brain.models import BenchmarkReport, BrainCitation, BrainFetchedPage
+    from src.ui.views.ai_task_overlay import format_pipeline_feedback
+
+    llm_calls: list[dict[str, Any]] = []
+
+    class _BasicCheckGenAIClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+            self.models = SimpleNamespace(list=lambda: [])
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            llm_calls.append({"api_key": self.api_key, **kwargs})
+            model_name = str(kwargs.get("model") or "")
+            if kwargs.get("response_format"):
+                text = '{"status": "ok", "ok": true}'
+            else:
+                text = f"OK ({model_name})"
+            return SimpleNamespace(
+                status="completed",
+                output_text=text,
+                steps=[],
+                usage=SimpleNamespace(
+                    total_input_tokens=1000,
+                    total_output_tokens=200,
+                    total_thought_tokens=100,
+                ),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _BasicCheckGenAIClient)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_search_tool",
+        lambda tool, query, **_kw: [
+            BrainCitation(
+                title=f"Hit {tool.id}",
+                url=f"https://example.org/{tool.id}",
+                snippet=f"Fakten zu {query}",
+                source_tool=tool.id,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_extractor_tool",
+        lambda tool, url, **_kw: BrainFetchedPage(
+            url=url,
+            title="Beispielseite",
+            text_content="Ausführlicher extrahierter Inhalt für den automatischen Basic-Check " * 3,
+            extractor_used=tool.id,
+            latency_ms=42,
+        ),
+    )
+
+    # 1. Free-Only Basic Check ($0): 6 Checks (Integrity + 5 Free-Kernfunktionen), garantiert $0.00
+    secrets = BrainSecrets(
+        gemini_free_api_key="AIzaSyBasicFreeKey",
+        gemini_paid_api_key="AIzaSyBasicPaidKey",
+    )
+    brain = AIWebsearchBrain.for_dashboard(
+        create_brain_repository(sqlite_path=tmp_path / "basic_check.db"), secrets
+    )
+    report_free = brain.run_basic_check(include_paid=False)
+    assert report_free.include_paid is False
+    assert len(report_free.items) == 6
+    assert report_free.failed_count == 0
+    assert report_free.skipped_count == 0
+    assert report_free.passed_count == 6
+    assert report_free.total_cost_usd == 0.0
+    assert [it.check_id for it in report_free.items] == [
+        "variant_integrity",
+        "free_search",
+        "free_fetch_page",
+        "free_generate_text",
+        "free_generate_structured",
+        "free_ask",
+    ]
+    assert brain.get_latest_basic_check() is not None
+    assert brain.repository.load_dashboard_state().latest_basic_check is not None
+    assert brain.repository.load_dashboard_state().latest_basic_check.passed_count == 6
+
+    # 2. Free + Paid Best-P/L Basic Check: 11 Checks (6 Free + 5 Paid) mit Best-P/L Modellen & präzisem Kosten-Tracking
+    llm_calls.clear()
+    report_paid = brain.run_basic_check(include_paid=True)
+    assert report_paid.include_paid is True
+    assert len(report_paid.items) == 11
+    assert report_paid.failed_count == 0
+    assert report_paid.skipped_count == 0
+    assert report_paid.passed_count == 11
+    assert report_paid.total_cost_usd > 0.0
+    by_id = {it.check_id: it for it in report_paid.items}
+    assert by_id["paid_generate_text"].model_used == "gemini-3.8-flash"
+    assert by_id["paid_generate_structured"].model_used == "gemini-4-neon"
+    assert by_id["paid_ask"].model_used == "gemini-4-hydrogen"
+    assert by_id["free_generate_text"].estimated_cost_usd == 0.0
+    assert by_id["paid_generate_text"].estimated_cost_usd > 0.0
+
+    # 3. Vollständige Pipeline führt `basic_check` automatisch nach Optimize/Prune mit `include_paid=True` aus
+    from ai_brain import DiscoverySummary, UnblockSummary
+
+    monkeypatch.setattr(brain, "auto_sync", lambda **_kw: DiscoverySummary())
+    monkeypatch.setattr(
+        brain,
+        "run_benchmark",
+        lambda **_kw: BenchmarkReport(
+            run_id="bc-run-1",
+            started_at="2026-12-01T10:00:00+00:00",
+            finished_at="2026-12-01T10:00:05+00:00",
+            test_query="Python",
+            test_url="https://example.org",
+            entries=[],
+        ),
+    )
+    monkeypatch.setattr(brain, "resolve_blocked_tools", lambda **_kw: UnblockSummary())
+    summary = brain.run_full_pipeline(
+        run_discover=True,
+        run_benchmark=True,
+        run_unblock=True,
+        run_prune=True,
+        include_paid=True,
+    )
+    assert summary.executed_steps[-1] == "basic_check"
+    assert summary.basic_check is not None
+    assert summary.basic_check.include_paid is True
+    assert summary.basic_check.passed_count == 11
+    assert summary.basic_check.failed_count == 0
+    assert not summary.warnings
+    lvl, fb_msg = format_pipeline_feedback(summary)
+    assert lvl == "success"
+    assert "Basic Check (Free+Paid): 11/11 OK" in fb_msg
+
+    # 4. Fehler im Basic Check propagiert sauber in PipelineSummary.warnings & Warning-Feedback
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_extractor_tool",
+        lambda *_a, **_kw: (_ for _ in ()).throw(BrainProviderError("Extractor down")),
+    )
+    summary_warn = brain.run_full_pipeline(
+        run_discover=False,
+        run_benchmark=False,
+        run_unblock=False,
+        run_prune=True,
+        include_paid=False,
+    )
+    assert summary_warn.basic_check is not None
+    assert summary_warn.basic_check.failed_count == 1
+    assert any("Fetch Page (Free)" in w for w in summary_warn.warnings)
+    lvl_w, fb_warn = format_pipeline_feedback(summary_warn)
+    assert lvl_w == "warning"
+    assert "Basic Check (Free): 5/6 OK" in fb_warn
+    assert "Extractor down" in fb_warn
+    brain.close()
+
+    # 5. Fehlende LLM-Keys überspringen LLM-Checks sauber ohne Crash (Heuristik-Ask + Search/Fetch laufen trotzdem)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_extractor_tool",
+        lambda tool, url, **_kw: BrainFetchedPage(
+            url=url,
+            title="Beispielseite",
+            text_content="Ausführlicher extrahierter Inhalt ohne LLM-Keys im Vault " * 3,
+            extractor_used=tool.id,
+            latency_ms=25,
+        ),
+    )
+    brain_nokey = AIWebsearchBrain.for_dashboard(
+        create_brain_repository(sqlite_path=tmp_path / "basic_check_nokey.db"), BrainSecrets()
+    )
+    report_nokey = brain_nokey.run_basic_check(include_paid=True)
+    assert report_nokey.failed_count == 0
+    assert report_nokey.skipped_count == 5  # 2 Free LLMs + 3 Paid LLMs
+    assert report_nokey.passed_count == 6  # integrity + free/paid search + free/paid fetch + free heuristic ask
+    assert report_nokey.total_cost_usd == 0.0
+    brain_nokey.close()
+
+
+def test_v026_all_app_variants_hardening_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain.enums import ModelProvider
+    from ai_brain.exceptions import BrainProviderError, BrainValidationError
+    from ai_brain.llm_runner import UnifiedLLMRunner, extract_json_object
+    from ai_brain.models import AppBrainPolicy, BrainCitation, BrainFetchedPage
+    from ai_brain.quotas import select_grounding_model
+    from ai_brain.telemetry import sanitize_log_summary
+    from ai_brain.tools.extractors import execute_custom_rss_feed
+    from ai_brain.tools.grounding import execute_ai_grounding_search
+    from ai_brain.tools.registry import execute_extractor_tool
+    from ai_brain.tools.search_apis import search_brave
+    from pydantic import BaseModel
+
+    class _AlertItem(BaseModel):
+        headline: str
+        score: int
+
+    # 1. Grounding-Auswahl schließt Gemma 4 strikt aus & wählt Paid Best-P/L auch bei Free-429
+    repo = create_brain_repository(sqlite_path=tmp_path / "hardening.db")
+    secrets = BrainSecrets(
+        gemini_free_api_key="AIzaSyMatrixFree",
+        gemini_paid_api_key="AIzaSyMatrixPaid",
+        extra_keys={"OPENROUTER_API_KEY": "sk-or-v1-secret-token-123456"},
+    )
+    # Markiere alle Free-Gemini-Modelle als QUOTA_LIMITED, aber Gemma als OK
+    for m in repo.list_models():
+        if m.id.startswith("gemini-") and m.is_free:
+            repo.upsert_model(m.model_copy(update={"last_status": ProbeStatus.QUOTA_LIMITED}))
+        elif m.id.startswith("gemma-"):
+            repo.upsert_model(m.model_copy(update={"last_status": ProbeStatus.OK, "quality_score": 99.0}))
+
+    free_gm = select_grounding_model(repo.list_models(), secrets, allow_paid=False)
+    paid_gm = select_grounding_model(repo.list_models(), secrets, allow_paid=True)
+    assert free_gm is not None and not free_gm.id.startswith("gemma-")
+    assert free_gm.supports_google_search is True
+    assert paid_gm is not None and not paid_gm.id.startswith("gemma-")
+    assert paid_gm.id in {"gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"}
+
+    # Reset model statuses back to OK for matrix tests
+    for m in repo.list_models():
+        repo.upsert_model(m.model_copy(update={"last_status": ProbeStatus.OK}))
+
+    # 2. Grounding-Suche setzt leichtgewichtiges `thinking_level` (minimal/low) statt teurer Default-Denkbudgets
+    grounding_kwargs: list[dict[str, Any]] = []
+
+    class _StubGroundingRunner:
+        def run_text(self, model: AIModelSpec, prompt: str, **kwargs: Any) -> tuple[str, list[BrainCitation]]:
+            grounding_kwargs.append({"model": model.id, **kwargs})
+            return (
+                "Fakten",
+                [BrainCitation(title="G", url="https://example.org/g", snippet="S", source_tool="gemini_google_search")],
+            )
+
+    gs_tool = repo.get_tool("gemini_google_search")
+    assert gs_tool is not None
+    execute_ai_grounding_search(
+        gs_tool,
+        "Test Query",
+        secrets=secrets,
+        max_res=5,
+        runner=_StubGroundingRunner(),
+        grounding_model=repo.get_model("gemini-3.8-flash"),
+        allow_paid=True,
+    )
+    execute_ai_grounding_search(
+        gs_tool,
+        "Test Query Lite",
+        secrets=secrets,
+        max_res=5,
+        runner=_StubGroundingRunner(),
+        grounding_model=repo.get_model("gemini-3.5-flash-lite"),
+        allow_paid=True,
+    )
+    assert len(grounding_kwargs) == 2
+    assert grounding_kwargs[0]["generation_config"] == {"thinking_level": "low"}
+    assert grounding_kwargs[1]["generation_config"] == {"thinking_level": "minimal"}
+
+    # 3. Parallele ThreadPoolExecutor-Wellen (Search + Fetch + Followup) verlieren KEINE Worker-Tokens/Kosten
+    class _MatrixGenAIClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+            self.models = SimpleNamespace(list=lambda: [])
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            model_name = str(kwargs.get("model") or "")
+            if kwargs.get("response_format"):
+                if "queries" in str(kwargs.get("response_format")):
+                    out = '{"queries": ["Followup Detail 2026"]}'
+                else:
+                    out = '{"headline": "Marktupdate", "score": 9}'
+            else:
+                out = f"Synthese [{self.api_key}:{model_name}]"
+            return SimpleNamespace(
+                status="completed",
+                output_text=out,
+                steps=[],
+                usage=SimpleNamespace(total_input_tokens=1000, total_output_tokens=200, total_thought_tokens=0),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _MatrixGenAIClient)
+
+    # Search-Tool 1: Paid Gemini Grounding (erzeugt Tokens im Worker-Thread), Search-Tool 2: Yahoo
+    def _fake_search_tool(tool: ToolSpec, query: str, **kwargs: Any) -> list[BrainCitation]:
+        if tool.executor_type == "gemini_google_search" and kwargs.get("runner") is not None:
+            kwargs["runner"].run_text(
+                kwargs["grounding_model"],
+                query,
+                allow_paid=kwargs.get("allow_paid", False),
+            )
+        return [
+            BrainCitation(
+                title=f"Hit {tool.id}",
+                url=f"https://example.org/{tool.id}/{abs(hash(query)) % 999}",
+                snippet="Kontext",
+                source_tool=tool.id,
+            )
+        ]
+
+    monkeypatch.setattr("ai_brain.execution.execute_search_tool", _fake_search_tool)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_extractor_tool",
+        lambda tool, url, **_kw: BrainFetchedPage(
+            url=url,
+            title="Artikel",
+            text_content="Solider extrahierter Quelltext für die parallele Pipeline " * 4,
+            extractor_used=tool.id,
+            latency_ms=30,
+        ),
+    )
+
+    brain = AIWebsearchBrain.for_dashboard(repo, secrets)
+    # Konfiguriere Paid-Extractor mit Kosten >0 und erschöpftem Free-Kontingent für Parallel-Kosten-Test
+    fc_tool = brain.get_tool("firecrawl_scrape")
+    if fc_tool is not None:
+        brain.add_or_update_tool(
+            fc_tool.model_copy(
+                update={
+                    "enabled": True,
+                    "is_free": False,
+                    "free_quota_period": "none",
+                    "requires_api_key": False,
+                    "free_quota_limit": 0,
+                    "paid_cost_per_1k": 10.0,
+                }
+            )
+        )
+    deep_seq = brain.get_sequence(BrainTier.DEEP)
+    brain.update_sequence(
+        deep_seq.model_copy(
+            update={
+                "paid_search_tool_sequence": ["gemini_google_search", "yahoo_search"],
+                "paid_extractor_tool_sequence": ["firecrawl_scrape", "trafilatura_fetch"],
+                "max_pages_to_scrape": 2,
+                "manual_override": True,
+            }
+        )
+    )
+
+    # 3a. Paid Search mit 2 parallelen Tools: Worker-Thread Grounding-Tokens werden sauber im Access-Log gespeichert
+    s_res = brain.search("KI Marktdaten", tier=BrainTier.DEEP, allow_paid=True)
+    assert len(s_res.tools_executed) >= 2
+    latest_s_log = brain.list_access_logs(limit=1)[0]
+    assert latest_s_log.action == "search"
+    assert latest_s_log.input_tokens >= 1000
+    assert latest_s_log.estimated_cost_usd > 0.0
+
+    # 3b. Research-Bot Matrix: Paid Deep Ask (Search + Followup + Parallel Paid Extractors + Synthesis) + on_action
+    actions_seen: list[str] = []
+    ask_paid = brain.ask(
+        "Vergleiche KI Chips 2026",
+        tier="DEEP",  # Großbuchstaben-Tier wird sauber normalisiert
+        allow_paid=True,
+        on_action=actions_seen.append,
+    )
+    assert ask_paid.model_used == "gemini-4-neon"
+    assert ask_paid.input_tokens >= 3000  # Search + Followup-Plan + Followup-Search + Synthesis
+    assert ask_paid.estimated_cost_usd > 0.02  # inkl. Paid-Extractor-Kosten aus parallelen Worker-Threads
+    assert len(actions_seen) >= 2
+
+    # 3c. News-Bot Matrix: `tier="auto"`, `allow_paid=None`, `maps_mode="off"`, `generate_text`
+    brain.set_app_policy(
+        AppBrainPolicy(llm_tier=BrainTier.STANDARD, search_tier=BrainTier.FAST, allow_paid=False, maps_mode="off")
+    )
+    news_res = brain.generate_text("Fasse News zusammen", tier="auto", allow_paid=None)
+    assert news_res.tier == BrainTier.STANDARD
+    assert news_res.estimated_cost_usd == 0.0
+
+    # 3d. Alert-Bot Matrix: `generate_structured` (case-insensitive "FAST"), `fetch_page(allow_paid=None)`, empty URL guard
+    alert_obj, alert_model = brain.generate_structured("Bewerte Meldung", _AlertItem, tier="FAST", allow_paid=False)
+    assert alert_obj.headline == "Marktupdate" and alert_obj.score == 9 and bool(alert_model)
+    fetched = brain.fetch_page("https://example.org/news", allow_paid=None)
+    assert fetched.url == "https://example.org/news"
+    with pytest.raises(BrainValidationError):
+        brain.fetch_page("   ")
+
+    # 4. OpenAI-Compat Hardening: HTTP 400 json_mode-Fallback + Prose-JSON-Extraktion + transienter 503-Retry
+    assert extract_json_object('Hier ist das Ergebnis:\n```json\n{"headline": "Test", "score": 7}\n```\nFertig!') == '{"headline": "Test", "score": 7}'
+    compat_model = AIModelSpec(
+        id="or/test/compat",
+        name="Compat Test",
+        provider=ModelProvider.OPENAI_COMPATIBLE,
+        model_id="test/compat",
+        base_url="https://openrouter.ai/api/v1",
+        api_key_env="OPENROUTER_API_KEY",
+    )
+    compat_calls: list[dict[str, Any]] = []
+
+    def _fake_compat_http(_method: str, _url: str, **kwargs: Any) -> tuple[int, str, str, bytes]:
+        payload = kwargs.get("json_body") or {}
+        compat_calls.append(payload)
+        if len(compat_calls) == 1:
+            return 503, _url, "application/json", b'{"error": "overloaded"}'
+        if "response_format" in payload:
+            return 400, _url, "application/json", b'{"error": "response_format json_object unsupported"}'
+        body = (
+            b'{"choices": [{"message": {"content": "Ergebnis: {\\"headline\\": \\"Stabil\\", \\"score\\": 10} Ende"}}], '
+            b'"usage": {"prompt_tokens": 50, "completion_tokens": 20}}'
+        )
+        return 200, _url, "application/json", body
+
+    monkeypatch.setattr("ai_brain.llm_runner.safe_http_request", _fake_compat_http)
+    monkeypatch.setattr("ai_brain.llm_runner.time.sleep", lambda *_a: None)
+    runner = UnifiedLLMRunner(secrets)
+    parsed_compat = runner.run_structured(compat_model, "Liefere JSON", _AlertItem, allow_paid=False)
+    assert parsed_compat == _AlertItem(headline="Stabil", score=10)
+    assert len(compat_calls) == 3  # 503 retry -> 400 with response_format -> 200 without response_format
+    assert "response_format" not in compat_calls[-1]
+
+    # 5. Defekte Upstream-JSON/XML-Antworten in Search/Extractor werfen niemals rohe JSONDecodeError/ParseError
+    monkeypatch.setattr(
+        "ai_brain.tools.search_apis.safe_http_request",
+        lambda *_a, **_kw: (200, "https://api.search.brave.com/res/v1/web/search", "text/html", b"<html>not-json"),
+    )
+    with pytest.raises(BrainProviderError, match="ungültiges JSON"):
+        search_brave("Python", secrets=BrainSecrets(extra_keys={"BRAVE_SEARCH_API_KEY": "BSA-test"}))
+
+    monkeypatch.setattr("ai_brain.tools.extractors.validate_safe_external_url", lambda u, **_kw: u)
+    monkeypatch.setattr(
+        "ai_brain.tools.extractors.safe_http_request",
+        lambda *_a, **_kw: (200, "https://api.firecrawl.dev/v2/scrape", "text/html", b"<html>broken"),
+    )
+    rss_tool = ToolSpec(
+        id="custom_rss_broken",
+        name="Broken RSS",
+        category=ToolCategory.NEWS_SEARCH,
+        executor_type="custom_rss_feed",
+        endpoint_url="https://example.org/feed.xml",
+    )
+    assert execute_custom_rss_feed(rss_tool, "Python") == []
+
+    fc_err_tool = ToolSpec(
+        id="fc_broken",
+        name="FC",
+        category=ToolCategory.PAGE_EXTRACTOR,
+        executor_type="firecrawl_scrape",
+        endpoint_url="https://api.firecrawl.dev/v2/scrape",
+        requires_api_key=True,
+        api_key_env="FIRECRAWL_API_KEY",
+    )
+    with pytest.raises(BrainProviderError, match="ungültiges JSON"):
+        execute_extractor_tool(
+            fc_err_tool,
+            "https://example.org",
+            secrets=BrainSecrets(extra_keys={"FIRECRAWL_API_KEY": "fc-secret1234567890"}),
+        )
+
+    # 6. Erweiterte Log-Redaktion schützt OpenRouter, Firecrawl, OpenAI, Groq, Gemini & Fleet Keys
+    raw_err = "Failed keys: sk-or-v1-abc12345678901234567 fc-deadbeef1234567890 sk-proj-99999999999999999 AIzaSySecretKey12345678 aib_live_123456789012 gsk_secret1234567890"
+    clean_err = sanitize_log_summary(raw_err)
+    for leaked in ("sk-or-v1-", "fc-deadbeef", "sk-proj-", "AIzaSySecret", "aib_live_", "gsk_secret"):
+        assert leaked not in clean_err
+    assert clean_err.count("[REDACTED]") >= 6
+    brain.close()
+

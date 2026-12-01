@@ -221,11 +221,18 @@ def execute_ai_grounding_search(
         tool_spec = {"type": "google_search"}
         prompt = f"Suche aktuell im Web nach: {query}"
 
+    from ai_brain.thinking import get_supported_thinking_levels
+
+    g_levels = get_supported_thinking_levels(model.model_id)
+    g_gc: dict[str, Any] | None = (
+        {"thinking_level": "minimal" if "minimal" in g_levels else "low"} if g_levels else None
+    )
     text, citations = active_runner.run_text(
         model,
         prompt,
-        timeout_seconds=min(20.0, max(5.0, tool.timeout_seconds)),
+        timeout_seconds=max(15.0, min(25.0, float(tool.timeout_seconds or 15.0))),
         tools=[tool_spec],
         allow_paid=allow_paid,
+        generation_config=g_gc,
     )
     return enrich_grounding_citations(citations, text, executor_type=etype, query=query, max_res=max_res)

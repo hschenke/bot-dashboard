@@ -355,6 +355,7 @@ def test_login_form_remember_me_and_rate_limit(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(auth_view.st, "subheader", lambda *a, **k: None)
     monkeypatch.setattr(auth_view.st, "caption", lambda *a, **k: None)
     monkeypatch.setattr(auth_view.st, "error", lambda *a, **k: None)
+    monkeypatch.setattr(auth_view.st, "container", lambda *a, **k: _FormCtx())
     monkeypatch.setattr(auth_view.st, "form", lambda *a, **k: _FormCtx())
     monkeypatch.setattr(auth_view.st, "rerun", lambda: (_ for _ in ()).throw(_RerunCalled()))
 
@@ -383,6 +384,60 @@ def test_login_form_remember_me_and_rate_limit(monkeypatch: pytest.MonkeyPatch) 
     assert state_false["_pending_storage_action"] == "clear"
     assert state_false["_ignore_context_cookie"] is True
     assert "token" not in params_false
+
+
+def test_auto_login_suppresses_login_box_until_restore_finishes_and_clears_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.ui.auth_bridge_js import AUTH_BRIDGE_JS
+    from src.ui.styles import _STATIC_CSS
+
+    secret = "mobile-secret-pw"
+    settings = AppSettings(app_password=secret, sqlite_path=":memory:")
+    headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1"}
+    fp = compute_client_fingerprint(headers, "de-DE")
+    _priv, _spki, tag = _make_device_key()
+    bound_tok = generate_admin_token(secret, client_fingerprint=fp, device_key_tag=tag)
+
+    login_renders = {"count": 0}
+    captions: list[str] = []
+    state, _p, _calls = _patch_streamlit_state(
+        monkeypatch,
+        cookies={AUTH_COOKIE_NAME: bound_tok.replace(":", "%3A")},
+        headers=headers,
+        locale="de-DE",
+    )
+    monkeypatch.setattr(
+        auth_view,
+        "_render_login_form",
+        lambda _s: login_renders.__setitem__("count", login_renders["count"] + 1),
+    )
+    monkeypatch.setattr(auth_view.st, "caption", lambda txt: captions.append(str(txt)))
+
+    # 1) Cookie-Kandidat vorhanden, JS antwortet noch nicht -> KEINE Login-Box rendern!
+    with pytest.raises(_StopCalled):
+        auth_view.enforce_authentication(settings)
+    assert login_renders["count"] == 0
+    assert any("Anmeldung wird geprüft" in c for c in captions)
+
+    # 2) Meldet die Bridge `empty: true` -> Restore als geprüft markieren & Login-Box sauber zeigen
+    monkeypatch.setattr(
+        auth_view,
+        "mount_auth_storage_bridge",
+        lambda action, **kw: json.dumps({"kind": "restore", "empty": True, "challenge": kw.get("challenge", "")}),
+    )
+    with pytest.raises(_StopCalled):
+        auth_view.enforce_authentication(settings)
+    assert state.get("_auth_restore_checked") is True
+    assert login_renders["count"] == 1
+
+    # 3) CSS + JS verhindern jede abgeschwächte Login-Box & schützen Desktop + Mobile vor Streamlit-Header-Clipping
+    assert "bot-dash-autologin-pending" in AUTH_BRIDGE_JS
+    assert "bot-dash-autologin-pending" in _STATIC_CSS
+    assert '.st-key-auth_login_gate[data-stale="true"]' in _STATIC_CSS
+    assert 'body:has([data-testid="stSpinner"]) .st-key-auth_login_gate' in _STATIC_CSS
+    assert "calc(3.75rem + 0.9rem)" in _STATIC_CSS
+    assert "calc(3.75rem + env(safe-area-inset-top, 0px) + 1rem)" in _STATIC_CSS
 
 
 def test_streamlit_apptest_login_flow(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -109,7 +109,12 @@ def fetch_via_browserbase(
     )
     if status not in {200, 201}:
         raise BrainProviderError(f"Browserbase HTTP {status}.")
-    data = json.loads(body.decode("utf-8", errors="replace"))
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise BrainProviderError("Browserbase lieferte ungültiges JSON.") from exc
+    if not isinstance(data, dict):
+        raise BrainProviderError("Browserbase lieferte unerwartetes JSON-Format.")
     content = str(data.get("content") or data.get("markdown") or data.get("text") or "").strip()[:max_chars]
     if not content:
         raise BrainProviderError("Browserbase lieferte keinen verwertbaren Text.")
@@ -156,7 +161,12 @@ def fetch_via_firecrawl(
     if status not in {200, 201}:
         snippet = body.decode("utf-8", errors="replace")[:180].strip()
         raise BrainProviderError(f"Firecrawl Scrape HTTP {status}: {snippet}")
-    payload = json.loads(body.decode("utf-8", errors="replace"))
+    try:
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise BrainProviderError("Firecrawl Scrape lieferte ungültiges JSON.") from exc
+    if not isinstance(payload, dict):
+        raise BrainProviderError("Firecrawl Scrape lieferte unerwartetes JSON-Format.")
     if payload.get("success") is False:
         raise BrainProviderError(f"Firecrawl Scrape Fehler: {payload.get('error') or 'unbekannt'}")
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
@@ -281,7 +291,11 @@ def execute_custom_json_api(
     )
     if status != 200 or not body:
         return []
-    raw_items = _resolve_dotted_path(json.loads(body.decode("utf-8", errors="replace")), items_path)
+    try:
+        parsed_body = json.loads(body.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return []
+    raw_items = _resolve_dotted_path(parsed_body, items_path)
     if not isinstance(raw_items, list):
         return []
     results: list[BrainCitation] = []
@@ -308,7 +322,10 @@ def execute_custom_rss_feed(tool: ToolSpec, query: str, limit: int = 5) -> list[
     )
     if status != 200 or not body:
         return []
-    root = ET.fromstring(body.decode("utf-8", errors="replace"))
+    try:
+        root = ET.fromstring(body.decode("utf-8", errors="replace"))
+    except ET.ParseError:
+        return []
     tokens = [t.lower() for t in query.split() if len(t) >= 3]
     all_entries: list[BrainCitation] = []
     for node in root.findall(".//item"):

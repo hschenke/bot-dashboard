@@ -24,7 +24,7 @@ _KNOWN_CALLER_PATTERNS: tuple[tuple[str, str], ...] = (
     ("bot_dashboard", "Dashboard"),
 )
 _SECRET_SNIPPET_RE = re.compile(
-    r"(?:(?:aib_|kib_)[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{12,}|tvly-[A-Za-z0-9_\-]{10,}|Bearer\s+\S+)",
+    r"(?:(?:aib_|kib_|gsk_|sk-or-v1-|sk-or-|sk-|fc-)[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|tvly-[A-Za-z0-9_\-]{10,}|Bearer\s+\S+)",
     re.IGNORECASE,
 )
 _WS_RE = re.compile(r"\s+")

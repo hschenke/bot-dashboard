@@ -16,9 +16,12 @@ from ai_brain.exceptions import BrainProviderError, BrainSSRFError
 from ai_brain.llm_runner import (
     UnifiedLLMRunner,
     is_quota_error,
+    merge_accumulated_usage,
     peek_accumulated_usage,
+    pop_accumulated_usage,
     pop_last_grounding_counts,
     record_tool_usage_cost,
+    reset_usage_accumulator,
 )
 from ai_brain.models import (
     AIModelSpec,
@@ -148,6 +151,18 @@ def _persist_passive_tool_health(repo: BrainRepository, updates: list[ToolSpec])
         logger.debug("Passives Tool-Health-Update übersprungen: %s", exc)
 
 
+def _health_sort_rank(status: ProbeStatus) -> int:
+    if status == ProbeStatus.OK:
+        return 4
+    if status == ProbeStatus.UNTESTED:
+        return 3
+    if status == ProbeStatus.QUOTA_LIMITED:
+        return 2
+    if status in {ProbeStatus.BLOCKED, ProbeStatus.ERROR}:
+        return 1
+    return 0
+
+
 def _ordered_models(
     repo: BrainRepository,
     tier: BrainTier,
@@ -159,15 +174,18 @@ def _ordered_models(
     allowed = {
         m.id: m
         for m in enabled
-        if allow_paid or evaluate_model_quota(m, usage_state).is_free_available
+        if allow_paid or (m.is_free and evaluate_model_quota(m, usage_state).is_free_available)
     }
     seq = repo.get_sequence(tier)
     seq_ids = seq.paid_model_sequence if (allow_paid and seq.paid_model_sequence) else seq.model_sequence
     ordered = [allowed[mid] for mid in seq_ids if mid in allowed]
     seen = {m.id for m in ordered}
-    for m in allowed.values():
-        if m.id not in seen and (tier == BrainTier.DEEP or not m.is_deep_agent):
-            ordered.append(m)
+    trailing = sorted(
+        (m for m in allowed.values() if m.id not in seen and (tier == BrainTier.DEEP or not m.is_deep_agent)),
+        key=lambda m: (_health_sort_rank(m.last_status), m.quality_score),
+        reverse=True,
+    )
+    ordered.extend(trailing)
     return ordered
 
 
@@ -184,7 +202,7 @@ def _ordered_tools(
     allowed = {
         t.id: t
         for t in enabled
-        if allow_paid or evaluate_tool_quota(t, usage_state).is_free_available
+        if allow_paid or (t.is_free and evaluate_tool_quota(t, usage_state).is_free_available)
     }
     seq_ids = (
         (seq.paid_search_tool_sequence if (allow_paid and seq.paid_search_tool_sequence) else seq.search_tool_sequence)
@@ -197,9 +215,12 @@ def _ordered_tools(
     )
     ordered = [allowed[tid] for tid in seq_ids if tid in allowed]
     seen = {t.id for t in ordered}
-    for t in allowed.values():
-        if t.id not in seen:
-            ordered.append(t)
+    trailing = sorted(
+        (t for t in allowed.values() if t.id not in seen),
+        key=lambda t: (_health_sort_rank(t.last_status), t.quality_score),
+        reverse=True,
+    )
+    ordered.extend(trailing)
     return ordered
 
 
@@ -235,7 +256,10 @@ def _run_single_search_tool(
     latitude: float | None,
     longitude: float | None,
     allow_paid: bool,
-) -> tuple[ToolSpec, list[BrainCitation], int, int, Exception | None]:
+    isolate_usage: bool = False,
+) -> tuple[ToolSpec, list[BrainCitation], int, int, Exception | None, tuple[int, int, float]]:
+    if isolate_usage:
+        reset_usage_accumulator()
     etype = tool.executor_type.strip().lower()
     if etype in _AI_GROUNDING_SEARCH:
         pop_last_grounding_counts()
@@ -258,12 +282,14 @@ def _run_single_search_tool(
             hits = execute_search_tool(tool, clean_q, language=language, secrets=secrets, limit=tool.max_results)
         call_ms = int((time.monotonic() - t_call) * 1000)
         delta = _resolve_tool_usage_delta(tool)
-        return tool, hits, call_ms, delta, None
+        usage_delta = pop_accumulated_usage() if isolate_usage else (0, 0, 0.0)
+        return tool, hits, call_ms, delta, None, usage_delta
     except Exception as exc:  # noqa: BLE001
         if etype in _AI_GROUNDING_SEARCH:
             pop_last_grounding_counts()
         call_ms = int((time.monotonic() - t_call) * 1000)
-        return tool, [], call_ms, 0, exc
+        usage_delta = pop_accumulated_usage() if isolate_usage else (0, 0, 0.0)
+        return tool, [], call_ms, 0, exc, usage_delta
 
 
 def execute_tiered_search(
@@ -332,7 +358,8 @@ def execute_tiered_search(
             wave_results = [
                 _run_single_search_tool(
                     t_one, clean_q, language=language, secrets=secrets, runner=runner,
-                    grounding_model=gm_one, latitude=latitude, longitude=longitude, allow_paid=allow_paid,
+                    grounding_model=gm_one, latitude=latitude, longitude=longitude,
+                    allow_paid=allow_paid, isolate_usage=False,
                 )
             ]
         else:
@@ -341,13 +368,16 @@ def execute_tiered_search(
                     pool.submit(
                         _run_single_search_tool,
                         tool, clean_q, language=language, secrets=secrets, runner=runner,
-                        grounding_model=gm, latitude=latitude, longitude=longitude, allow_paid=allow_paid,
+                        grounding_model=gm, latitude=latitude, longitude=longitude,
+                        allow_paid=allow_paid, isolate_usage=True,
                     )
                     for tool, gm in wave
                 ]
                 wave_results = [f.result() for f in futs]
 
-        for tool, hits, call_ms, delta, exc in wave_results:
+        for tool, hits, call_ms, delta, exc, worker_usage in wave_results:
+            if worker_usage != (0, 0, 0.0):
+                merge_accumulated_usage(*worker_usage)
             executed.append(tool.id)
             if exc is not None:
                 upd = _build_passive_tool_update(tool, ok=False, latency_ms=call_ms, exc=exc)
@@ -451,15 +481,23 @@ def _fetch_pages_parallel(
         except Exception:  # noqa: BLE001
             return []
 
-    def _safe_fetch(target_url: str) -> BrainFetchedPage | None:
+    def _safe_fetch(target_url: str) -> tuple[BrainFetchedPage | None, tuple[int, int, float]]:
+        reset_usage_accumulator()
         try:
-            return execute_tiered_fetch_page(repo, secrets, target_url, allow_paid=allow_paid)
+            page = execute_tiered_fetch_page(repo, secrets, target_url, allow_paid=allow_paid)
+            return page, pop_accumulated_usage()
         except Exception:  # noqa: BLE001
-            return None
+            return None, pop_accumulated_usage()
 
     with ThreadPoolExecutor(max_workers=min(5, len(clean_urls))) as pool:
         results = list(pool.map(_safe_fetch, clean_urls))
-    return [page for page in results if page is not None]
+    pages: list[BrainFetchedPage] = []
+    for page, worker_usage in results:
+        if worker_usage != (0, 0, 0.0):
+            merge_accumulated_usage(*worker_usage)
+        if page is not None:
+            pages.append(page)
+    return pages
 
 
 def _build_heuristic_answer(
@@ -470,6 +508,10 @@ def _build_heuristic_answer(
     warnings: list[str],
     latency_ms: int,
     tools_executed: list[str],
+    *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    estimated_cost_usd: float = 0.0,
 ) -> BrainGenerationResult:
     if not citations and not pages:
         text = (
@@ -494,6 +536,9 @@ def _build_heuristic_answer(
         tools_executed=tools_executed,
         pages_fetched=len(pages),
         latency_ms=latency_ms,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        estimated_cost_usd=estimated_cost_usd,
         warnings=warnings,
         used_heuristic_fallback=True,
     )
@@ -637,20 +682,25 @@ def _run_paid_followup_research(
     if on_action:
         on_action(f"🔬 Deep Follow-up-Recherche ({len(follow_queries)} Detail-Queries)...")
 
-    def _run_q(fq: str) -> BrainSearchResult:
-        return execute_tiered_search(
-            repo,
-            secrets,
-            fq,
-            BrainTier.FAST,
-            language=language,
-            max_results=5,
-            runner=runner,
-            allow_paid=True,
-            use_maps=use_maps,
-            latitude=latitude,
-            longitude=longitude,
-        )
+    def _run_q(fq: str) -> tuple[BrainSearchResult, tuple[int, int, float]]:
+        reset_usage_accumulator()
+        try:
+            res = execute_tiered_search(
+                repo,
+                secrets,
+                fq,
+                BrainTier.FAST,
+                language=language,
+                max_results=5,
+                runner=runner,
+                allow_paid=True,
+                use_maps=use_maps,
+                latitude=latitude,
+                longitude=longitude,
+            )
+            return res, pop_accumulated_usage()
+        except Exception:  # noqa: BLE001
+            return BrainSearchResult(query=fq, tier=BrainTier.FAST), pop_accumulated_usage()
 
     with ThreadPoolExecutor(max_workers=len(follow_queries)) as pool:
         follow_results = list(pool.map(_run_q, follow_queries))
@@ -658,7 +708,9 @@ def _run_paid_followup_research(
     extra_cites: list[BrainCitation] = []
     extra_tools: list[str] = []
     seen_urls = {c.url for c in initial_citations}
-    for res in follow_results:
+    for res, worker_usage in follow_results:
+        if worker_usage != (0, 0, 0.0):
+            merge_accumulated_usage(*worker_usage)
         for tid in res.tools_executed:
             if tid not in extra_tools:
                 extra_tools.append(tid)
@@ -854,6 +906,16 @@ def execute_tiered_ask(
         except Exception as exc:
             warnings.append(f"{model.id}: {str(exc)[:140]}")
 
+    in_tok, out_tok, est_cost = peek_accumulated_usage()
     return _build_heuristic_answer(
-        query, tier, combined_citations, pages, warnings, int((time.monotonic() - t0) * 1000), tools_executed
+        query,
+        tier,
+        combined_citations,
+        pages,
+        warnings,
+        int((time.monotonic() - t0) * 1000),
+        tools_executed,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        estimated_cost_usd=est_cost if allow_paid else 0.0,
     )

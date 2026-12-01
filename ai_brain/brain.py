@@ -22,6 +22,7 @@ from ai_brain.access import (
     build_fleet_access_status,
     generate_fleet_access_secret,
 )
+from ai_brain.basic_check import run_basic_function_check
 from ai_brain.benchmark import BrainBenchmarkRunner
 from ai_brain.connection import encode_connection_key, resolve_connection_config
 from ai_brain.discovery import DiscoverySummary, auto_sync_catalog
@@ -38,6 +39,7 @@ from ai_brain.llm_runner import UnifiedLLMRunner, pop_accumulated_usage, reset_u
 from ai_brain.models import (
     AIModelSpec,
     AppBrainPolicy,
+    BasicCheckReport,
     BenchmarkEntry,
     BenchmarkReport,
     BrainAccessLogEntry,
@@ -128,7 +130,7 @@ _TRANSIENT_FAILURE_MARKERS: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class PipelineSummary:
-    """Konsolidiertes Ergebnis des vereinten AI-Brain-Ablaufs (Discover → Benchmark → Unblock → Prune)."""
+    """Konsolidiertes Ergebnis des vereinten AI-Brain-Ablaufs (Discover → Benchmark → Unblock → Prune → Basic Check)."""
 
     executed_steps: tuple[str, ...] = ()
     discovery: DiscoverySummary | None = None
@@ -136,6 +138,7 @@ class PipelineSummary:
     unblock: UnblockSummary | None = None
     pruned_models: tuple[tuple[str, ProbeStatus], ...] = ()
     pruned_tools: tuple[tuple[str, ProbeStatus], ...] = ()
+    basic_check: BasicCheckReport | None = None
     warnings: tuple[str, ...] = ()
 
 
@@ -997,6 +1000,27 @@ class AIWebsearchBrain:
             on_progress=on_progress,
         )
 
+    def run_basic_check(
+        self,
+        *,
+        include_paid: bool = False,
+        test_query: str = DEFAULT_TEST_QUERY,
+        test_url: str = DEFAULT_TEST_URL,
+        on_progress: Callable[[float, str], None] | None = None,
+    ) -> BasicCheckReport:
+        """Prüft alle Brain-Funktionen (Search, Fetch, Text, Structured, Ask) für Free & optional Paid Best-P/L."""
+        self._refresh_runtime_secrets()
+        return run_basic_function_check(
+            self,
+            include_paid=include_paid,
+            test_query=test_query,
+            test_url=test_url,
+            on_progress=on_progress,
+        )
+
+    def get_latest_basic_check(self) -> BasicCheckReport | None:
+        return self._repo.get_latest_basic_check()
+
     def run_full_pipeline(
         self,
         *,
@@ -1004,25 +1028,29 @@ class AIWebsearchBrain:
         run_benchmark: bool = True,
         run_unblock: bool = True,
         run_prune: bool = True,
+        run_basic_check: bool = True,
         include_paid: bool = False,
         include_quota_tools: bool = False,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> PipelineSummary:
-        """Führt den kombinierten AI-Brain-Ablauf aus (Discover → Benchmark → Unblock → Prune)."""
+        """Führt den kombinierten AI-Brain-Ablauf aus (Discover → Benchmark → Unblock → Prune → Basic Check)."""
         steps: list[tuple[str, float]] = [
             (name, weight)
             for name, enabled, weight in (
-                ("discover", run_discover, 0.30),
-                ("benchmark", run_benchmark, 0.42),
-                ("unblock", run_unblock, 0.18),
-                ("prune", run_prune, 0.10),
+                ("discover", run_discover, 0.26),
+                ("benchmark", run_benchmark, 0.36),
+                ("unblock", run_unblock, 0.14),
+                ("prune", run_prune, 0.08),
             )
             if enabled
         ]
         if not steps:
             return PipelineSummary()
+        if run_basic_check:
+            steps.append(("basic_check", 0.16))
 
         total_w = sum(w for _, w in steps)
+        total_steps = len(steps)
         cursor = 0.0
         executed: list[str] = []
         warnings: list[str] = []
@@ -1031,6 +1059,7 @@ class AIWebsearchBrain:
         unblock: UnblockSummary | None = None
         pruned_models: list[tuple[str, ProbeStatus]] = []
         pruned_tools: list[tuple[str, ProbeStatus]] = []
+        basic_check: BasicCheckReport | None = None
 
         def _slice_cb(start: float, span: float, label: str) -> Callable[[float, str], None]:
             def _inner(frac: float, msg: str) -> None:
@@ -1040,10 +1069,10 @@ class AIWebsearchBrain:
 
             return _inner
 
-        for step_name, weight in steps:
+        for step_idx, (step_name, weight) in enumerate(steps, start=1):
             span = weight / total_w
             if step_name == "discover":
-                cb = _slice_cb(cursor, span, "1/4 Discover")
+                cb = _slice_cb(cursor, span, f"{step_idx}/{total_steps} Discover")
                 cb(0.05, "Prüfe Quota-Recovery & neue Modelle/Tools...")
                 discovery = self.auto_sync(
                     verify_discovered=True,
@@ -1054,7 +1083,7 @@ class AIWebsearchBrain:
                 warnings.extend(discovery.warnings)
                 executed.append("discover")
             elif step_name == "benchmark":
-                cb = _slice_cb(cursor, span, "2/4 Benchmark")
+                cb = _slice_cb(cursor, span, f"{step_idx}/{total_steps} Benchmark")
                 cb(0.05, "Teste aktive Modelle & Tools live...")
                 benchmark = self.run_benchmark(
                     include_paid=include_paid,
@@ -1063,20 +1092,29 @@ class AIWebsearchBrain:
                 )
                 executed.append("benchmark")
             elif step_name == "unblock":
-                cb = _slice_cb(cursor, span, "3/4 Unblock")
+                cb = _slice_cb(cursor, span, f"{step_idx}/{total_steps} Unblock")
                 cb(0.05, "Prüfe & entsperre Blocked-Tools...")
                 unblock = self.resolve_blocked_tools(on_progress=cb)
                 executed.append("unblock")
             elif step_name == "prune":
-                cb = _slice_cb(cursor, span, "4/4 Prune")
-                cb(0.25, "Bereinige Error-, Quota-429- & HTTP-202-Einträge...")
+                cb = _slice_cb(cursor, span, f"{step_idx}/{total_steps} Prune")
+                cb(0.25, "Bereinige dauerhaft defekte & HTTP-202-Einträge...")
                 pruned_models, pruned_tools = self.cleanup_unhealthy_items_with_status()
                 cb(1.0, "Bereinigung & Sequenz-Optimierung abgeschlossen.")
                 executed.append("prune")
+            elif step_name == "basic_check":
+                mode_lbl = "Free + Paid Best-P/L" if include_paid else "Free $0"
+                cb = _slice_cb(cursor, span, f"{step_idx}/{total_steps} Basic Check")
+                cb(0.05, f"Prüfe alle Kernfunktionen ({mode_lbl})...")
+                basic_check = self.run_basic_check(include_paid=include_paid, on_progress=cb)
+                for failed_item in basic_check.items:
+                    if not failed_item.passed:
+                        warnings.append(f"Basic Check {failed_item.label}: {failed_item.details}")
+                executed.append("basic_check")
             cursor += span
 
         if on_progress:
-            on_progress(1.0, "AI-Brain Ablauf abgeschlossen.")
+            on_progress(1.0, "AI-Brain Ablauf & Basic Check abgeschlossen.")
         return PipelineSummary(
             executed_steps=tuple(executed),
             discovery=discovery,
@@ -1084,6 +1122,7 @@ class AIWebsearchBrain:
             unblock=unblock,
             pruned_models=tuple(pruned_models),
             pruned_tools=tuple(pruned_tools),
+            basic_check=basic_check,
             warnings=tuple(warnings),
         )
 
@@ -1182,12 +1221,13 @@ class AIWebsearchBrain:
         for_search: bool = False,
         use_maps: bool | None = None,
     ) -> tuple[BrainTier, bool, bool | None]:
-        use_policy = isinstance(tier, str) and tier.strip().lower() == "auto"
+        raw_tier = tier.strip().lower() if isinstance(tier, str) else tier
+        use_policy = raw_tier == "auto"
         policy = self.get_app_policy() if use_policy else None
         resolved_tier = (
             (policy.search_tier if for_search else policy.llm_tier)
             if policy is not None
-            else BrainTier(tier)
+            else (raw_tier if isinstance(raw_tier, BrainTier) else BrainTier(raw_tier))
         )
         resolved_paid = (
             bool(policy.allow_paid) if (allow_paid is None and policy is not None) else bool(allow_paid)
@@ -1261,18 +1301,22 @@ class AIWebsearchBrain:
         )
         return res
 
-    def fetch_page(self, url: str, *, allow_paid: bool = False) -> BrainFetchedPage:
+    def fetch_page(self, url: str, *, allow_paid: bool | None = None) -> BrainFetchedPage:
         started = time.monotonic()
-        safe_target = sanitize_url_for_log(url)
+        eff_paid = bool(allow_paid)
+        clean_url = (url or "").strip()
+        if not clean_url:
+            raise BrainValidationError("URL für fetch_page darf nicht leer sein.")
+        safe_target = sanitize_url_for_log(clean_url)
         reset_usage_accumulator()
         try:
-            res = execute_tiered_fetch_page(self._repo, self._secrets, url, allow_paid=allow_paid)
+            res = execute_tiered_fetch_page(self._repo, self._secrets, clean_url, allow_paid=eff_paid)
         except Exception as exc:
             in_tok, out_tok, est_cost = pop_accumulated_usage()
             self._record_access(
                 action="fetch_page",
                 status="Failed",
-                allow_paid=allow_paid,
+                allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
                 input_tokens=in_tok,
                 output_tokens=out_tok,
@@ -1284,7 +1328,7 @@ class AIWebsearchBrain:
         self._record_access(
             action="fetch_page",
             status="Success",
-            allow_paid=allow_paid,
+            allow_paid=eff_paid,
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             tools_used=[res.extractor_used] if res.extractor_used else [],
             result_count=len(res.text_content),
@@ -1465,39 +1509,6 @@ class AIWebsearchBrain:
             summary=f"{len(res.citations)} Quellen · {query[:85]}",
         )
         return res
-
-    def compare_free_vs_paid(
-        self,
-        query: str,
-        *,
-        tier: BrainTier | str = BrainTier.STANDARD,
-        language: str = "de",
-        system_instruction: str = "",
-        use_maps: bool | None = None,
-    ) -> tuple[BrainGenerationResult, BrainGenerationResult]:
-        """Führt Free- und Paid-Ask parallel für einen direkten Qualitäts- & Latenzvergleich aus."""
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_free = pool.submit(
-                self.ask,
-                query,
-                tier=tier,
-                language=language,
-                system_instruction=system_instruction,
-                allow_paid=False,
-                use_maps=use_maps,
-            )
-            fut_paid = pool.submit(
-                self.ask,
-                query,
-                tier=tier,
-                language=language,
-                system_instruction=system_instruction,
-                allow_paid=True,
-                use_maps=use_maps,
-            )
-            return fut_free.result(), fut_paid.result()
 
     # --- Export / Import ---
     def export_snapshot(self) -> BrainConfigSnapshot:

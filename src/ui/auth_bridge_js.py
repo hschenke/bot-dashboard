@@ -129,6 +129,13 @@ export default function(component) {
     return toB64Url(sig);
   };
 
+  const setAutoLoginPending = (pending) => {
+    for (const w of getWins()) {
+      try {
+        w.document?.documentElement?.classList?.toggle("bot-dash-autologin-pending", Boolean(pending));
+      } catch (_) {}
+    }
+  };
   const action = String(data?.action || "noop");
   const cookieName = String(data?.cookieName || "bot_dashboard_auth_token");
   const maxAge = Number(data?.maxAge || 0);
@@ -138,12 +145,17 @@ export default function(component) {
   const candidate = String(data?.candidateToken || "").trim();
 
   if (action === "save" && isValidToken(token)) {
+    setAutoLoginPending(false);
     saveToken(cookieName, token, maxAge);
   } else if (action === "clear") {
+    setAutoLoginPending(false);
     clearToken(cookieName);
     window.__botDashRestoreNonce = "";
     window.__botDashBindNonce = "";
+  } else if (action === "noop") {
+    setAutoLoginPending(false);
   } else if (action === "bind" && challenge) {
+    setAutoLoginPending(false);
     if (nonce && window.__botDashBindNonce === nonce) return () => { cancelled = true; };
     window.__botDashBindNonce = nonce || challenge;
     (async () => {
@@ -170,6 +182,7 @@ export default function(component) {
     purgeLegacy(cookieName);
     const saved = readToken(cookieName, candidate);
     if (saved) {
+      setAutoLoginPending(true);
       window.__botDashRestoreNonce = nonce || "restored";
       const sid = saved.split(":")[2] || "";
       (async () => {
@@ -177,6 +190,7 @@ export default function(component) {
           const pair = await getOrCreateKeyPair(false);
           if (cancelled) return;
           if (!pair) {
+            setAutoLoginPending(false);
             setTriggerValue("restored", JSON.stringify({ kind: "restore", token: saved, missing_key: true, challenge }));
             return;
           }
@@ -188,9 +202,18 @@ export default function(component) {
             }));
           }
         } catch (_) {
-          if (!cancelled) setTriggerValue("restored", JSON.stringify({ kind: "restore", token: saved, missing_key: true, challenge }));
+          if (!cancelled) {
+            setAutoLoginPending(false);
+            setTriggerValue("restored", JSON.stringify({ kind: "restore", token: saved, missing_key: true, challenge }));
+          }
         }
       })();
+    } else {
+      setAutoLoginPending(false);
+      if (candidate) {
+        window.__botDashRestoreNonce = nonce || "empty";
+        setTriggerValue("restored", JSON.stringify({ kind: "restore", empty: true, challenge }));
+      }
     }
   }
   return () => { cancelled = true; };

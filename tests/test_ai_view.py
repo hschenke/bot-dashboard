@@ -1,4 +1,4 @@
-"""UI- & AppTest-Tests für das AI-Brain (Sequencing, AI, Tools, Vault, Check & Navigation)."""
+"""UI- & AppTest-Tests für das AI-Brain (Sequencing, AI, Tools, Vault, Logs & Navigation)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,13 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from ai_brain import AIWebsearchBrain, PipelineSummary, create_brain_repository
+from ai_brain import (
+    AIWebsearchBrain,
+    BasicCheckItem,
+    BasicCheckReport,
+    PipelineSummary,
+    create_brain_repository,
+)
 from src.ai.brain_bridge import create_dashboard_brain
 from src.config.settings import AppSettings
 from src.domain.enums import AuthRole
@@ -23,7 +29,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
 ) -> None:
     from streamlit.testing.v1 import AppTest
 
-    assert AI_TAB_LABELS == ("🎯 Sequencing", "🧩 AI", "🔧 Tools", "🔐 Vault", "🧪 Check", "📜 Logs")
+    assert AI_TAB_LABELS == ("🎯 Sequencing", "🧩 AI", "🔧 Tools", "🔐 Vault", "📜 Logs")
 
     db_file = tmp_path / "ui_brain.db"
     monkeypatch.setenv("BRAIN_SQLITE_PATH", str(db_file))
@@ -52,6 +58,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     metric_labels = [m.label for m in at.metric]
     assert metric_labels[:3] == ["AI-Modelle", "Tools", "Letzter Testlauf"]
     assert not any("Speicher-Backend" in c.value for c in at.caption)
+    assert any("Basic-Check:" in c.value for c in at.caption)
 
     # 1 vereinter Ablauf-Button statt 4 Einzelbuttons; Clean Previews & Retry Excluded entfernt
     btn_labels = [b.label for b in at.button]
@@ -82,8 +89,8 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert paid_cb.value is False
     assert not any("Ausgeschlossene Modelle erneut prüfen" in c.label for c in at.checkbox)
 
-    # 6 Tabs: Sequencing (0), AI (1), Tools (2), Vault (3), Check (4), Logs (5)
-    assert len(at.tabs) == 6
+    # 5 Tabs (Check-Tab komplett entfernt): Sequencing (0), AI (1), Tools (2), Vault (3), Logs (4)
+    assert len(at.tabs) == 5
     ai_tc = at.get("tab_container")[0]
     assert ai_tc.proto.tab_container.id == ""
     assert "ai_brain_tabs" in ai_tc.proto.id
@@ -110,7 +117,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert any("5000/5000/Mo" in str(val) for val in tools_df["Kontingent / Kosten"])
     assert any(b.key == "ai_tool_probe_btn" and b.label == "🧪 Testen" for b in at.tabs[2].button)
 
-    for non_vault_idx in (0, 1, 2, 4, 5):
+    for non_vault_idx in (0, 1, 2, 4):
         assert not any("Missing Key" in b.label for b in at.tabs[non_vault_idx].button)
 
     # Free- & Paid-Tier API-Key-Felder im manuellen Modell-Formular (Tab 1) vorbereitet
@@ -134,16 +141,9 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     vault_texts = [s.value for s in at.tabs[3].subheader] + [c.value for c in at.tabs[3].caption] + [m.value for m in at.tabs[3].markdown]
     assert not any(name in txt for txt in vault_texts for name in ("News-Bot", "Research-Bot", "Alert-Bot", "alle 3 Apps"))
 
-    # Tab 4 (Check) & Tab 5 (Logs): generische Info-Texte ohne feste 3-App-Namen
-    assert any("Letzter Benchmark-Testlauf" in s.value for s in at.tabs[4].subheader)
-    assert len(at.tabs[4].code) == 0
-    assert any(c.label.startswith("💳 Kostenpflichtige Modelle/Tools") and c.value is False for c in at.tabs[4].checkbox)
-    maps_sel = next(s for s in at.tabs[4].selectbox if s.label == "🗺️ Google Maps Grounding")
-    assert maps_sel.value == "Auto (Geo-Smart)"
-    assert any(b.label == "♻️ Standardkatalog zurücksetzen" for b in at.tabs[4].button)
-    assert any("Snapshot importieren" in b.label for b in at.tabs[4].button)
-    logs_texts = [c.value for c in at.tabs[5].caption] + [i.value for i in at.tabs[5].info]
-    assert not any(name in txt for txt in logs_texts for name in ("News-Bot", "Research-Bot", "Alert-Bot"))
+    # Tab 4 (Logs): generische Info-Texte ohne Check-Tab-Verweis und ohne feste 3-App-Namen
+    logs_texts = [c.value for c in at.tabs[4].caption] + [i.value for i in at.tabs[4].info]
+    assert not any(name in txt for txt in logs_texts for name in ("News-Bot", "Research-Bot", "Alert-Bot", "🧪 Check"))
 
     # Read-Only Nutzer sieht deaktivierte Buttons
     def _app_ro() -> None:
@@ -175,12 +175,25 @@ def test_ai_brain_unified_pipeline_button_runs_overlay_outside_columns(tmp_path:
         healthy_tools_count=10,
         healthy_models_count=3,
     )
+    fake_basic = BasicCheckReport(
+        checked_at="2026-11-19T10:00:04+00:00",
+        include_paid=False,
+        items=[
+            BasicCheckItem(check_id="free_search", label="Search (Free · Fast)", scope="free", passed=True),
+            BasicCheckItem(check_id="free_ask", label="Ask E2E (Free · Standard)", scope="free", passed=True),
+        ],
+        passed_count=2,
+        failed_count=0,
+        skipped_count=0,
+        total_cost_usd=0.0,
+    )
     brain.run_full_pipeline = MagicMock(  # type: ignore[method-assign]
         return_value=PipelineSummary(
-            executed_steps=("discover", "benchmark", "unblock", "prune"),
+            executed_steps=("discover", "benchmark", "unblock", "prune", "basic_check"),
             discovery=DiscoverySummary(added_models=["m1"], checked_sources=["builtins"]),
             benchmark=fake_bench,
             unblock=UnblockSummary(checked_blocked=["ddg"], unblocked_ids=["ddg"]),
+            basic_check=fake_basic,
         )
     )
 
@@ -218,9 +231,11 @@ def test_ai_brain_unified_pipeline_button_runs_overlay_outside_columns(tmp_path:
         render_ai_view(settings, role=AuthRole.ADMIN)
 
     brain.run_full_pipeline.assert_called_once()
+    assert brain.run_full_pipeline.call_args.kwargs["run_basic_check"] is True
     assert spinner_depths == [0]
     assert session_state["ai_brain_feedback"]["level"] == "success"
     assert "run999" in session_state["ai_brain_feedback"]["message"]
+    assert "Basic Check (Free): 2/2 OK" in session_state["ai_brain_feedback"]["message"]
 
 
 def test_ai_brain_sequences_auto_managed_with_expandable_overflow_details(
@@ -404,20 +419,20 @@ def test_ai_ui_cache_prevents_redundant_loads_and_invalidates_on_write(tmp_path:
     brain.close()
 
 
-def test_ai_view_benchmark_report_in_check_tab_and_quota_reset_in_tools_tab(
+def test_ai_view_basic_check_caption_and_quota_reset_in_tools_tab(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from ai_brain.models import BenchmarkEntry, BenchmarkReport, ProbeStatus
     from ai_brain.quotas import record_quota_usage
     from streamlit.testing.v1 import AppTest
 
-    db_file = tmp_path / "bench_check_tab.db"
+    db_file = tmp_path / "bench_basic_check.db"
     monkeypatch.setenv("BRAIN_SQLITE_PATH", str(db_file))
     repo = create_brain_repository(sqlite_path=db_file)
     record_quota_usage(repo, tool_counts={"gemini_google_maps": 25})
     repo.save_benchmark_run(
         BenchmarkReport(
-            run_id="bench_tab5_run",
+            run_id="bench_kpi_run",
             started_at="2026-11-18T10:00:00+00:00",
             finished_at="2026-11-18T10:00:05+00:00",
             test_query="Python AI",
@@ -435,7 +450,21 @@ def test_ai_view_benchmark_report_in_check_tab_and_quota_reset_in_tools_tab(
                 )
             ],
             healthy_tools_count=1,
-            healthy_models_count=0,
+            healthy_models_count=2,
+        )
+    )
+    repo.save_basic_check_report(
+        BasicCheckReport(
+            checked_at="2026-11-18T10:00:08+00:00",
+            include_paid=True,
+            items=[
+                BasicCheckItem(check_id="free_search", label="Search (Free · Fast)", scope="free", passed=True),
+                BasicCheckItem(check_id="paid_ask", label="Ask E2E (Paid · Standard)", scope="paid", passed=True, estimated_cost_usd=0.0012),
+            ],
+            passed_count=2,
+            failed_count=0,
+            skipped_count=0,
+            total_cost_usd=0.0012,
         )
     )
     repo.close()
@@ -451,11 +480,11 @@ def test_ai_view_benchmark_report_in_check_tab_and_quota_reset_in_tools_tab(
 
     at = AppTest.from_function(_app).run()
     assert not at.exception
+    assert len(at.tabs) == 5
 
-    # Check-Tab (tabs[4]) zeigt letzten Benchmark-Report
-    assert any("bench_tab5_run" in c.value for c in at.tabs[4].caption)
-    bench_df = at.tabs[4].dataframe[0].value
-    assert "yahoo_search" in list(bench_df["ID"])
+    # KPI-Leiste & Status-Caption zeigen Benchmark-Stand + automatischen Basic-Check
+    assert any(m.label == "Letzter Testlauf" and m.value == "1T / 2M OK" for m in at.metric)
+    assert any("Basic-Check: 🟢 2/2 Free+Paid OK" in c.value for c in at.caption)
 
     # Tools-Tab (tabs[2]) zeigt Kontingent & Reset-Button
     tools_df_before = at.tabs[2].dataframe[0].value
@@ -618,7 +647,7 @@ def test_ai_logs_tab_renders_paid_usage_90d_retention_and_no_clear_button(
     at = AppTest.from_function(_app).run()
     assert not at.exception
 
-    logs_tab = at.tabs[5]
+    logs_tab = at.tabs[4]
     assert any("AI-Brain Zugriffs-Logs" in s.value for s in logs_tab.subheader)
     assert any("90 Tage" in c.value for c in logs_tab.caption)
     log_metrics = {m.label: m.value for m in logs_tab.metric}
@@ -639,12 +668,12 @@ def test_ai_logs_tab_renders_paid_usage_90d_retention_and_no_clear_button(
     assert any(b.key == "ai_logs_refresh_btn" for b in logs_tab.button)
 
 
-def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
+def test_ai_view_v024_models_filter_single_probe_and_paid_sequences(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from types import SimpleNamespace
 
-    from ai_brain import BrainGenerationResult, BrainTier, ProbeStatus
+    from ai_brain import ProbeStatus
     from src.ui.styles import _STATIC_CSS
     from streamlit.testing.v1 import AppTest
 
@@ -662,25 +691,6 @@ def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
             self.models = SimpleNamespace(list=lambda: [])
 
     monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _FakeUiGenAI)
-    monkeypatch.setattr(
-        "ai_brain.brain.AIWebsearchBrain.compare_free_vs_paid",
-        lambda self, query, **_kw: (
-            BrainGenerationResult(
-                text=f"Free-Antwort zu {query}",
-                tier=BrainTier.STANDARD,
-                model_used="gemini-4-hydrogen",
-                latency_ms=420,
-                thinking_level="medium",
-            ),
-            BrainGenerationResult(
-                text=f"Paid-Frontier-Antwort zu {query}",
-                tier=BrainTier.STANDARD,
-                model_used="gemini-4-neon",
-                latency_ms=890,
-                thinking_level="high",
-            ),
-        ),
-    )
 
     def _app() -> None:
         import os
@@ -693,8 +703,9 @@ def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
 
     at = AppTest.from_function(_app).run()
     assert not at.exception
+    assert len(at.tabs) == 5
 
-    # 1. Sequencing-Tab zeigt Free-vs-Paid-Vergleichskarten inkl. Kosten-Badge & aufklappbarem +N-Details (ohne manuellen Editor)
+    # 1. Sequencing-Tab zeigt Free-vs-Paid-Karten inkl. Kosten-Badge & aufklappbarem +N-Details (ohne manuellen Editor)
     seq_markdowns = "\n".join(m.value for m in at.tabs[0].markdown)
     assert "ai-seq-grid" in seq_markdowns
     assert "ai-seq-box--paid" in seq_markdowns
@@ -729,19 +740,7 @@ def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
     assert carbon is not None and carbon.last_status == ProbeStatus.OK
     reopened.close()
 
-    # 3. Check-Tab unterstützt Free-vs-Paid Compare-Modus ohne Fehler
-    check_tab = at.tabs[4]
-    query_in = check_tab.text_input[0]
-    mode_sel = check_tab.selectbox[1]
-    query_in.set_value("KI Trends 2026")
-    mode_sel.set_value("compare (🆓 Free vs 💳 Paid Vergleich)")
-    at = check_tab.button[0].click().run()
-    assert not at.exception
-    check_mds = "\n".join(m.value for m in at.tabs[4].markdown)
-    assert "Free-Antwort zu KI Trends 2026" in check_mds
-    assert "Paid-Frontier-Antwort zu KI Trends 2026" in check_mds
-
-    # 4. Mobile-First & kompakte nicht-abschneidende KPI-CSS-Selektoren sind verankert
+    # 3. Mobile-First, Streamlit-Header-Clearance & kompakte nicht-abschneidende KPI-CSS-Selektoren sind verankert
     for css_hook in (
         "ai_opt_steps_row",
         "ai_logs_kpi_row",
@@ -751,5 +750,9 @@ def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
         ".ai-seq-grid",
         "details.ai-seq-more",
         "text-overflow: clip",
+        "stMainBlockContainer",
+        "calc(3.75rem + 0.9rem)",
+        "safe-area-inset-top",
+        ".st-key-auth_login_gate",
     ):
         assert css_hook in _STATIC_CSS

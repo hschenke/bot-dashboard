@@ -362,6 +362,42 @@ class BenchmarkReport(BaseModel):
     healthy_models_count: int = 0
 
 
+class BasicCheckItem(BaseModel):
+    """Einzelergebnis eines automatischen Funktions-Basis-Checks nach `Sync & Optimize`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    check_id: str
+    label: str
+    scope: str = "free"  # "core" | "free" | "paid"
+    tier: str = ""
+    passed: bool = False
+    skipped: bool = False
+    latency_ms: int = 0
+    model_used: str = ""
+    tools_used: list[str] = Field(default_factory=list)
+    estimated_cost_usd: float = 0.0
+    details: str = ""
+
+
+class BasicCheckReport(BaseModel):
+    """Konsolidiertes Ergebnis des automatischen Basic-Checks aller Brain-Funktionen."""
+
+    model_config = ConfigDict(frozen=True)
+
+    checked_at: str
+    include_paid: bool = False
+    items: list[BasicCheckItem] = Field(default_factory=list)
+    passed_count: int = 0
+    failed_count: int = 0
+    skipped_count: int = 0
+    total_cost_usd: float = 0.0
+
+    @property
+    def all_passed(self) -> bool:
+        return self.failed_count == 0
+
+
 class BrainCitation(BaseModel):
     """Normalisierter Web- oder Wissenstreffer aus einem Brain-Tool."""
 

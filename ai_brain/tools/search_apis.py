@@ -21,6 +21,16 @@ def _raise_api_error(provider: str, status: int, body: bytes) -> None:
     raise BrainProviderError(f"{provider} HTTP {status}: {snippet}")
 
 
+def _parse_api_json(provider: str, body: bytes) -> dict[str, object]:
+    try:
+        parsed = json.loads(body.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise BrainProviderError(f"{provider} lieferte ungültiges JSON.") from exc
+    if not isinstance(parsed, dict):
+        raise BrainProviderError(f"{provider} lieferte unerwartetes JSON-Format.")
+    return parsed
+
+
 def search_brave(
     query: str,
     secrets: BrainSecrets,
@@ -46,9 +56,12 @@ def search_brave(
     )
     if status != 200:
         _raise_api_error("Brave Search", status, body)
-    payload = json.loads(body.decode("utf-8", errors="replace"))
+    payload = _parse_api_json("Brave Search", body)
+    web_obj = payload.get("web") if isinstance(payload.get("web"), dict) else {}
     results: list[BrainCitation] = []
-    for item in payload.get("web", {}).get("results", []):
+    for item in web_obj.get("results", []):
+        if not isinstance(item, dict):
+            continue
         safe = sanitize_display_url(str(item.get("url") or ""))
         title = str(item.get("title") or "").strip()[:180]
         if safe != "#" and title:
@@ -90,9 +103,12 @@ def search_tavily(
     )
     if status != 200:
         _raise_api_error("Tavily", status, body)
-    payload = json.loads(body.decode("utf-8", errors="replace"))
+    payload = _parse_api_json("Tavily", body)
+    raw_items = payload.get("results") if isinstance(payload.get("results"), list) else []
     results: list[BrainCitation] = []
-    for item in payload.get("results", []):
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
         safe = sanitize_display_url(str(item.get("url") or ""))
         title = str(item.get("title") or "").strip()[:180]
         if safe != "#" and title:
@@ -136,9 +152,12 @@ def search_serper(
     )
     if status != 200:
         _raise_api_error("Serper", status, body)
-    payload = json.loads(body.decode("utf-8", errors="replace"))
+    payload = _parse_api_json("Serper", body)
+    raw_organic = payload.get("organic") if isinstance(payload.get("organic"), list) else []
     results: list[BrainCitation] = []
-    for item in payload.get("organic", []):
+    for item in raw_organic:
+        if not isinstance(item, dict):
+            continue
         safe = sanitize_display_url(str(item.get("link") or item.get("url") or ""))
         title = str(item.get("title") or "").strip()[:180]
         if safe != "#" and title:
@@ -185,7 +204,7 @@ def search_firecrawl(
     )
     if status not in {200, 201}:
         _raise_api_error("Firecrawl Search", status, body)
-    payload = json.loads(body.decode("utf-8", errors="replace"))
+    payload = _parse_api_json("Firecrawl Search", body)
     if payload.get("success") is False:
         raise BrainProviderError(f"Firecrawl Search Fehler: {payload.get('error') or 'unbekannt'}")
     raw_data = payload.get("data")

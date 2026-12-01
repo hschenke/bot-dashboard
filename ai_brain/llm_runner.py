@@ -93,6 +93,28 @@ def strip_json_fences(raw_text: str) -> str:
     return _JSON_FENCE_RE.sub("", (raw_text or "").strip()).strip()
 
 
+def extract_json_object(raw_text: str) -> str:
+    """Extrahiert valides JSON aus Fences oder leichtem Fließtext für robustes Structured Output."""
+    cleaned = strip_json_fences(raw_text)
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("{", "[")):
+        try:
+            json.loads(cleaned)
+            return cleaned
+        except json.JSONDecodeError:
+            pass
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch in "{[":
+            try:
+                _, end = decoder.raw_decode(cleaned, idx)
+                return cleaned[idx:end]
+            except json.JSONDecodeError:
+                continue
+    return cleaned
+
+
 def extract_interaction_text(interaction: Any) -> str:
     """Liest `output_text` oder verkettet Text-Blöcke aus Gemini `model_output`-Steps."""
     direct = str(getattr(interaction, "output_text", "") or "").strip()
@@ -171,6 +193,16 @@ def record_llm_usage(
 
 def record_tool_usage_cost(cost_usd: float) -> None:
     """Addiert geschätzte Paid-Tool-Kosten (z. B. überzogenes Kontingent) zum Thread-Akkumulator."""
+    if cost_usd > 0.0:
+        _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + float(cost_usd)
+
+
+def merge_accumulated_usage(in_tokens: int, out_tokens: int, cost_usd: float) -> None:
+    """Führt Token- & Kosten-Deltas aus parallelen Worker-Threads verlustfrei im Aufrufer-Thread zusammen."""
+    if in_tokens > 0:
+        _USAGE_LOCAL.in_tokens = int(getattr(_USAGE_LOCAL, "in_tokens", 0)) + int(in_tokens)
+    if out_tokens > 0:
+        _USAGE_LOCAL.out_tokens = int(getattr(_USAGE_LOCAL, "out_tokens", 0)) + int(out_tokens)
     if cost_usd > 0.0:
         _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + float(cost_usd)
 
@@ -398,10 +430,21 @@ class UnifiedLLMRunner:
         if model.provider == ModelProvider.OPENAI_COMPATIBLE:
             if cancel_check is not None:
                 cancel_check()
-            text = self._call_openai_compat(
-                model, prompt, system_instruction, timeout_seconds=timeout_seconds, allow_paid=effective_paid
+
+            def _invoke_oai() -> tuple[str, list[BrainCitation]]:
+                return (
+                    self._call_openai_compat(
+                        model, prompt, system_instruction, timeout_seconds=timeout_seconds, allow_paid=effective_paid
+                    ),
+                    [],
+                )
+
+            return self._run_with_transient_retry(
+                _invoke_oai,
+                paid=effective_paid,
+                cancel_check=cancel_check,
+                max_attempts=max(1, int(max_attempts)),
             )
-            return text, []
         self._limiter_for(paid=effective_paid).acquire(cancel_check)
         if model.provider == ModelProvider.GEMINI_DEEP_AGENT or model.is_deep_agent:
             return self._call_gemini_deep_agent(
@@ -472,10 +515,21 @@ class UnifiedLLMRunner:
         if model.provider == ModelProvider.OPENAI_COMPATIBLE:
             schema_hint = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
             sys_txt = f"{system_instruction}\nGib ausschließlich valides JSON gemäß Schema zurück:\n{schema_hint}".strip()
-            raw = self._call_openai_compat(
-                model, prompt, sys_txt, timeout_seconds=timeout_seconds, json_mode=True, allow_paid=effective_paid
-            )
-            return schema_cls.model_validate_json(strip_json_fences(raw))
+
+            def _invoke_oai_struct() -> ModelT:
+                try:
+                    raw = self._call_openai_compat(
+                        model, prompt, sys_txt, timeout_seconds=timeout_seconds, json_mode=True, allow_paid=effective_paid
+                    )
+                except BrainProviderError as exc:
+                    if "http 400" not in str(exc).lower():
+                        raise
+                    raw = self._call_openai_compat(
+                        model, prompt, sys_txt, timeout_seconds=timeout_seconds, json_mode=False, allow_paid=effective_paid
+                    )
+                return schema_cls.model_validate_json(extract_json_object(raw))
+
+            return self._run_with_transient_retry(_invoke_oai_struct, paid=effective_paid)
         self._limiter_for(paid=effective_paid).acquire()
 
         client = self._get_genai_client(timeout_seconds=timeout_seconds, model=model, allow_paid=effective_paid)
@@ -498,7 +552,7 @@ class UnifiedLLMRunner:
             fail_reason = _describe_failed_interaction(interaction)
             if fail_reason:
                 raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
-            raw_json = strip_json_fences(extract_interaction_text(interaction))
+            raw_json = extract_json_object(extract_interaction_text(interaction))
             if not raw_json:
                 raise BrainProviderError(f"Leere JSON-Antwort von '{model.model_id}'.")
             in_tok, out_tok = extract_interaction_token_usage(
@@ -579,9 +633,12 @@ class UnifiedLLMRunner:
             raise BrainProviderError("HTTP 429 Rate-Limit bei OpenAI-Compat-Endpunkt.")
         if status != 200:
             raise BrainProviderError(f"OpenAI-Compat HTTP {status} für '{model.model_id}'.")
-        payload = json.loads(raw.decode("utf-8", errors="replace"))
-        choices = payload.get("choices") or []
-        content = str(choices[0].get("message", {}).get("content") or "").strip() if choices else ""
+        try:
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            raise BrainProviderError(f"Ungültiges JSON von '{model.model_id}'.") from exc
+        choices = payload.get("choices") if isinstance(payload, dict) else None
+        content = str(choices[0].get("message", {}).get("content") or "").strip() if isinstance(choices, list) and choices else ""
         if not content:
             raise BrainProviderError(f"Leere Antwort von '{model.model_id}'.")
         usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
