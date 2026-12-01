@@ -203,8 +203,9 @@ def _score_model_for_tier(
     small = is_small_capacity_model(model)
 
     if allow_paid:
-        # Im 0%-Standard-Benchmark geschonte Paid-Modelle oder noch nicht getestete Builtins nicht gegenüber OK verdrängen
-        status_rank = 2 if model.last_status in {ProbeStatus.OK, ProbeStatus.UNTESTED} else 0
+        # Im 0%-Standard-Benchmark geschonte Paid-Modelle oder Free-Tier-429-Modelle (Paid nutzt eigenen Key/Quota!) nicht verdrängen
+        free_quota_only = model.is_free and model.last_status == ProbeStatus.QUOTA_LIMITED
+        status_rank = 2 if (model.last_status in {ProbeStatus.OK, ProbeStatus.UNTESTED} or free_quota_only) else 0
 
         if tier == BrainTier.FAST:
             tier_bucket = 0 if small else (1 if is_deliberate_reasoning_model(model) else 2)
@@ -238,7 +239,11 @@ def _rank_models_for_tier(
     enabled = [m for m in models if m.enabled]
     if not allow_paid:
         enabled = [m for m in enabled if evaluate_model_quota(m, usage_state).is_free_available]
-    usable = [m for m in enabled if _is_usable_status(m.last_status)]
+    usable = [
+        m
+        for m in enabled
+        if _is_usable_status(m.last_status) or (allow_paid and m.is_free and m.last_status == ProbeStatus.QUOTA_LIMITED)
+    ]
     if not usable:
         usable = [m for m in enabled if m.last_status != ProbeStatus.AUTH_MISSING]
 

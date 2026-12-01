@@ -412,6 +412,9 @@ class BrainGenerationResult(BaseModel):
     pages_fetched: int = 0
     latency_ms: int = 0
     thinking_level: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
     warnings: list[str] = Field(default_factory=list)
     used_heuristic_fallback: bool = False
 
@@ -444,7 +447,7 @@ class SecretStatusEntry(BaseModel):
 
 
 class BrainAccessLogEntry(BaseModel):
-    """Protokolleintrag eines AI-Brain-Zugriffs (Wann, Wer, Wo, Wie, Budget & Erfolg)."""
+    """Protokolleintrag eines AI-Brain-Zugriffs (Wann, Wer, Wo, Wie, Budget, Verbrauch & Erfolg)."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -460,6 +463,9 @@ class BrainAccessLogEntry(BaseModel):
     model_used: str = ""
     tools_used: list[str] = Field(default_factory=list)
     result_count: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
     summary: str = ""
 
 

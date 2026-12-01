@@ -13,7 +13,13 @@ from pydantic import BaseModel, Field
 
 from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus
 from ai_brain.exceptions import BrainProviderError, BrainSSRFError
-from ai_brain.llm_runner import UnifiedLLMRunner, is_quota_error, pop_last_grounding_counts
+from ai_brain.llm_runner import (
+    UnifiedLLMRunner,
+    is_quota_error,
+    peek_accumulated_usage,
+    pop_last_grounding_counts,
+    record_tool_usage_cost,
+)
 from ai_brain.models import (
     AIModelSpec,
     BrainCitation,
@@ -351,6 +357,8 @@ def execute_tiered_search(
                 continue
             if delta > 0:
                 usage_deltas[tool.id] = usage_deltas.get(tool.id, 0) + delta
+            if allow_paid and tool.paid_cost_per_1k > 0 and not evaluate_tool_quota(tool, usage_state).is_free_available:
+                record_tool_usage_cost((tool.paid_cost_per_1k * max(1, delta)) / 1000.0)
             if hits:
                 upd = _build_passive_tool_update(tool, ok=True, latency_ms=call_ms, result_count=len(hits))
                 if upd is not None:
@@ -402,6 +410,8 @@ def execute_tiered_fetch_page(
             call_ms = int((time.monotonic() - t_call) * 1000)
             if tool.free_quota_limit > 0:
                 record_quota_usage(repo, tool_counts={tool.id: 1})
+            if allow_paid and tool.paid_cost_per_1k > 0 and not evaluate_tool_quota(tool, usage_state).is_free_available:
+                record_tool_usage_cost(tool.paid_cost_per_1k / 1000.0)
             upd = _build_passive_tool_update(
                 tool, ok=True, latency_ms=call_ms, result_count=1, text_chars=len(page.text_content)
             )
@@ -523,6 +533,7 @@ def execute_tiered_text(
             )
             if model.free_quota_limit > 0:
                 record_quota_usage(repo, model_counts={model.id: 1})
+            in_tok, out_tok, est_cost = peek_accumulated_usage()
             return BrainGenerationResult(
                 text=text,
                 tier=tier,
@@ -530,6 +541,9 @@ def execute_tiered_text(
                 citations=citations,
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 thinking_level=thinking,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost if allow_paid else 0.0,
                 warnings=warnings,
             )
         except Exception as exc:
@@ -803,6 +817,14 @@ def execute_tiered_ask(
                 g_used = int(g_counts.get("google_search", 0))
                 if g_used > 0:
                     record_quota_usage(repo, tool_counts={"gemini_google_search": g_used})
+                    gs_spec = repo.get_tool("gemini_google_search")
+                    if (
+                        allow_paid
+                        and gs_spec is not None
+                        and gs_spec.paid_cost_per_1k > 0
+                        and not evaluate_tool_quota(gs_spec, usage_state).is_free_available
+                    ):
+                        record_tool_usage_cost((gs_spec.paid_cost_per_1k * g_used) / 1000.0)
                 if "gemini_google_search" not in tools_executed:
                     tools_executed.append("gemini_google_search")
 
@@ -814,6 +836,7 @@ def execute_tiered_ask(
                 if ec.url not in seen:
                     all_cites.append(ec)
                     seen.add(ec.url)
+            in_tok, out_tok, est_cost = peek_accumulated_usage()
             return BrainGenerationResult(
                 text=text,
                 tier=tier,
@@ -823,6 +846,9 @@ def execute_tiered_ask(
                 pages_fetched=len(pages),
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 thinking_level=thinking,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost if allow_paid else 0.0,
                 warnings=warnings,
             )
         except Exception as exc:

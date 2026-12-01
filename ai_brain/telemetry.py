@@ -123,11 +123,15 @@ def build_access_log_entry(
     model_used: str = "",
     tools_used: list[str] | tuple[str, ...] = (),
     result_count: int = 0,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    estimated_cost_usd: float = 0.0,
     summary: str = "",
 ) -> BrainAccessLogEntry:
-    """Erstellt einen normalisierten, unveränderlichen Zugriffs-Log-Eintrag."""
+    """Erstellt einen normalisierten, unveränderlichen Zugriffs-Log-Eintrag inkl. Token- & Kostenverbrauch."""
     now_iso = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     clean_tools = [str(t).strip() for t in tools_used if str(t).strip()][:8]
+    safe_cost = round(max(0.0, float(estimated_cost_usd)), 6) if allow_paid else 0.0
     return BrainAccessLogEntry(
         id=f"{int(datetime.datetime.now(datetime.UTC).timestamp() * 1000)}_{uuid.uuid4().hex[:8]}",
         created_at=now_iso,
@@ -141,5 +145,8 @@ def build_access_log_entry(
         model_used=model_used[:80],
         tools_used=clean_tools,
         result_count=max(0, int(result_count)),
+        input_tokens=max(0, int(input_tokens)),
+        output_tokens=max(0, int(output_tokens)),
+        estimated_cost_usd=safe_cost,
         summary=sanitize_log_summary(summary),
     )

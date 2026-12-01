@@ -27,7 +27,8 @@ from ai_brain.security import validate_identifier
 
 _INITIALIZED_BACKENDS: set[str] = set()
 _INITIALIZED_LOCK = threading.Lock()
-MAX_ACCESS_LOG_ENTRIES: int = 500
+ACCESS_LOG_RETENTION_DAYS: int = 90
+MAX_ACCESS_LOG_ENTRIES: int = 5000
 APP_POLICIES_META_KEY: str = "app_policies"
 
 
@@ -112,6 +113,9 @@ _SCHEMA_SQL: tuple[str, ...] = (
         model_used TEXT NOT NULL DEFAULT '',
         tools_used TEXT NOT NULL DEFAULT '',
         result_count INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
         summary TEXT NOT NULL DEFAULT ''
     )
     """,
@@ -119,6 +123,12 @@ _SCHEMA_SQL: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_brain_access_logs_created_at
     ON brain_access_logs (created_at DESC)
     """,
+)
+
+_ACCESS_LOG_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("estimated_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
 )
 
 
@@ -138,6 +148,9 @@ def _row_to_access_log(row: dict[str, Any]) -> BrainAccessLogEntry:
         model_used=str(row.get("model_used") or ""),
         tools_used=tools,
         result_count=int(row.get("result_count") or 0),
+        input_tokens=int(row.get("input_tokens") or 0),
+        output_tokens=int(row.get("output_tokens") or 0),
+        estimated_cost_usd=round(float(row.get("estimated_cost_usd") or 0.0), 6),
         summary=str(row.get("summary") or ""),
     )
 
@@ -196,6 +209,18 @@ class BrainRepository:
 
     def _init_schema(self) -> None:
         self._executor.execute_batch([(sql, ()) for sql in _SCHEMA_SQL])
+        self._ensure_access_logs_columns()
+
+    def _ensure_access_logs_columns(self) -> None:
+        """Ergänzt neue Token-/Kosten-Spalten auf bestehenden SQLite-/Turso-DBs ohne Datenverlust."""
+        for col_name, col_def in _ACCESS_LOG_EXTRA_COLUMNS:
+            try:
+                self._executor.execute(f"ALTER TABLE brain_access_logs ADD COLUMN {col_name} {col_def}")
+            except BrainStorageError as exc:
+                msg = str(exc).lower()
+                if "duplicate column" in msg or "already exists" in msg:
+                    continue
+                raise
 
     def get_meta(self, key: str, default: str = "") -> str:
         res = self._executor.execute("SELECT value FROM brain_meta WHERE key = ?", (key,))
@@ -212,10 +237,11 @@ class BrainRepository:
 
     def ensure_seeded(self) -> None:
         if self.get_meta("seeded_v1") == "1":
-            if self.get_meta("catalog_v2_healed") != "1":
+            if self.get_meta("catalog_v2_healed") != "1" or self.get_meta("catalog_v3_resilient") != "1":
                 self._reconcile_catalog_v2()
             elif self.get_meta("paid_value_v1") != "1":
                 self._refresh_auto_sequences_for_paid_value()
+            self.prune_expired_access_logs()
             return
         now = _utc_now_iso()
         stmts: list[tuple[str, tuple[str, ...]]] = [
@@ -241,6 +267,7 @@ class BrainRepository:
         )
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("seeded_v1", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("catalog_v2_healed", "1")))
+        stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("catalog_v3_resilient", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("paid_value_v1", "1")))
         self._executor.execute_batch(stmts)
 
@@ -312,6 +339,7 @@ class BrainRepository:
         for seq in seqs.values():
             self.upsert_sequence(seq)
         self.set_meta("catalog_v2_healed", "1")
+        self.set_meta("catalog_v3_resilient", "1")
         self.set_meta("paid_value_v1", "1")
 
     def list_excluded_ids(self) -> tuple[set[str], set[str]]:
@@ -678,19 +706,43 @@ class BrainRepository:
         self.set_meta(APP_POLICIES_META_KEY, json.dumps(payload))
         return policy
 
+    @staticmethod
+    def _retention_cutoff_iso(retention_days: int = ACCESS_LOG_RETENTION_DAYS) -> str:
+        safe_days = max(1, int(retention_days))
+        cutoff = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=safe_days)
+        return cutoff.isoformat(timespec="seconds")
+
+    def prune_expired_access_logs(self, *, retention_days: int = ACCESS_LOG_RETENTION_DAYS) -> int:
+        """Entfernt automatisch alle Zugriffs-Logs, die älter als `retention_days` (Standard: 90 Tage) sind."""
+        cutoff_iso = self._retention_cutoff_iso(retention_days)
+        try:
+            res = self._executor.execute("DELETE FROM brain_access_logs WHERE created_at < ?", (cutoff_iso,))
+            return res.affected_rows
+        except BrainStorageError as exc:
+            msg = str(exc).lower()
+            if "no such table" in msg or "no such column" in msg:
+                self._init_schema()
+                return 0
+            raise
+
     def append_access_log(
-        self, entry: BrainAccessLogEntry, *, max_entries: int = MAX_ACCESS_LOG_ENTRIES
+        self,
+        entry: BrainAccessLogEntry,
+        *,
+        max_entries: int = MAX_ACCESS_LOG_ENTRIES,
+        retention_days: int = ACCESS_LOG_RETENTION_DAYS,
     ) -> None:
-        """Speichert einen Zugriffs-Log-Eintrag und begrenzt die Historie atomar auf `max_entries`."""
-        limit = max(20, min(int(max_entries), 2000))
+        """Speichert einen Zugriffs-Log-Eintrag, löscht automatisch Einträge >90 Tage und kappt auf `max_entries`."""
+        limit = max(20, min(int(max_entries), MAX_ACCESS_LOG_ENTRIES))
+        cutoff_iso = self._retention_cutoff_iso(retention_days)
         stmts = [
             (
                 """
                 INSERT INTO brain_access_logs (
                     id, created_at, caller_app, environment, action, tier,
                     budget_mode, status, latency_ms, model_used, tools_used,
-                    result_count, summary
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    result_count, input_tokens, output_tokens, estimated_cost_usd, summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry.id,
@@ -705,8 +757,15 @@ class BrainRepository:
                     entry.model_used,
                     ", ".join(entry.tools_used),
                     entry.result_count,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    entry.estimated_cost_usd,
                     entry.summary,
                 ),
+            ),
+            (
+                "DELETE FROM brain_access_logs WHERE created_at < ?",
+                (cutoff_iso,),
             ),
             (
                 """
@@ -721,7 +780,8 @@ class BrainRepository:
         try:
             self._executor.execute_batch(stmts)
         except BrainStorageError as exc:
-            if "no such table" not in str(exc).lower():
+            msg = str(exc).lower()
+            if "no such table" not in msg and "no such column" not in msg:
                 raise
             self._init_schema()
             self._executor.execute_batch(stmts)
@@ -733,25 +793,28 @@ class BrainRepository:
         caller_app: str = "",
         status: str = "",
     ) -> list[BrainAccessLogEntry]:
-        """Liefert die neuesten Zugriffs-Logs (optional gefiltert nach App oder Status)."""
+        """Liefert die neuesten Zugriffs-Logs innerhalb der 90-Tage-Frist (optional gefiltert)."""
         safe_limit = max(1, min(int(limit), MAX_ACCESS_LOG_ENTRIES))
         clean_caller = caller_app.strip()
         clean_status = status.strip()
+        cutoff_iso = self._retention_cutoff_iso(ACCESS_LOG_RETENTION_DAYS)
         sql = (
             "SELECT id, created_at, caller_app, environment, action, tier, "
-            "budget_mode, status, latency_ms, model_used, tools_used, result_count, summary "
+            "budget_mode, status, latency_ms, model_used, tools_used, result_count, "
+            "input_tokens, output_tokens, estimated_cost_usd, summary "
             "FROM brain_access_logs "
-            "WHERE (? = '' OR caller_app = ?) AND (? = '' OR status = ?) "
+            "WHERE created_at >= ? AND (? = '' OR caller_app = ?) AND (? = '' OR status = ?) "
             "ORDER BY created_at DESC, id DESC LIMIT ?"
         )
-        params = (clean_caller, clean_caller, clean_status, clean_status, safe_limit)
+        params = (cutoff_iso, clean_caller, clean_caller, clean_status, clean_status, safe_limit)
         try:
             res = self._executor.execute(sql, params)
         except BrainStorageError as exc:
-            if "no such table" not in str(exc).lower():
+            msg = str(exc).lower()
+            if "no such table" not in msg and "no such column" not in msg:
                 raise
             self._init_schema()
-            return []
+            res = self._executor.execute(sql, params)
         return [_row_to_access_log(r) for r in res.rows]
 
     def clear_access_logs(self) -> int:
@@ -769,6 +832,7 @@ class BrainRepository:
         """Lädt Modelle, Tools, Sequenzen, Benchmark, Secrets, Kontingente, Flotten-Key & Logs in einem Batch."""
         from ai_brain.access import FLEET_CLIENT_ID
 
+        cutoff_iso = self._retention_cutoff_iso(ACCESS_LOG_RETENTION_DAYS)
         stmts = [
             ("SELECT payload_json FROM brain_models ORDER BY id ASC", ()),
             ("SELECT payload_json FROM brain_tools ORDER BY id ASC", ()),
@@ -779,15 +843,17 @@ class BrainRepository:
             ("SELECT app_id, token_hash, enabled, created_at, last_used_at FROM brain_app_clients WHERE app_id = ?", (FLEET_CLIENT_ID,)),
             (
                 "SELECT id, created_at, caller_app, environment, action, tier, "
-                "budget_mode, status, latency_ms, model_used, tools_used, result_count, summary "
-                "FROM brain_access_logs ORDER BY created_at DESC, id DESC LIMIT 200",
-                (),
+                "budget_mode, status, latency_ms, model_used, tools_used, result_count, "
+                "input_tokens, output_tokens, estimated_cost_usd, summary "
+                "FROM brain_access_logs WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT 500",
+                (cutoff_iso,),
             ),
         ]
         try:
             res_m, res_t, res_s, res_b, res_sec, res_meta, res_fleet, res_logs = self._executor.execute_batch(stmts)
         except BrainStorageError as exc:
-            if "no such table" not in str(exc).lower():
+            msg = str(exc).lower()
+            if "no such table" not in msg and "no such column" not in msg:
                 raise
             if self._cache_key:
                 with _INITIALIZED_LOCK:

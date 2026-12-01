@@ -34,7 +34,7 @@ from ai_brain.execution import (
     execute_tiered_structured,
     execute_tiered_text,
 )
-from ai_brain.llm_runner import UnifiedLLMRunner
+from ai_brain.llm_runner import UnifiedLLMRunner, pop_accumulated_usage, reset_usage_accumulator
 from ai_brain.models import (
     AIModelSpec,
     AppBrainPolicy,
@@ -55,7 +55,7 @@ from ai_brain.optimizer import DEFAULT_TEST_QUERY, DEFAULT_TEST_URL, optimize_ti
 from ai_brain.rate_limiter import LlmRateLimiter, get_global_rate_limiter
 from ai_brain.secrets_vault import encrypt_secret_value, validate_secret_env_name
 from ai_brain.security import validate_safe_external_url
-from ai_brain.storage import BrainRepository, create_brain_repository
+from ai_brain.storage import ACCESS_LOG_RETENTION_DAYS, BrainRepository, create_brain_repository
 from ai_brain.telemetry import (
     build_access_log_entry,
     detect_caller_app,
@@ -89,6 +89,41 @@ _KNOWN_TOOL_SECRET_ORDER: tuple[str, ...] = (
 _DEFAULT_AI_SECRET_NAMES: tuple[str, ...] = tuple(name for name, _ in _DEFAULT_AI_SECRET_SPECS)
 _AI_SECRET_TIERS: dict[str, str] = dict(_DEFAULT_AI_SECRET_SPECS)
 _HTTP_202_RE = re.compile(r"(?:(?:http|status)\s*202\b|\b202\s*\(anti-bot)", re.IGNORECASE)
+_PERMANENT_RETIRE_MARKERS: tuple[str, ...] = (
+    "404",
+    "not_found",
+    "not found",
+    "410",
+    "gone",
+    "deprecated",
+    "decommissioned",
+    "retired",
+    "model unavailable",
+    "does not exist",
+)
+_TRANSIENT_FAILURE_MARKERS: tuple[str, ...] = (
+    "429",
+    "quota",
+    "resource_exhausted",
+    "too_many_requests",
+    "ratelimit",
+    "500",
+    "502",
+    "503",
+    "504",
+    "unavailable",
+    "overloaded",
+    "internal",
+    "timeout",
+    "timed out",
+    "connection",
+    "temporarily",
+    "reset by peer",
+    "leere antwort",
+    "leere json-antwort",
+    "empty",
+    "eof",
+)
 
 
 @dataclass(frozen=True)
@@ -104,10 +139,52 @@ class PipelineSummary:
     warnings: tuple[str, ...] = ()
 
 
-def _should_clean_item(status: ProbeStatus, last_error: str, bad: set[ProbeStatus], include_http_202: bool) -> bool:
-    if status in bad:
+def _is_permanent_retired_error(last_error: str) -> bool:
+    low = (last_error or "").lower()
+    return any(tok in low for tok in _PERMANENT_RETIRE_MARKERS)
+
+
+def _is_transient_failure(last_error: str) -> bool:
+    low = (last_error or "").lower()
+    if _is_permanent_retired_error(low):
+        return False
+    return any(tok in low for tok in _TRANSIENT_FAILURE_MARKERS)
+
+
+def _should_clean_model(model: AIModelSpec, bad: set[ProbeStatus], *, fault_tolerant: bool = True) -> bool:
+    """Entscheidet fehlertolerant, ob ein AI-Modell dauerhaft entfernt werden darf (schützt Builtins & 429/5xx)."""
+    if model.last_status not in bad:
+        return False
+    if not fault_tolerant:
         return True
-    return include_http_202 and status == ProbeStatus.BLOCKED and bool(_HTTP_202_RE.search(last_error or ""))
+    # Temporäre 429-Limits sind KEIN defektes Modell (Recover automatisch / Paid-Key hat eigenes Kontingent)
+    if model.last_status == ProbeStatus.QUOTA_LIMITED:
+        return False
+    # Kern-Builtin-Modelle (Gemini 4/3/Gemma 4) nur bei bestätigter Abschaltung (404/Gone/Deprecated) entfernen
+    if model.source == "builtin":
+        return _is_permanent_retired_error(model.last_error)
+    # Auto-discovered/custom Modelle nicht wegen kurzzeitiger 5xx/Timeout/Leere-Antwort-Spikes löschen
+    return not _is_transient_failure(model.last_error)
+
+
+def _should_clean_tool(
+    tool: ToolSpec,
+    bad: set[ProbeStatus],
+    include_http_202: bool,
+    *,
+    fault_tolerant: bool = True,
+) -> bool:
+    """Entscheidet fehlertolerant, ob ein Tool entfernt werden darf (HTTP-202 & dauerhafte Fehler; schont 429/5xx)."""
+    if include_http_202 and tool.last_status == ProbeStatus.BLOCKED and bool(_HTTP_202_RE.search(tool.last_error or "")):
+        return True
+    if tool.last_status not in bad:
+        return False
+    if not fault_tolerant:
+        return True
+    # Bei temporärem 429 oder kurzzeitigem 5xx/Timeout keine API-/Builtin-Tools unwiderruflich vernichten
+    if tool.last_status == ProbeStatus.QUOTA_LIMITED and tool.requires_api_key:
+        return False
+    return not _is_transient_failure(tool.last_error)
 
 
 def _model_matches_secret_env(model: AIModelSpec, clean_env: str) -> bool:
@@ -415,18 +492,19 @@ class AIWebsearchBrain:
         ),
         *,
         include_http_202: bool = True,
+        fault_tolerant: bool = True,
     ) -> tuple[list[tuple[str, ProbeStatus]], list[tuple[str, ProbeStatus]]]:
-        """Entfernt Modelle & Tools mit `Error`, `Quota 429` oder `HTTP 202` dauerhaft; übrige `Blocked` bleiben erhalten."""
+        """Entfernt fehlertolerant nur dauerhaft defekte/abgeschaltete Einträge & HTTP-202-Blocker (schont Builtins & 429/5xx)."""
         bad = set(statuses)
         removed_models = [
             (m.id, m.last_status)
             for m in self._repo.list_models()
-            if _should_clean_item(m.last_status, m.last_error, bad, include_http_202) and self._repo.delete_model(m.id)
+            if _should_clean_model(m, bad, fault_tolerant=fault_tolerant) and self._repo.delete_model(m.id)
         ]
         removed_tools = [
             (t.id, t.last_status)
             for t in self._repo.list_tools()
-            if _should_clean_item(t.last_status, t.last_error, bad, include_http_202) and self._repo.delete_tool(t.id)
+            if _should_clean_tool(t, bad, include_http_202, fault_tolerant=fault_tolerant) and self._repo.delete_tool(t.id)
         ]
         if removed_models or removed_tools:
             rem_m_ids = [mid for mid, _ in removed_models]
@@ -465,9 +543,12 @@ class AIWebsearchBrain:
         ),
         *,
         include_http_202: bool = True,
+        fault_tolerant: bool = True,
     ) -> tuple[list[str], list[str]]:
-        """Entfernt Modelle & Tools mit `Error`, `Quota 429` oder `HTTP 202` dauerhaft; übrige `Blocked` bleiben erhalten."""
-        rem_m, rem_t = self.cleanup_unhealthy_items_with_status(statuses=statuses, include_http_202=include_http_202)
+        """Entfernt fehlertolerant nur dauerhaft defekte/abgeschaltete Einträge & HTTP-202-Blocker."""
+        rem_m, rem_t = self.cleanup_unhealthy_items_with_status(
+            statuses=statuses, include_http_202=include_http_202, fault_tolerant=fault_tolerant
+        )
         return [mid for mid, _ in rem_m], [tid for tid, _ in rem_t]
 
     def resolve_blocked_tools(
@@ -1009,7 +1090,7 @@ class AIWebsearchBrain:
     def get_latest_benchmark(self) -> BenchmarkReport | None:
         return self._repo.get_latest_benchmark()
 
-    # --- Zugriffs-Logs (Wann, Wer, Wo, Wie, Budget & Erfolg) ---
+    # --- Zugriffs-Logs (Wann, Wer, Wo, Wie, Budget, Verbrauch & Erfolg; auto-90T) ---
     def _record_access(
         self,
         *,
@@ -1021,6 +1102,9 @@ class AIWebsearchBrain:
         model_used: str = "",
         tools_used: list[str] | tuple[str, ...] = (),
         result_count: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        estimated_cost_usd: float = 0.0,
         summary: str = "",
     ) -> None:
         try:
@@ -1035,6 +1119,9 @@ class AIWebsearchBrain:
                 model_used=model_used,
                 tools_used=tools_used,
                 result_count=result_count,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                estimated_cost_usd=estimated_cost_usd,
                 summary=summary,
             )
             self._repo.append_access_log(entry)
@@ -1048,8 +1135,12 @@ class AIWebsearchBrain:
         caller_app: str = "",
         status: str = "",
     ) -> list[BrainAccessLogEntry]:
-        """Liefert die neuesten AI-Brain-Zugriffsprotokolle."""
+        """Liefert die neuesten AI-Brain-Zugriffsprotokolle (innerhalb der 90-Tage-Frist)."""
         return self._repo.list_access_logs(limit=limit, caller_app=caller_app, status=status)
+
+    def prune_expired_access_logs(self, *, retention_days: int = ACCESS_LOG_RETENTION_DAYS) -> int:
+        """Bereinigt Zugriffs-Logs älter als `retention_days` (Standard: 90 Tage)."""
+        return self._repo.prune_expired_access_logs(retention_days=retention_days)
 
     def clear_access_logs(self) -> int:
         """Löscht alle Zugriffs-Logs (nur Dashboard-Admin)."""
@@ -1124,6 +1215,7 @@ class AIWebsearchBrain:
         tier_enum, eff_paid, eff_maps = self._resolve_call_policy(
             tier, allow_paid, for_search=True, use_maps=use_maps
         )
+        reset_usage_accumulator()
         try:
             res = execute_tiered_search(
                 self._repo,
@@ -1140,15 +1232,20 @@ class AIWebsearchBrain:
                 on_action=on_action,
             )
         except Exception as exc:
+            in_tok, out_tok, est_cost = pop_accumulated_usage()
             self._record_access(
                 action="search",
                 status="Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost,
                 summary=f"{query[:60]} · {exc}",
             )
             raise
+        in_tok, out_tok, est_cost = pop_accumulated_usage()
         self._record_access(
             action="search",
             status="Success",
@@ -1157,6 +1254,9 @@ class AIWebsearchBrain:
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             tools_used=res.tools_executed,
             result_count=len(res.citations),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            estimated_cost_usd=est_cost,
             summary=f"{len(res.citations)} Treffer · {query[:90]}",
         )
         return res
@@ -1164,17 +1264,23 @@ class AIWebsearchBrain:
     def fetch_page(self, url: str, *, allow_paid: bool = False) -> BrainFetchedPage:
         started = time.monotonic()
         safe_target = sanitize_url_for_log(url)
+        reset_usage_accumulator()
         try:
             res = execute_tiered_fetch_page(self._repo, self._secrets, url, allow_paid=allow_paid)
         except Exception as exc:
+            in_tok, out_tok, est_cost = pop_accumulated_usage()
             self._record_access(
                 action="fetch_page",
                 status="Failed",
                 allow_paid=allow_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost,
                 summary=f"{safe_target} · {exc}",
             )
             raise
+        in_tok, out_tok, est_cost = pop_accumulated_usage()
         self._record_access(
             action="fetch_page",
             status="Success",
@@ -1182,6 +1288,9 @@ class AIWebsearchBrain:
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             tools_used=[res.extractor_used] if res.extractor_used else [],
             result_count=len(res.text_content),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            estimated_cost_usd=est_cost,
             summary=f"{safe_target} ({len(res.text_content)} Zeichen)",
         )
         return res
@@ -1197,6 +1306,7 @@ class AIWebsearchBrain:
     ) -> BrainGenerationResult:
         started = time.monotonic()
         tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
+        reset_usage_accumulator()
         try:
             res = execute_tiered_text(
                 self._repo,
@@ -1209,15 +1319,20 @@ class AIWebsearchBrain:
                 on_action=on_action,
             )
         except Exception as exc:
+            in_tok, out_tok, est_cost = pop_accumulated_usage()
             self._record_access(
                 action="generate_text",
                 status="Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost,
                 summary=f"Prompt ({len(prompt)} Zeichen) · {exc}",
             )
             raise
+        in_tok, out_tok, est_cost = pop_accumulated_usage()
         self._record_access(
             action="generate_text",
             status="Success",
@@ -1226,6 +1341,9 @@ class AIWebsearchBrain:
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             model_used=res.model_used,
             result_count=len(res.text),
+            input_tokens=res.input_tokens or in_tok,
+            output_tokens=res.output_tokens or out_tok,
+            estimated_cost_usd=res.estimated_cost_usd or est_cost,
             summary=f"Antwort ({len(res.text)} Zeichen)",
         )
         return res
@@ -1242,6 +1360,7 @@ class AIWebsearchBrain:
         started = time.monotonic()
         tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
         schema_name = getattr(schema_cls, "__name__", "Schema")
+        reset_usage_accumulator()
         try:
             obj, model_used = execute_tiered_structured(
                 self._repo,
@@ -1254,15 +1373,20 @@ class AIWebsearchBrain:
                 allow_paid=eff_paid,
             )
         except Exception as exc:
+            in_tok, out_tok, est_cost = pop_accumulated_usage()
             self._record_access(
                 action="generate_structured",
                 status="Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost,
                 summary=f"Schema: {schema_name} · {exc}",
             )
             raise
+        in_tok, out_tok, est_cost = pop_accumulated_usage()
         self._record_access(
             action="generate_structured",
             status="Success",
@@ -1271,6 +1395,9 @@ class AIWebsearchBrain:
             latency_ms=int((time.monotonic() - started) * 1000),
             model_used=model_used,
             result_count=1,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            estimated_cost_usd=est_cost,
             summary=f"Schema: {schema_name}",
         )
         return obj, model_used
@@ -1292,6 +1419,7 @@ class AIWebsearchBrain:
         tier_enum, eff_paid, eff_maps = self._resolve_call_policy(
             tier, allow_paid, for_search=False, use_maps=use_maps
         )
+        reset_usage_accumulator()
         try:
             res = execute_tiered_ask(
                 self._repo,
@@ -1308,15 +1436,20 @@ class AIWebsearchBrain:
                 on_action=on_action,
             )
         except Exception as exc:
+            in_tok, out_tok, est_cost = pop_accumulated_usage()
             self._record_access(
                 action="ask",
                 status="Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost,
                 summary=f"{query[:60]} · {exc}",
             )
             raise
+        in_tok, out_tok, est_cost = pop_accumulated_usage()
         self._record_access(
             action="ask",
             status="Success",
@@ -1326,6 +1459,9 @@ class AIWebsearchBrain:
             model_used=res.model_used,
             tools_used=res.tools_executed,
             result_count=len(res.citations),
+            input_tokens=res.input_tokens or in_tok,
+            output_tokens=res.output_tokens or out_tok,
+            estimated_cost_usd=res.estimated_cost_usd or est_cost,
             summary=f"{len(res.citations)} Quellen · {query[:85]}",
         )
         return res

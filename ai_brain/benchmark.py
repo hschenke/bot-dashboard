@@ -317,7 +317,7 @@ class BrainBenchmarkRunner:
                 timeout_seconds=timeout_seconds,
                 allow_paid=use_paid_key,
                 generation_config=probe_gc,
-                max_attempts=1,
+                max_attempts=2,
             )
             lat = int((time.monotonic() - t0) * 1000)
             return self._record_model_result(model, ProbeStatus.OK, lat, f"Antwort '{text[:30]}' ({lat} ms).", now)

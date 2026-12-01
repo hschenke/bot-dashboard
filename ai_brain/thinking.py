@@ -14,7 +14,7 @@ _LEVELS_NO_MINIMAL: tuple[str, ...] = ("low", "medium", "high")
 _LEVELS_WITH_MINIMAL: tuple[str, ...] = ("minimal", "low", "medium", "high")
 _LEVELS_PRO3: tuple[str, ...] = ("low", "high")
 
-_PROBE_THINKING_HEADROOM_TOKENS = 512
+_PROBE_THINKING_HEADROOM_TOKENS = 1024
 _PROBE_MINIMAL_TOKENS = 64
 
 

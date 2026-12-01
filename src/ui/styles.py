@@ -21,25 +21,41 @@ _STATIC_CSS = """
 div[data-testid="stMetric"] {
     background: rgba(30, 41, 59, 0.65);
     border: 1px solid rgba(148, 163, 184, 0.22);
-    border-radius: 12px;
-    padding: 8px 14px;
-}
-div[data-testid="stMetric"] [data-testid="stMetricValue"] { font-size: 1.45rem !important; }
-
-/* Kompakte KPI-Kacheln (AI-Brain) */
-.st-key-ai_kpi_row div[data-testid="stMetric"] {
-    padding: 5px 10px !important;
     border-radius: 9px !important;
+    padding: 6px 10px !important;
     min-height: 0 !important;
 }
-.st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
-    font-size: 0.74rem !important;
+div[data-testid="stMetric"] [data-testid="stMetricLabel"],
+div[data-testid="stMetric"] [data-testid="stMetricLabel"] > div,
+div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
+    font-size: 0.72rem !important;
     line-height: 1.15 !important;
-    white-space: nowrap !important;
+    white-space: normal !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    min-height: 0 !important;
 }
-.st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] {
-    font-size: 1.08rem !important;
-    line-height: 1.2 !important;
+div[data-testid="stMetric"] [data-testid="stMetricValue"],
+div[data-testid="stMetric"] [data-testid="stMetricValue"] > div,
+div[data-testid="stMetric"] [data-testid="stMetricValue"] * {
+    font-size: 0.98rem !important;
+    line-height: 1.22 !important;
+    white-space: normal !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    overflow-wrap: anywhere !important;
+}
+
+/* Extra-kompakte AI-Brain KPI-Leiste */
+.st-key-ai_kpi_row div[data-testid="stMetric"],
+.st-key-ai_logs_kpi_row div[data-testid="stMetric"] {
+    padding: 5px 9px !important;
+}
+.st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
+.st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div,
+.st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
+.st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
+    font-size: 0.94rem !important;
 }
 
 /* Dashboard Top-Action-Buttons (Check All & Wake All) */
@@ -355,20 +371,23 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
         flex: 1 1 0 !important;
         flex-basis: 0 !important;
     }
-    .st-key-ai_kpi_row div[data-testid="stMetric"] {
-        padding: 4px 6px !important;
+    .st-key-ai_kpi_row div[data-testid="stMetric"],
+    .st-key-ai_logs_kpi_row div[data-testid="stMetric"] {
+        padding: 4px 7px !important;
         border-radius: 8px !important;
     }
-    .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] {
-        min-height: 0 !important;
-    }
-    .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
+    .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p,
+    .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
         font-size: 0.66rem !important;
-        overflow: hidden !important;
-        text-overflow: ellipsis !important;
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
     }
-    .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] {
-        font-size: 0.94rem !important;
+    .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
+    .st-key-ai_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div,
+    .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
+    .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
+        font-size: 0.88rem !important;
     }
     .st-key-overview_action_row div[data-testid="stButton"] > button {
         min-height: 38px !important;
@@ -560,6 +579,56 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
     font-size: 0.74rem;
     color: #94a3b8;
     line-height: 1.38;
+}
+details.ai-seq-more {
+    display: inline-block;
+    max-width: 100%;
+}
+details.ai-seq-more > summary {
+    list-style: none;
+    cursor: pointer;
+    user-select: none;
+}
+details.ai-seq-more > summary::-webkit-details-marker,
+details.ai-seq-inline > summary::-webkit-details-marker {
+    display: none;
+}
+details.ai-seq-more > summary.ai-seq-pill--more {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.42);
+    color: #bae6fd;
+    font-weight: 600;
+}
+details.ai-seq-more > summary.ai-seq-pill--more:hover {
+    background: rgba(56, 189, 248, 0.24);
+}
+details.ai-seq-more[open] {
+    display: block;
+    width: 100%;
+    margin-top: 0.22rem;
+}
+.ai-seq-more-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.26rem;
+    margin-top: 0.3rem;
+    padding-top: 0.3rem;
+    border-top: 1px dashed rgba(148, 163, 184, 0.26);
+}
+details.ai-seq-inline {
+    display: inline;
+}
+details.ai-seq-inline > summary {
+    display: inline-block;
+    list-style: none;
+    cursor: pointer;
+    color: #7dd3fc;
+    font-weight: 600;
+    margin-left: 0.28rem;
+}
+details.ai-seq-inline[open] > span {
+    display: inline;
+    color: #cbd5e1;
 }
 
 /* Horizontal scrollbare Markdown-Tabellen (z. B. DB-Inspektor) */

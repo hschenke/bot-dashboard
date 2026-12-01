@@ -223,10 +223,12 @@ def test_ai_brain_unified_pipeline_button_runs_overlay_outside_columns(tmp_path:
     assert "run999" in session_state["ai_brain_feedback"]["message"]
 
 
-def test_ai_brain_sequence_editor_saves_sequence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ai_brain_sequences_auto_managed_with_expandable_overflow_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from streamlit.testing.v1 import AppTest
 
-    db_file = tmp_path / "ui_seq_edit.db"
+    db_file = tmp_path / "ui_seq_auto.db"
     monkeypatch.setenv("BRAIN_SQLITE_PATH", str(db_file))
 
     def _app() -> None:
@@ -239,15 +241,18 @@ def test_ai_brain_sequence_editor_saves_sequence(tmp_path: Path, monkeypatch: py
     at = AppTest.from_function(_app).run()
     assert not at.exception
 
-    fast_input = next(t for t in at.tabs[0].text_input if t.label == "Such-Tool-Reihenfolge (kommagetrennt)")
-    fast_input.set_value("wikipedia_api, yahoo_search")
-    seq_submit = next(b for b in at.tabs[0].button if "Sequenz speichern" in b.label)
-    at = seq_submit.click().run()
-    assert not at.exception
+    # Manueller Sequenz-Editor existiert nicht mehr (vollautomatisch durch AI-Brain verwaltet)
+    assert len(at.tabs[0].text_input) == 0
+    assert not any("Sequenz speichern" in b.label for b in at.tabs[0].button)
 
-    reopened = create_dashboard_brain(AppSettings(brain_sqlite_path=str(db_file)))
-    assert reopened.get_sequence("fast").search_tool_sequence == ["wikipedia_api", "yahoo_search"]
-    reopened.close()
+    # Hinter dem aufklappbaren +N-Badge liegen alle weiteren Fallback-Modelle & Such-Tools direkt im HTML-Details-Element
+    seq_html = "\n".join(m.value for m in at.tabs[0].markdown)
+    assert '<details class="ai-seq-more">' in seq_html
+    assert "ai-seq-more-list" in seq_html
+    assert '<details class="ai-seq-inline">' in seq_html
+    assert "#5 " in seq_html
+    assert "gemini-3.6-flash" in seq_html
+    assert "gemini-4-argon" in seq_html
 
 
 def test_ai_vault_tab_secret_dialog_and_three_app_token_management(
@@ -535,19 +540,40 @@ def test_ai_tools_tab_single_tool_probe_button(
     reopened.close()
 
 
-def test_ai_logs_tab_renders_access_entries_and_clears_logs(
+def test_ai_logs_tab_renders_paid_usage_90d_retention_and_no_clear_button(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import datetime
+
     from ai_brain import BrainAccessLogEntry
     from streamlit.testing.v1 import AppTest
 
     db_file = tmp_path / "logs_tab_ui.db"
     monkeypatch.setenv("BRAIN_SQLITE_PATH", str(db_file))
+    now_utc = datetime.datetime.now(datetime.UTC)
+    recent_1 = (now_utc - datetime.timedelta(minutes=5)).isoformat(timespec="seconds")
+    recent_2 = (now_utc - datetime.timedelta(minutes=2)).isoformat(timespec="seconds")
+    expired_95d = (now_utc - datetime.timedelta(days=95)).isoformat(timespec="seconds")
+
     repo = create_brain_repository(sqlite_path=db_file)
+    # 95 Tage alter Eintrag wird beim Schreiben/Laden automatisch entfernt
+    repo.append_access_log(
+        BrainAccessLogEntry(
+            id="log_old_95d",
+            created_at=expired_95d,
+            caller_app="Old-Bot",
+            environment="GitHub Actions",
+            action="search",
+            tier="fast",
+            budget_mode="free",
+            status="Success",
+            latency_ms=100,
+        )
+    )
     repo.append_access_log(
         BrainAccessLogEntry(
             id="log_1",
-            created_at="2026-11-21T13:10:00+00:00",
+            created_at=recent_1,
             caller_app="Alert-Bot",
             environment="GitHub Actions · check_alerts",
             action="search",
@@ -563,15 +589,19 @@ def test_ai_logs_tab_renders_access_entries_and_clears_logs(
     repo.append_access_log(
         BrainAccessLogEntry(
             id="log_2",
-            created_at="2026-11-21T13:12:00+00:00",
-            caller_app="Alert-Bot",
+            created_at=recent_2,
+            caller_app="Research-Bot",
             environment="Streamlit Cloud",
-            action="generate_structured",
-            tier="fast",
-            budget_mode="free",
-            status="Failed",
+            action="ask",
+            tier="deep",
+            budget_mode="paid",
+            status="Success",
             latency_ms=920,
-            summary="Schema: AiMetricExtraction · Timeout",
+            model_used="gemini-4-neon",
+            input_tokens=1200,
+            output_tokens=600,
+            estimated_cost_usd=0.0126,
+            summary="6 Quellen · Deep Analyse",
         )
     )
     repo.close()
@@ -590,22 +620,23 @@ def test_ai_logs_tab_renders_access_entries_and_clears_logs(
 
     logs_tab = at.tabs[5]
     assert any("AI-Brain Zugriffs-Logs" in s.value for s in logs_tab.subheader)
+    assert any("90 Tage" in c.value for c in logs_tab.caption)
     log_metrics = {m.label: m.value for m in logs_tab.metric}
     assert log_metrics["Zugriffe"] == "2"
-    assert log_metrics["Success-Rate"] == "50%"
-    assert log_metrics["Paid-Calls"] == "0"
+    assert log_metrics["Success-Rate"] == "100%"
+    assert "1 · $0.013" in log_metrics["Paid-Calls"]
+    assert log_metrics["Letzter Zugriff"].startswith("Research-Bot · ")
 
     logs_df = logs_tab.dataframe[0].value
-    assert list(logs_df["Wer"]) == ["Alert-Bot", "Alert-Bot"]
-    assert "🟢 Success" in list(logs_df["Status"])
-    assert "🔴 Failed" in list(logs_df["Status"])
-    assert all(val == "🆓 Free" for val in logs_df["Budget"])
+    assert list(logs_df["Wer"]) == ["Research-Bot", "Alert-Bot"]
+    assert "Old-Bot" not in list(logs_df["Wer"])
+    assert "Verbrauch" in list(logs_df.columns)
+    assert "$0.013 · 1.8k Tok" in list(logs_df["Verbrauch"])
+    assert "$0" in list(logs_df["Verbrauch"])
 
-    clear_btn = next(b for b in logs_tab.button if b.key == "ai_logs_clear_btn")
-    at = clear_btn.click().run()
-    assert not at.exception
-    assert len(at.tabs[5].dataframe) == 0
-    assert any("Zugriffs-Logs geleert" in i.value for i in at.info)
+    # Der manuelle Button 'Leeren' ist komplett entfernt (ersetzt durch 90-Tage-Automatismus)
+    assert not any(b.key == "ai_logs_clear_btn" for b in logs_tab.button)
+    assert any(b.key == "ai_logs_refresh_btn" for b in logs_tab.button)
 
 
 def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
@@ -663,14 +694,15 @@ def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
     at = AppTest.from_function(_app).run()
     assert not at.exception
 
-    # 1. Sequencing-Tab zeigt Free-vs-Paid-Vergleichskarten inkl. Kosten-Badge & Paid-Editor
+    # 1. Sequencing-Tab zeigt Free-vs-Paid-Vergleichskarten inkl. Kosten-Badge & aufklappbarem +N-Details (ohne manuellen Editor)
     seq_markdowns = "\n".join(m.value for m in at.tabs[0].markdown)
     assert "ai-seq-grid" in seq_markdowns
     assert "ai-seq-box--paid" in seq_markdowns
     assert "Paid Best-P/L" in seq_markdowns
     assert "~$" in seq_markdowns and "/1M" in seq_markdowns
     assert "gemini-4-neon" in seq_markdowns
-    assert any("Paid Best-P/L" in ti.label for ti in at.tabs[0].text_input)
+    assert '<details class="ai-seq-more">' in seq_markdowns
+    assert len(at.tabs[0].text_input) == 0
 
     # 2. AI-Tab zeigt alle 11 Werkskatalog-Modelle inkl. Power + P/L-Score, Free/Paid-Filter & Einzel-Test-Button
     all_models_df = at.tabs[1].dataframe[0].value
@@ -709,7 +741,7 @@ def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
     assert "Free-Antwort zu KI Trends 2026" in check_mds
     assert "Paid-Frontier-Antwort zu KI Trends 2026" in check_mds
 
-    # 4. Mobile-First CSS-Selektoren sind konsistent verankert
+    # 4. Mobile-First & kompakte nicht-abschneidende KPI-CSS-Selektoren sind verankert
     for css_hook in (
         "ai_opt_steps_row",
         "ai_logs_kpi_row",
@@ -717,5 +749,7 @@ def test_ai_view_v024_models_filter_single_probe_paid_sequences_and_compare(
         "ai_tool_actions",
         "ai_vault_list_",
         ".ai-seq-grid",
+        "details.ai-seq-more",
+        "text-overflow: clip",
     ):
         assert css_hook in _STATIC_CSS

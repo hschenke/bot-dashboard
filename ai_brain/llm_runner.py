@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from ai_brain.enums import ModelProvider
 from ai_brain.exceptions import BrainProviderError
 from ai_brain.models import AIModelSpec, BrainCitation, BrainSecrets
+from ai_brain.pricing import resolve_model_token_costs
 from ai_brain.rate_limiter import LlmRateLimiter, get_global_rate_limiter
 from ai_brain.security import sanitize_display_url
 from ai_brain.thinking import next_fallback_generation_config
@@ -23,6 +24,7 @@ from ai_brain.tools.http_utils import API_HEADERS, safe_http_request
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 _GROUNDING_LOCAL = threading.local()
+_USAGE_LOCAL = threading.local()
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _QUOTA_MARKERS = ("429", "quota", "resource_exhausted", "too_many_requests", "ratelimit")
 _PERMANENT_ERROR_MARKERS = (
@@ -113,6 +115,80 @@ def pop_last_grounding_counts() -> dict[str, int]:
     counts = getattr(_GROUNDING_LOCAL, "counts", None)
     _GROUNDING_LOCAL.counts = {}
     return dict(counts) if isinstance(counts, dict) else {}
+
+
+def _safe_int_attr(obj: Any, *names: str) -> int:
+    for name in names:
+        val = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return 0
+
+
+def extract_interaction_token_usage(
+    interaction: Any,
+    *,
+    fallback_prompt: str = "",
+    fallback_output: str = "",
+) -> tuple[int, int]:
+    """Liest `(input_tokens, output_tokens)` inkl. Thinking-Tokens aus `interaction.usage` (mit Fallback-Schätzung)."""
+    usage = getattr(interaction, "usage", None)
+    in_tok = _safe_int_attr(usage, "total_input_tokens", "input_tokens", "prompt_tokens", "prompt_token_count") if usage is not None else 0
+    out_tok = _safe_int_attr(usage, "total_output_tokens", "output_tokens", "completion_tokens", "candidates_token_count") if usage is not None else 0
+    thought_tok = _safe_int_attr(usage, "total_thought_tokens", "thought_tokens", "reasoning_tokens", "thoughts_token_count") if usage is not None else 0
+    eff_out = out_tok + thought_tok
+    if in_tok <= 0 and fallback_prompt:
+        in_tok = max(1, len(fallback_prompt) // 4)
+    if eff_out <= 0 and fallback_output:
+        eff_out = max(1, len(fallback_output) // 4)
+    return in_tok, eff_out
+
+
+def reset_usage_accumulator() -> None:
+    """Setzt den Thread-lokalen Token- & Kosten-Akkumulator für eine neue Brain-Anfrage zurück."""
+    _USAGE_LOCAL.in_tokens = 0
+    _USAGE_LOCAL.out_tokens = 0
+    _USAGE_LOCAL.cost_usd = 0.0
+
+
+def record_llm_usage(
+    model: AIModelSpec,
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    allow_paid: bool,
+) -> None:
+    """Akkumuliert Token-Verbrauch und geschätzte USD-Kosten für den aktuellen Thread."""
+    in_t = max(0, int(input_tokens))
+    out_t = max(0, int(output_tokens))
+    _USAGE_LOCAL.in_tokens = int(getattr(_USAGE_LOCAL, "in_tokens", 0)) + in_t
+    _USAGE_LOCAL.out_tokens = int(getattr(_USAGE_LOCAL, "out_tokens", 0)) + out_t
+    if allow_paid:
+        in_rate, out_rate = resolve_model_token_costs(model)
+        cost = (in_t * in_rate + out_t * out_rate) / 1_000_000.0
+        _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + max(0.0, cost)
+
+
+def record_tool_usage_cost(cost_usd: float) -> None:
+    """Addiert geschätzte Paid-Tool-Kosten (z. B. überzogenes Kontingent) zum Thread-Akkumulator."""
+    if cost_usd > 0.0:
+        _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + float(cost_usd)
+
+
+def peek_accumulated_usage() -> tuple[int, int, float]:
+    """Liest `(input_tokens, output_tokens, estimated_cost_usd)` ohne Zurücksetzen."""
+    return (
+        int(getattr(_USAGE_LOCAL, "in_tokens", 0)),
+        int(getattr(_USAGE_LOCAL, "out_tokens", 0)),
+        round(float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)), 6),
+    )
+
+
+def pop_accumulated_usage() -> tuple[int, int, float]:
+    """Liest und leert den Thread-lokalen `(input_tokens, output_tokens, estimated_cost_usd)`-Akkumulator."""
+    snap = peek_accumulated_usage()
+    reset_usage_accumulator()
+    return snap
 
 
 def extract_grounding_tool_counts(interaction: Any) -> dict[str, int]:
@@ -351,8 +427,25 @@ class UnifiedLLMRunner:
             if fail_reason:
                 raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
             text = extract_interaction_text(interaction)
+            if not text and isinstance(kwargs.get("generation_config"), dict) and "max_output_tokens" in kwargs["generation_config"]:
+                # Falls Thinking-Tokens das Probe-Budget erschöpft haben: einmalig ohne max_output_tokens wiederholen
+                uncapped_gc = {k: v for k, v in kwargs["generation_config"].items() if k != "max_output_tokens"}
+                retry_kwargs = {k: v for k, v in kwargs.items() if k != "generation_config"}
+                if uncapped_gc:
+                    retry_kwargs["generation_config"] = uncapped_gc
+                interaction = self._create_interaction_with_fallbacks(client, retry_kwargs)
+                fail_reason = _describe_failed_interaction(interaction)
+                if fail_reason:
+                    raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
+                text = extract_interaction_text(interaction)
             if not text:
                 raise BrainProviderError(f"Leere Antwort von Modell '{model.model_id}'.")
+            in_tok, out_tok = extract_interaction_token_usage(
+                interaction,
+                fallback_prompt=f"{system_instruction}\n{prompt}",
+                fallback_output=text,
+            )
+            record_llm_usage(model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=effective_paid)
             _GROUNDING_LOCAL.counts = extract_grounding_tool_counts(interaction)
             return text, extract_citations_from_interaction(interaction)
 
@@ -408,6 +501,12 @@ class UnifiedLLMRunner:
             raw_json = strip_json_fences(extract_interaction_text(interaction))
             if not raw_json:
                 raise BrainProviderError(f"Leere JSON-Antwort von '{model.model_id}'.")
+            in_tok, out_tok = extract_interaction_token_usage(
+                interaction,
+                fallback_prompt=f"{system_instruction}\n{prompt}",
+                fallback_output=raw_json,
+            )
+            record_llm_usage(model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=effective_paid)
             return schema_cls.model_validate_json(raw_json)
 
         return self._run_with_transient_retry(_invoke, paid=effective_paid)
@@ -437,6 +536,10 @@ class UnifiedLLMRunner:
                 text = extract_interaction_text(current)
                 if not text:
                     raise BrainProviderError(f"Deep Agent '{model.model_id}' lieferte keinen Text.")
+                in_tok, out_tok = extract_interaction_token_usage(
+                    current, fallback_prompt=prompt, fallback_output=text
+                )
+                record_llm_usage(model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=allow_paid)
                 return text, extract_citations_from_interaction(current)
             if status in {"failed", "cancelled", "incomplete"}:
                 raise BrainProviderError(f"Deep Agent '{model.model_id}' Status: {status}")
@@ -481,4 +584,8 @@ class UnifiedLLMRunner:
         content = str(choices[0].get("message", {}).get("content") or "").strip() if choices else ""
         if not content:
             raise BrainProviderError(f"Leere Antwort von '{model.model_id}'.")
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        in_tok = _safe_int_attr(usage, "prompt_tokens", "input_tokens") or max(1, len(f"{system_instruction}\n{prompt}") // 4)
+        out_tok = _safe_int_attr(usage, "completion_tokens", "output_tokens") or max(1, len(content) // 4)
+        record_llm_usage(model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=allow_paid)
         return content

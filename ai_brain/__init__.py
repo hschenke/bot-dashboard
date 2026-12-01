@@ -55,7 +55,12 @@ from ai_brain.quotas import (
     is_geo_or_maps_query,
     is_quota_limited_tool,
 )
-from ai_brain.storage import BrainDashboardState, BrainRepository, create_brain_repository
+from ai_brain.storage import (
+    ACCESS_LOG_RETENTION_DAYS,
+    BrainDashboardState,
+    BrainRepository,
+    create_brain_repository,
+)
 from ai_brain.thinking import (
     build_inference_generation_config,
     build_probe_generation_config,
@@ -64,12 +69,13 @@ from ai_brain.thinking import (
 )
 from ai_brain.unblock import UnblockSummary
 
-__version__ = "0.24.1"
+__version__ = "0.25.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
 
 __all__ = [
+    "ACCESS_LOG_RETENTION_DAYS",
     "AIModelSpec",
     "ALLOWED_CLIENT_APPS",
     "AppBrainPolicy",

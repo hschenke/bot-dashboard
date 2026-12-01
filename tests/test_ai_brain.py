@@ -417,16 +417,34 @@ def test_cleanup_unhealthy_items_and_write_only_secrets_vault(
     repo = create_brain_repository(sqlite_path=db_file)
     brain = AIWebsearchBrain.for_dashboard(repo, BrainSecrets())
 
-    # 1. Modelle & Tools auf Error / Quota 429 / HTTP 202 / sonstige Blocked / Missing Key setzen und bereinigen
-    m_err = brain.get_model("gemini-3.6-flash")
+    # 1. Modelle & Tools auf permanent 404 / temporär 429 & 503 / HTTP 202 / Blocked / Missing Key setzen
+    m_retired = brain.get_model("gemini-3.6-flash")
+    m_hydro = brain.get_model("gemini-4-hydrogen")
+    m_transient = brain.get_model("gemini-3.8-flash")
     t_q429 = brain.get_tool("gemini_google_search")
     t_202 = brain.get_tool("duckduckgo_lite")
     t_blocked = brain.get_tool("duckduckgo_html")
     t_missing = brain.get_tool("browserbase_fetch")
-    assert m_err is not None and t_q429 is not None and t_202 is not None and t_blocked is not None and t_missing is not None
+    assert (
+        m_retired is not None
+        and m_hydro is not None
+        and m_transient is not None
+        and t_q429 is not None
+        and t_202 is not None
+        and t_blocked is not None
+        and t_missing is not None
+    )
 
-    brain.add_or_update_model(m_err.model_copy(update={"last_status": ProbeStatus.ERROR}))
-    brain.add_or_update_tool(t_q429.model_copy(update={"last_status": ProbeStatus.QUOTA_LIMITED}))
+    brain.add_or_update_model(
+        m_retired.model_copy(update={"last_status": ProbeStatus.ERROR, "last_error": "404 NOT_FOUND model retired"})
+    )
+    brain.add_or_update_model(
+        m_hydro.model_copy(update={"last_status": ProbeStatus.QUOTA_LIMITED, "last_error": "429 RESOURCE_EXHAUSTED"})
+    )
+    brain.add_or_update_model(
+        m_transient.model_copy(update={"last_status": ProbeStatus.ERROR, "last_error": "503 Service Unavailable"})
+    )
+    brain.add_or_update_tool(t_q429.model_copy(update={"last_status": ProbeStatus.QUOTA_LIMITED, "last_error": "429 QUOTA"}))
     brain.add_or_update_tool(
         t_202.model_copy(
             update={"last_status": ProbeStatus.BLOCKED, "last_error": "HTTP 202 (Anti-Bot-Challenge / Leerantwort auf lite.duckduckgo.com)"}
@@ -459,24 +477,25 @@ def test_cleanup_unhealthy_items_and_write_only_secrets_vault(
     )
 
     rem_models, rem_tools = brain.cleanup_unhealthy_items()
+    # Nur dauerhaft abgeschaltetes 404-Modell & HTTP-202-Blocker werden entfernt; Hydrogen (429), 3.8 Flash (503) & Google Search (429) bleiben geschützt!
     assert rem_models == ["gemini-3.6-flash"]
-    assert set(rem_tools) == {"duckduckgo_lite", "gemini_google_search"}
+    assert rem_tools == ["duckduckgo_lite"]
     assert brain.get_model("gemini-3.6-flash") is None
     assert brain.get_tool("duckduckgo_lite") is None
-    assert brain.get_tool("gemini_google_search") is None
+    assert brain.get_model("gemini-4-hydrogen") is not None
+    assert brain.get_model("gemini-3.8-flash") is not None
+    assert brain.get_tool("gemini_google_search") is not None
     # Sonstige Blocked-Tools (ohne HTTP 202) und Missing-Key-Einträge bleiben erhalten!
     kept_blocked = brain.get_tool("duckduckgo_html")
     assert kept_blocked is not None and kept_blocked.last_status == ProbeStatus.BLOCKED
     assert brain.get_tool("browserbase_fetch") is not None
 
-    # Nach Cleanup darf auto_sync bereinigte Items nicht wieder aufnehmen
+    # Nach Cleanup darf auto_sync bereinigte dauerhaft defekte Items nicht wieder aufnehmen
     sync_after_clean = brain.auto_sync()
     assert brain.get_model("gemini-3.6-flash") is None
     assert brain.get_tool("duckduckgo_lite") is None
-    assert brain.get_tool("gemini_google_search") is None
     assert "gemini-3.6-flash" in sync_after_clean.skipped_excluded
     assert "duckduckgo_lite" in sync_after_clean.skipped_excluded
-    assert "gemini_google_search" in sync_after_clean.skipped_excluded
 
     # 2. Write-Only Secret eintragen + sofortigen Direkt-Test ausführen
     raw_secret = "bb_live_super_secret_token_999"
@@ -1985,10 +2004,10 @@ def test_probe_model_minimal_thinking_fallback_and_quick_verify_single_model(tmp
     assert entries[0].item_type == "model"
     assert entries[0].item_id == "gemini-3.5-flash-lite"
     assert entries[0].status == ProbeStatus.OK
-    # 1. Versuch: minimal (64 Tokens) -> 2. Versuch: low (512 Headroom) -> 3. Versuch: ohne thinking_level -> OK
+    # 1. Versuch: minimal (64 Tokens) -> 2. Versuch: low (1024 Headroom) -> 3. Versuch: ohne thinking_level -> OK
     assert len(calls) == 3
     assert calls[0]["generation_config"] == {"max_output_tokens": 64, "thinking_level": "minimal"}
-    assert calls[1]["generation_config"] == {"max_output_tokens": 512, "thinking_level": "low"}
+    assert calls[1]["generation_config"] == {"max_output_tokens": 1024, "thinking_level": "low"}
     assert "thinking_level" not in (calls[2].get("generation_config") or {})
     brain.close()
 
@@ -2837,9 +2856,9 @@ def test_thinking_matrix_probe_configs_and_tier_levels() -> None:
     gemma = AIModelSpec(id="gemma-4-31b-it", name="Gemma 4", model_id="gemma-4-31b-it", is_free=True)
 
     # Probe-Configs verhindern Thinking-Token-Truncation bei Gemini 4 & vermeiden 400 bei Gemma
-    assert build_probe_generation_config(carbon) == {"max_output_tokens": 512, "thinking_level": "low"}
-    assert build_probe_generation_config(neon) == {"max_output_tokens": 512, "thinking_level": "low"}
-    assert build_probe_generation_config(hydro) == {"max_output_tokens": 512, "thinking_level": "low"}
+    assert build_probe_generation_config(carbon) == {"max_output_tokens": 1024, "thinking_level": "low"}
+    assert build_probe_generation_config(neon) == {"max_output_tokens": 1024, "thinking_level": "low"}
+    assert build_probe_generation_config(hydro) == {"max_output_tokens": 1024, "thinking_level": "low"}
     assert build_probe_generation_config(lite) == {"max_output_tokens": 64, "thinking_level": "minimal"}
     assert build_probe_generation_config(gemma) == {"max_output_tokens": 64}
 
@@ -2854,13 +2873,13 @@ def test_thinking_matrix_probe_configs_and_tier_levels() -> None:
     assert resolve_thinking_level(gemma, BrainTier.DEEP, allow_paid=True) is None
     assert build_inference_generation_config(neon, BrainTier.DEEP, allow_paid=True) == {"thinking_level": "xhigh"}
 
-    # Fallback-Kette: minimal -> low (+512) -> strip; xhigh -> high -> strip
+    # Fallback-Kette: minimal -> low (+1024) -> strip; xhigh -> high -> strip
     assert next_fallback_generation_config({"max_output_tokens": 64, "thinking_level": "minimal"}) == {
-        "max_output_tokens": 512,
+        "max_output_tokens": 1024,
         "thinking_level": "low",
     }
     assert next_fallback_generation_config({"thinking_level": "xhigh"}) == {"thinking_level": "high"}
-    assert next_fallback_generation_config({"max_output_tokens": 512, "thinking_level": "low"}) == {"max_output_tokens": 512}
+    assert next_fallback_generation_config({"max_output_tokens": 1024, "thinking_level": "low"}) == {"max_output_tokens": 1024}
     assert next_fallback_generation_config({"max_output_tokens": 64}) is None
 
 
@@ -3072,12 +3091,12 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
         )
     )
 
-    # 1. Einzel-Modell-Test für Paid-Only Gemini 4 Carbon (nutzt automatisch Paid-Key & thinking_level='low' + 512 Headroom)
+    # 1. Einzel-Modell-Test für Paid-Only Gemini 4 Carbon (nutzt automatisch Paid-Key & thinking_level='low' + 1024 Headroom)
     entry = brain.probe_single_model("gemini-4-carbon")
     assert entry.status == ProbeStatus.OK
     assert calls[-1]["api_key"] == "AIzaSyPaidFrontierKey"
     assert calls[-1]["model"] == "gemini-4-carbon"
-    assert calls[-1]["generation_config"] == {"max_output_tokens": 512, "thinking_level": "low"}
+    assert calls[-1]["generation_config"] == {"max_output_tokens": 1024, "thinking_level": "low"}
 
     # 2. Paid Deep Ask: Best-P/L Frontier = Gemini 4 Neon ($6/1M) + Thinking 'xhigh' + Multi-Round Follow-up über Paid-Key
     calls.clear()
@@ -3143,3 +3162,151 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
     assert "or/openai/gpt-5" in or_ids
     assert all(m.is_free is False and m.paid_api_key_env == "OPENROUTER_PAID_API_KEY" for m in or_paid)
     brain.close()
+
+
+def test_v025_resilient_sync_empty_text_retry_paid_token_cost_and_90_day_log_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime
+    import sqlite3
+
+    from ai_brain import BrainAccessLogEntry
+
+    probe_calls: list[dict[str, Any]] = []
+
+    class _ResilientGenAIClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+            self.models = SimpleNamespace(list=lambda: [])
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            probe_calls.append({"api_key": self.api_key, **kwargs})
+            model_name = str(kwargs.get("model") or "")
+            gc = kwargs.get("generation_config") or {}
+            # 1) Simuliere Thinking-Truncation bei Hydrogen-Probe: erster Call mit max_output_tokens liefert leeren Text,
+            #    zweiter Call ohne max_output_tokens liefert sauber 'OK'!
+            if model_name == "gemini-4-hydrogen" and "max_output_tokens" in gc:
+                return SimpleNamespace(status="completed", output_text="", steps=[])
+            # 2) Echte Token-Usage-Metadaten für Paid-Verbrauchs-Tracking zurückgeben
+            return SimpleNamespace(
+                status="completed",
+                output_text=f"OK ({model_name})",
+                steps=[],
+                usage=SimpleNamespace(
+                    total_input_tokens=2000,
+                    total_output_tokens=500,
+                    total_thought_tokens=500,
+                ),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _ResilientGenAIClient)
+
+    secrets = BrainSecrets(
+        gemini_free_api_key="AIzaSyResilientFree",
+        gemini_paid_api_key="AIzaSyResilientPaid",
+    )
+    db_file = tmp_path / "resilient_v025.db"
+    brain = AIWebsearchBrain.for_dashboard(create_brain_repository(sqlite_path=db_file), secrets)
+
+    # 1. Empty-text retry ohne max_output_tokens rettet gemini-4-hydrogen statt falschem ERROR!
+    entry_hydro = brain.probe_single_model("gemini-4-hydrogen")
+    assert entry_hydro.status == ProbeStatus.OK
+    hydro_calls = [c for c in probe_calls if c.get("model") == "gemini-4-hydrogen"]
+    assert len(hydro_calls) == 2
+    assert "max_output_tokens" in (hydro_calls[0].get("generation_config") or {})
+    assert "max_output_tokens" not in (hydro_calls[1].get("generation_config") or {})
+
+    # 2. Free-Tier 429 auf Hydrogen: Prune löscht Hydrogen NICHT und Paid Standard nutzt Hydrogen weiter über Paid-Key!
+    hydro_spec = brain.get_model("gemini-4-hydrogen")
+    assert hydro_spec is not None
+    brain.add_or_update_model(
+        hydro_spec.model_copy(update={"last_status": ProbeStatus.QUOTA_LIMITED, "last_error": "429 RESOURCE_EXHAUSTED"})
+    )
+    rem_m, _ = brain.cleanup_unhealthy_items()
+    assert "gemini-4-hydrogen" not in rem_m
+    assert brain.get_model("gemini-4-hydrogen") is not None
+
+    from ai_brain.optimizer import optimize_tier_sequences
+
+    seqs = optimize_tier_sequences(brain.list_models(), brain.list_tools(), {})
+    assert "gemini-4-hydrogen" in seqs[BrainTier.STANDARD].paid_model_sequence
+    assert seqs[BrainTier.STANDARD].paid_model_sequence[0] == "gemini-4-hydrogen"
+
+    # 3. Paid-Verbrauch (Tokens + USD-Kosten) wird im Ergebnis & Zugriffs-Log exakt protokolliert (Free bleibt $0)
+    res_paid = brain.generate_text("Analysiere Quartalszahlen", tier=BrainTier.STANDARD, allow_paid=True)
+    # 2000 input ($1.50/1M = $0.003) + 1000 output+thought ($7.50/1M = $0.0075) = $0.0105
+    assert res_paid.input_tokens == 2000
+    assert res_paid.output_tokens == 1000
+    assert abs(res_paid.estimated_cost_usd - 0.0105) < 1e-6
+
+    res_free = brain.generate_text("Kurzer Check", tier=BrainTier.FAST, allow_paid=False)
+    assert res_free.estimated_cost_usd == 0.0
+    assert res_free.input_tokens == 2000
+
+    logs = brain.list_access_logs(limit=10)
+    paid_log = next(row for row in logs if row.budget_mode == "paid")
+    free_log = next(row for row in logs if row.budget_mode == "free")
+    assert paid_log.input_tokens == 2000 and paid_log.output_tokens == 1000
+    assert abs(paid_log.estimated_cost_usd - 0.0105) < 1e-6
+    assert free_log.estimated_cost_usd == 0.0
+
+    # 4. Automatische 90-Tage-Bereinigung löscht >90 Tage alte Logs & behält aktuelle
+    old_95d = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=95)).isoformat(timespec="seconds")
+    fresh_1d = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=1)).isoformat(timespec="seconds")
+    brain.repository._executor.execute(  # noqa: SLF001
+        """
+        INSERT INTO brain_access_logs (
+            id, created_at, caller_app, environment, action, tier,
+            budget_mode, status, latency_ms, model_used, tools_used,
+            result_count, input_tokens, output_tokens, estimated_cost_usd, summary
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("expired_95d", old_95d, "Old-Bot", "CLI", "ask", "fast", "free", "Success", 50, "", "", 0, 0, 0, 0.0, "alt"),
+    )
+    brain.repository.append_access_log(
+        BrainAccessLogEntry(
+            id="fresh_1d",
+            created_at=fresh_1d,
+            caller_app="Fresh-Bot",
+            environment="CLI",
+            action="ask",
+            tier="fast",
+            budget_mode="free",
+            status="Success",
+            latency_ms=40,
+        )
+    )
+    log_ids = {row.id for row in brain.list_access_logs(limit=50)}
+    assert "expired_95d" not in log_ids
+    assert "fresh_1d" in log_ids
+    brain.close()
+
+    # 5. Schema-Auto-Migration auf einer Alt-DB ohne Token-/Kosten-Spalten funktioniert verlustfrei
+    legacy_db = tmp_path / "legacy_logs_schema.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.execute(
+        """
+        CREATE TABLE brain_access_logs (
+            id TEXT PRIMARY KEY, created_at TEXT NOT NULL, caller_app TEXT NOT NULL,
+            environment TEXT NOT NULL, action TEXT NOT NULL, tier TEXT NOT NULL DEFAULT '',
+            budget_mode TEXT NOT NULL DEFAULT 'free', status TEXT NOT NULL,
+            latency_ms INTEGER NOT NULL DEFAULT 0, model_used TEXT NOT NULL DEFAULT '',
+            tools_used TEXT NOT NULL DEFAULT '', result_count INTEGER NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO brain_access_logs VALUES ('leg1', ?, 'Alert-Bot', 'CLI', 'search', 'fast', 'free', 'Success', 90, '', 'yahoo_search', 3, 'ok')",
+        (fresh_1d,),
+    )
+    conn.commit()
+    conn.close()
+
+    migrated_repo = create_brain_repository(sqlite_path=legacy_db)
+    migrated_logs = migrated_repo.list_access_logs(limit=10)
+    assert len(migrated_logs) == 1
+    assert migrated_logs[0].id == "leg1"
+    assert migrated_logs[0].estimated_cost_usd == 0.0
+    migrated_repo.close()

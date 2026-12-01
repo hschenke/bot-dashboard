@@ -1,13 +1,17 @@
-"""AI-Brain Tab 6 (Logs): Zugriffsprotokoll (Wann, Wer, Wo, Wie, Budget & Erfolg)."""
+"""AI-Brain Tab 6 (Logs): Zugriffsprotokoll inkl. Paid-Verbrauch & automatischer 90-Tage-Bereinigung."""
 
 from __future__ import annotations
 
+import datetime
+from zoneinfo import ZoneInfo
+
 import streamlit as st
-from ai_brain import AIWebsearchBrain, BrainAccessLogEntry, BrainError
+from ai_brain import ACCESS_LOG_RETENTION_DAYS, AIWebsearchBrain, BrainAccessLogEntry
 
 from src.ui.formatters import format_iso_timestamp
 from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
 
+_BERLIN_TZ = ZoneInfo("Europe/Berlin")
 _STATUS_BADGES: dict[str, str] = {
     "Success": "🟢 Success",
     "Failed": "🔴 Failed",
@@ -16,10 +20,6 @@ _BUDGET_BADGES: dict[str, str] = {
     "free": "🆓 Free",
     "paid": "💳 Paid",
 }
-
-
-def _set_feedback(level: str, message: str) -> None:
-    st.session_state["ai_brain_feedback"] = {"level": level, "message": message}
 
 
 def _format_engine_col(entry: BrainAccessLogEntry) -> str:
@@ -31,13 +31,60 @@ def _format_engine_col(entry: BrainAccessLogEntry) -> str:
     return " · ".join(parts) if parts else "–"
 
 
+def _format_tokens_compact(total_tokens: int) -> str:
+    if total_tokens >= 1_000_000:
+        return f"{total_tokens / 1_000_000:.2f}M Tok"
+    if total_tokens >= 1_000:
+        return f"{total_tokens / 1_000:.1f}k Tok"
+    return f"{total_tokens} Tok"
+
+
+def _format_usd_compact(cost_usd: float) -> str:
+    if cost_usd <= 0.0:
+        return "$0"
+    if cost_usd < 0.0001:
+        return "<$0.0001"
+    if cost_usd < 0.01:
+        return f"${cost_usd:.4f}"
+    if cost_usd < 1.0:
+        return f"${cost_usd:.3f}"
+    return f"${cost_usd:.2f}"
+
+
+def _format_usage_col(entry: BrainAccessLogEntry) -> str:
+    total_tok = entry.input_tokens + entry.output_tokens
+    if entry.budget_mode != "paid":
+        return f"$0 · {_format_tokens_compact(total_tok)}" if total_tok > 0 else "$0"
+    parts: list[str] = []
+    if entry.estimated_cost_usd > 0.0:
+        parts.append(_format_usd_compact(entry.estimated_cost_usd))
+    if total_tok > 0:
+        parts.append(_format_tokens_compact(total_tok))
+    elif entry.estimated_cost_usd > 0.0:
+        parts.append("Tool")
+    return " · ".join(parts) if parts else "–"
+
+
+def _format_compact_ts(iso_str: str) -> str:
+    try:
+        dt = datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.UTC)
+        return dt.astimezone(_BERLIN_TZ).strftime("%d.%m. %H:%M")
+    except ValueError:
+        return format_iso_timestamp(iso_str)
+
+
 def _render_log_kpis(logs: list[BrainAccessLogEntry]) -> None:
     total = len(logs)
     ok_count = sum(1 for row in logs if row.status == "Success")
-    paid_count = sum(1 for row in logs if row.budget_mode == "paid")
+    paid_logs = [row for row in logs if row.budget_mode == "paid"]
+    paid_count = len(paid_logs)
+    paid_usd = sum(row.estimated_cost_usd for row in paid_logs)
     rate_txt = f"{round((ok_count / total) * 100)}%" if total else "–"
+    paid_txt = f"{paid_count} · {_format_usd_compact(paid_usd)}" if paid_usd > 0.0 else str(paid_count)
     latest_txt = (
-        f"{logs[0].caller_app} · {format_iso_timestamp(logs[0].created_at)}"
+        f"{logs[0].caller_app} · {_format_compact_ts(logs[0].created_at)}"
         if logs
         else "Noch kein Zugriff"
     )
@@ -48,7 +95,7 @@ def _render_log_kpis(logs: list[BrainAccessLogEntry]) -> None:
         with k2:
             st.metric("Success-Rate", rate_txt)
         with k3:
-            st.metric("Paid-Calls", str(paid_count))
+            st.metric("Paid-Calls", paid_txt, help="Anzahl Paid-Anfragen und geschätzter Token-/Tool-Verbrauch.")
         with k4:
             st.metric("Letzter Zugriff", latest_txt)
 
@@ -75,13 +122,15 @@ def render_logs_tab(
     is_admin: bool,
     access_logs: list[BrainAccessLogEntry] | None = None,
 ) -> None:
-    """Rendert das Live-Zugriffsprotokoll aller angeschlossenen Apps und Dashboard-Tests."""
+    """Rendert das Live-Zugriffsprotokoll inkl. Paid-Verbrauch (auto-Bereinigung nach 90 Tagen)."""
+    _ = is_admin
     st.subheader("📜 AI-Brain Zugriffs-Logs")
     st.caption(
-        "Protokolliert automatisch jeden Zugriff über `ai_brain` inkl. Herkunft, Umgebung, Methode, Free/Paid-Modus & Latenz (max. 500)."
+        f"Protokolliert automatisch jeden Zugriff über `ai_brain` inkl. Herkunft, Free/Paid-Verbrauch & Latenz "
+        f"(Einträge älter als {ACCESS_LOG_RETENTION_DAYS} Tage werden automatisch gelöscht)."
     )
 
-    logs = access_logs if access_logs is not None else brain.list_access_logs(limit=200)
+    logs = access_logs if access_logs is not None else brain.list_access_logs(limit=500)
     _render_log_kpis(logs)
 
     known_callers = sorted({entry.caller_app for entry in logs if entry.caller_app})
@@ -95,31 +144,8 @@ def render_logs_tab(
     with f3:
         action_filter = st.selectbox("Aktion", options=["Alle", *known_actions], key="ai_logs_filter_action")
 
-    with st.container(key="ai_logs_actions"):
-        b_refresh, b_clear = st.columns(2)
-        with b_refresh:
-            refresh_clicked = st.button("🔄 Aktualisieren", key="ai_logs_refresh_btn", width="stretch")
-        with b_clear:
-            clear_clicked = st.button(
-                "🗑️ Leeren",
-                key="ai_logs_clear_btn",
-                disabled=(not is_admin or not logs),
-                width="stretch",
-                help="Löscht das gespeicherte Zugriffsprotokoll.",
-            )
-
-    # Aktionen & Feedback strikt außerhalb der schmalen Spalten ausführen
-    if refresh_clicked:
+    if st.button("🔄 Aktualisieren", key="ai_logs_refresh_btn", width="stretch"):
         invalidate_ai_ui_cache()
-        st.rerun()
-
-    if clear_clicked:
-        try:
-            removed = brain.clear_access_logs()
-            invalidate_ai_ui_cache()
-            _set_feedback("info", f"Zugriffs-Logs geleert ({removed} Einträge entfernt).")
-        except BrainError as exc:
-            _set_feedback("error", f"Logs konnten nicht geleert werden: {exc}")
         st.rerun()
 
     filtered = _filter_logs(
@@ -143,6 +169,7 @@ def render_logs_tab(
             "Aktion": entry.action,
             "Tier": entry.tier.capitalize() if entry.tier else "–",
             "Budget": _BUDGET_BADGES.get(entry.budget_mode, entry.budget_mode),
+            "Verbrauch": _format_usage_col(entry),
             "Status": _STATUS_BADGES.get(entry.status, entry.status),
             "Latenz (ms)": entry.latency_ms,
             "Modell / Tools": _format_engine_col(entry),

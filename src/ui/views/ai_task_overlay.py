@@ -101,10 +101,10 @@ def format_unblock_feedback(summary: UnblockSummary) -> tuple[str, str]:
 
 
 def format_cleanup_message(brain: AIWebsearchBrain) -> tuple[str, str]:
-    """Führt `Prune Failing` aus und dokumentiert exakt, ob `Error`, `Quota 429` oder `HTTP 202` vorlag."""
+    """Führt fehlertolerantes `Prune Failing` aus (nur dauerhaft defekte / HTTP-202-Einträge)."""
     rem_m, rem_t = brain.cleanup_unhealthy_items_with_status()
     if not rem_m and not rem_t:
-        return "info", "Prune Failing: Keine Error-, Quota-429- oder HTTP-202-Elemente zum Entfernen gefunden (sonstige Blocked-Tools bleiben erhalten)."
+        return "info", "Prune Failing: Keine dauerhaft defekten oder HTTP-202-Elemente gefunden (Kern-Modelle & temporäre 429/5xx bleiben geschützt)."
 
     def _lbl(status: ProbeStatus) -> str:
         if status == ProbeStatus.QUOTA_LIMITED:
@@ -117,7 +117,7 @@ def format_cleanup_message(brain: AIWebsearchBrain) -> tuple[str, str]:
     t_txt = ", ".join(f"{tid} [{_lbl(sv)}]" for tid, sv in rem_t) or "–"
     return (
         "success",
-        f"Prune Failing: {len(rem_m)} Modelle ({m_txt}) & {len(rem_t)} Tools ({t_txt}) mit Status Error/429/202 entfernt (übrige Blocked erhalten).",
+        f"Prune Failing: {len(rem_m)} dauerhaft defekte Modelle ({m_txt}) & {len(rem_t)} Tools ({t_txt}) entfernt (Kern-Modelle & temporäre 429/5xx geschützt).",
     )
 
 
