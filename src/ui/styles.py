@@ -361,6 +361,13 @@ div[data-testid="stSpinner"] { margin: 0.35rem 0 0.25rem 0 !important; }
     margin: 0 !important;
     line-height: 1.35 !important;
 }
+[class*="st-key-ai_vault_list_"] code {
+    padding: 0 !important;
+    margin: 0 !important;
+    background: transparent !important;
+    border: none !important;
+    border-radius: 0 !important;
+}
 [class*="st-key-ai_vault_list_"] div[data-testid="stButton"] > button {
     min-height: 36px !important;
     height: 36px !important;
@@ -622,8 +629,8 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
     padding: 0.62rem 0.78rem;
 }
 .ai-seq-box--paid {
-    border-color: rgba(56, 189, 248, 0.38);
-    background: linear-gradient(180deg, rgba(14, 116, 144, 0.14), rgba(15, 23, 42, 0.62));
+    border-color: rgba(245, 158, 11, 0.44);
+    background: linear-gradient(180deg, rgba(180, 83, 9, 0.16), rgba(15, 23, 42, 0.62));
 }
 .ai-seq-head {
     display: flex;
@@ -660,9 +667,9 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
     font-weight: 600;
 }
 .ai-seq-pill--paid {
-    background: rgba(56, 189, 248, 0.18);
-    border-color: rgba(56, 189, 248, 0.48);
-    color: #e0f2fe;
+    background: rgba(245, 158, 11, 0.18);
+    border-color: rgba(245, 158, 11, 0.50);
+    color: #fef3c7;
     font-weight: 600;
 }
 .ai-seq-meta {
@@ -729,6 +736,19 @@ div[data-testid="stTable"] > div { overflow-x: auto !important; max-width: 100% 
 div[data-testid="stElementContainer"]:has(.bot-dash-auth-bridge) {
     display: none !important; margin: 0 !important; padding: 0 !important; height: 0 !important;
 }
+@keyframes botDashLoginReveal {
+    0%, 82% { opacity: 0; visibility: hidden; pointer-events: none; }
+    100% { opacity: 1; visibility: visible; pointer-events: auto; }
+}
+.st-key-auth_login_gate {
+    animation: botDashLoginReveal 0.65s ease-out forwards;
+}
+html.bot-dash-login-ready:not(.bot-dash-autologin-pending) .st-key-auth_login_gate {
+    animation: none !important;
+    opacity: 1 !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+}
 /* Login-Box während Auto-Login/Rerun niemals abgeschwächt (stale) anzeigen */
 .st-key-auth_login_gate[data-stale="true"],
 .st-key-auth_login_gate:has([data-stale="true"]),
@@ -748,18 +768,26 @@ div[data-testid="stElementContainer"]:has(:is(.ai-task-backdrop, #ai-brain-insta
     height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: visible !important;
 }
 
-/* Task-Overlay: blockierter Hintergrund + lesbare Fortschritts-Box im Vordergrund */
+/* Task-Overlay: blockierter Hintergrund (Body-Portal) + lesbare Fortschritts-Box im Vordergrund */
+html.ai-task-locking,
+html.ai-task-locking body {
+    overflow: hidden !important;
+}
 .ai-task-backdrop,
-#ai-brain-instant-backdrop.active {
+#ai-brain-global-backdrop.active {
     position: fixed; inset: 0; width: 100vw; height: 100vh;
-    background-color: rgba(15, 23, 42, 0.74);
-    backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px);
+    background-color: rgba(15, 23, 42, 0.82);
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
     pointer-events: all; cursor: wait;
 }
 .ai-task-backdrop { z-index: 999990; }
-#ai-brain-instant-backdrop { display: none; z-index: 999985; align-items: center; justify-content: center; }
-#ai-brain-instant-backdrop.active { display: flex; }
-body:has(.st-key-ai_task_overlay) #ai-brain-instant-backdrop .ai-instant-card { display: none; }
+#ai-brain-global-backdrop {
+    display: none; z-index: 999990; align-items: center; justify-content: center;
+}
+#ai-brain-global-backdrop.active { display: flex !important; }
+#ai-brain-global-backdrop.priming { pointer-events: none !important; }
+body:has(#ai-brain-global-backdrop.active) .ai-task-backdrop { display: none !important; }
+body:has(.st-key-ai_task_overlay) #ai-brain-global-backdrop .ai-instant-card { display: none !important; }
 .ai-instant-card {
     width: min(500px, 90vw); background: rgba(15, 23, 42, 0.96); color: #e2e8f0;
     border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 14px; padding: 1.1rem 1.35rem;

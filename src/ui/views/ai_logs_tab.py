@@ -17,8 +17,8 @@ _STATUS_BADGES: dict[str, str] = {
     "Failed": "🔴 Failed",
 }
 _BUDGET_BADGES: dict[str, str] = {
-    "free": "🆓 Free",
-    "paid": "💳 Paid",
+    "free": "🌱 Free",
+    "paid": "💰 Paid",
 }
 
 

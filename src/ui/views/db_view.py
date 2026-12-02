@@ -105,9 +105,16 @@ def render_db_view(
         width="stretch",
         help="Prüft alle Apps, Worker & Datenbanken neu und setzt behobene Fehler sofort auf Online zurück.",
     ):
+        from src.ui.fleet_cache import set_cached_fleet
+
         with st.spinner("Checking Apps, Workers & DBs..."):
             refreshed = coordinator.check_all_apps(repository=repository)
+        disc_err = getattr(coordinator, "last_discovery_error", "")
         st.session_state["fleet_snapshots"] = refreshed
+        st.session_state["fleet_discovery_error"] = disc_err
+        cache_key = st.session_state.get("_fleet_cache_key")
+        if isinstance(cache_key, tuple):
+            set_cached_fleet(None, refreshed, disc_err, cache_key=cache_key)
         st.rerun()
 
     configured = [s for s in snapshots if s.db_check.is_configured]
@@ -143,11 +150,15 @@ def render_db_view(
     st.divider()
 
     tab_labels = [f"{_format_app_label(s)} DB" for s in configured]
+    tab_slugs = [s.spec.app_id for s in configured]
+    raw_db_tab = str(st.query_params.get("db_tab") or st.query_params.get("db_view_tabs") or "").strip()
+    default_db_tab = tab_labels[0]
+    if raw_db_tab in tab_slugs:
+        default_db_tab = tab_labels[tab_slugs.index(raw_db_tab)]
+    elif raw_db_tab in tab_labels:
+        default_db_tab = raw_db_tab
     try:
-        if len(set(tab_labels)) == len(tab_labels):
-            tabs = st.tabs(tab_labels, key="db_view_tabs", bind="query-params")
-        else:
-            tabs = st.tabs(tab_labels, key="db_view_tabs")
+        tabs = st.tabs(tab_labels, default=default_db_tab, key="db_view_tabs")
     except TypeError:
         try:
             tabs = st.tabs(tab_labels, key="db_view_tabs")
@@ -157,5 +168,8 @@ def render_db_view(
         with tabs[idx]:
             _render_single_app_db_tab(snap)
 
+    from src.ui.task_overlay import render_tab_url_sync_bridge
+
+    render_tab_url_sync_bridge("db_tab", tab_slugs)
     if coordinator is not None:
         render_live_status_poller(snapshots, coordinator)

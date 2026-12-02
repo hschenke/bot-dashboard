@@ -3861,9 +3861,9 @@ def test_v027_latency_aware_power_and_pl_scores_and_per_query_costs() -> None:
     )
     assert estimate_cost_per_query_usd(carbon) == 0.032
     assert estimate_cost_per_query_cents(carbon) == 3.2
-    assert format_cost_per_query(carbon) == "~3.2¢"
+    assert format_cost_per_query(carbon) == "~$0.032"
     assert estimate_cost_per_query_cents(untested) == 2.4
-    assert format_cost_per_query(untested) == "~2.4¢"
+    assert format_cost_per_query(untested) == "~$0.024"
     assert estimate_cost_per_query_cents(free_gemma) == 0.0
     assert format_cost_per_query(free_gemma) == "$0"
 
@@ -3880,6 +3880,7 @@ def test_v028_hybrid_free_503_paid_verification_sequencing_and_free_first_failov
         BrainSecrets,
         BrainTier,
         ProbeStatus,
+        format_cost_per_query,
         format_model_budget_label,
     )
     from ai_brain.optimizer import optimize_tier_sequences
@@ -3924,7 +3925,8 @@ def test_v028_hybrid_free_503_paid_verification_sequencing_and_free_first_failov
     assert hydro is not None
     assert hydro.last_status == ProbeStatus.ERROR
     assert hydro.paid_status == ProbeStatus.OK
-    assert format_model_budget_label(hydro) == "🆓 Free / 💳 Paid"
+    assert format_model_budget_label(hydro) == "🌱 Free / 💰 Paid"
+    assert format_cost_per_query(hydro) == "~$0.012"
     assert ("AIzaSyHybridFree", "gemini-4-hydrogen") in calls
     assert ("AIzaSyHybridPaid", "gemini-4-hydrogen") in calls
 

@@ -282,7 +282,7 @@ def record_quota_usage(
 def format_quota_label(snap: QuotaSnapshot, *, paid_cost_per_1k: float = 0.0) -> str:
     """Kompakte UI-Anzeige für Free-Kontingente und Paid-Schwelle."""
     if not snap.is_free:
-        return f"💳 Paid-Only (${paid_cost_per_1k:g}/1k)" if paid_cost_per_1k > 0 else "💳 Paid-Only"
+        return f"💰 Paid-Only (${paid_cost_per_1k:g}/1k)" if paid_cost_per_1k > 0 else "💰 Paid-Only"
     if snap.limit <= 0 or snap.period == "unlimited":
         return "♾️ $0 (Unlimited)"
     suffix = "/Mo" if snap.period == "monthly" else ("/Tag" if snap.period == "daily" else " Total")

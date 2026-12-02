@@ -93,10 +93,11 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert paid_cb.value is False
     assert not any("Ausgeschlossene Modelle erneut prüfen" in c.label for c in at.checkbox)
 
-    # 5 Tabs mit Query-Param-Persistenz für F5-Refresh: Sequencing (0), AI (1), Tools (2), Vault (3), Logs (4)
+    # 5 zustandslose Tabs (0-ms Client-Wechsel, F5-Persistenz via `?tab=...`): Sequencing (0), AI (1), Tools (2), Vault (3), Logs (4)
     assert len(at.tabs) == 5
     ai_tc = at.get("tab_container")[0]
-    assert ai_tc.proto.tab_container.query_param_key == "ai_brain_tabs"
+    assert ai_tc.proto.tab_container.id == ""
+    assert ai_tc.proto.tab_container.query_param_key == ""
     assert "ai_brain_tabs" in ai_tc.proto.id
 
     # Tab 0 (Sequencing): 3 Sequence-Boxen untereinander, standardmäßig zugeklappt & ohne '0% Kosten' im Titel
@@ -106,15 +107,17 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
         assert exp.proto.expanded is False
         assert "0% Kosten" not in exp.label
 
-    # Tab 1 (AI) & Tab 2 (Tools): ohne Latenz-/ID-Spalten, mit Kosten/Abfrage & Einzel-Test-Button
+    # Tab 1 (AI) & Tab 2 (Tools): ohne Tier-/Latenz-/ID-Spalten, mit USD-Kosten/Abfrage & Einzel-Test-Button
     assert not any("0%-Standard" in c.value for c in at.tabs[1].caption)
     models_df = at.tabs[1].dataframe[0].value
     tools_df = at.tabs[2].dataframe[0].value
+    assert "Tier" not in models_df.columns
     assert "Latenz (ms)" not in models_df.columns
     assert "Kosten (~$/1M)" not in models_df.columns
     assert "Kosten/Abfrage" in models_df.columns
     assert "Budget" in models_df.columns
-    assert any("Free / 💳 Paid" in str(val) for val in models_df["Budget"])
+    assert any("🌱 Free / 💰 Paid" in str(val) for val in models_df["Budget"])
+    assert any(abs(float(val) - 0.012) < 1e-6 for val in models_df["Kosten/Abfrage"])
     assert "ID" not in tools_df.columns
     assert "Latenz (ms)" not in tools_df.columns
     assert "Score" in tools_df.columns
@@ -695,26 +698,30 @@ def test_ai_view_v024_models_filter_single_probe_and_paid_sequences(
     assert not at.exception
     assert len(at.tabs) == 5
 
-    # 1. Sequencing-Tab zeigt Free-vs-Paid-Karten inkl. Pro-Abfrage-Kosten & aufklappbarem +N-Details
+    # 1. Sequencing-Tab zeigt Free-vs-Paid-Karten inkl. USD-Pro-Abfrage-Kosten & aufklappbarem +N-Details
     seq_markdowns = "\n".join(m.value for m in at.tabs[0].markdown)
     assert "ai-seq-grid" in seq_markdowns
     assert "ai-seq-box--paid" in seq_markdowns
     assert "Paid Best-P/L" in seq_markdowns
-    assert "¢/Abfrage" in seq_markdowns
+    assert "🌱 Free ($0)" in seq_markdowns
+    assert "💰 Paid Best-P/L" in seq_markdowns
+    assert "~$0." in seq_markdowns and "/Abfrage" in seq_markdowns
+    assert "¢/Abfrage" not in seq_markdowns
     assert "/1M" not in seq_markdowns
     assert "gemini-4-neon" in seq_markdowns
     assert '<details class="ai-seq-more">' in seq_markdowns
     assert len(at.tabs[0].text_input) == 0
 
-    # 2. AI-Tab zeigt alle 11 Werkskatalog-Modelle inkl. Power, P/L, Kosten/Abfrage (ohne Latenz-Spalte)
+    # 2. AI-Tab zeigt alle 11 Werkskatalog-Modelle inkl. Power, P/L, Kosten/Abfrage (ohne Tier- & Latenz-Spalte)
     all_models_df = at.tabs[1].dataframe[0].value
     assert len(all_models_df) == 11
     assert "Power" in list(all_models_df.columns)
     assert "P/L" in list(all_models_df.columns)
     assert "Kosten/Abfrage" in list(all_models_df.columns)
+    assert "Tier" not in list(all_models_df.columns)
     assert "Latenz (ms)" not in list(all_models_df.columns)
     budget_radio = next(r for r in at.tabs[1].radio if r.key == "ai_models_budget_filter")
-    at = budget_radio.set_value("💳 Paid").run()
+    at = budget_radio.set_value("💰 Paid").run()
     assert not at.exception
     paid_df = at.tabs[1].dataframe[0].value
     assert len(paid_df) == 3
@@ -834,4 +841,119 @@ def test_v028_f5_persistence_prominent_dismissible_sync_banner_and_css_overlap_f
     at_f5_ai = dismiss_sync.click().run()
     assert not at_f5_ai.exception
     assert not any("Sync & Optimize abgeschlossen" in s.value for s in at_f5_ai.success)
+
+
+def test_v029_reload_cache_zero_rerun_ai_tabs_vault_align_usd_and_portal_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifiziert alle v0.29.0-UX- & Performance-Fixes end-to-end."""
+    from src.storage.auth_sessions import reset_auth_session_stores
+    from src.ui.auth_bridge_js import AUTH_BRIDGE_JS
+    from src.ui.fleet_cache import clear_fleet_cache
+    from src.ui.styles import _STATIC_CSS
+    from src.ui.task_overlay import INSTANT_OVERLAY_HTML
+    from src.ui.views import ai_view
+    from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
+    from streamlit.testing.v1 import AppTest
+
+    brain_db = tmp_path / "brain_v029.db"
+    monkeypatch.setattr("src.storage.auth_sessions.PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr("src.storage.repository.PROJECT_ROOT", tmp_path)
+    monkeypatch.setenv("SQLITE_PATH", "dash_v029.db")
+    monkeypatch.setenv("BRAIN_SQLITE_PATH", str(brain_db))
+    monkeypatch.setenv("APP_PASSWORD", "SecretAdminPass123!")
+
+    fleet_calls = {"count": 0}
+    brain_creations = {"count": 0}
+    real_create_brain = ai_view.create_dashboard_brain
+
+    def _counting_check_all(self: object, **_kw: object) -> list[object]:
+        fleet_calls["count"] += 1
+        return []
+
+    def _counting_create_brain(settings: AppSettings, **kw: object) -> object:
+        brain_creations["count"] += 1
+        return real_create_brain(settings, **kw)
+
+    monkeypatch.setattr("src.checks.coordinator.FleetCheckCoordinator.check_all_apps", _counting_check_all)
+    monkeypatch.setattr("src.ui.views.ai_view.create_dashboard_brain", _counting_create_brain)
+
+    def _full_app() -> None:
+        import streamlit as st
+        from src.security.auth import generate_admin_token
+        from src.ui.app import run_streamlit_app
+
+        st.session_state["auth_token"] = generate_admin_token("SecretAdminPass123!")
+        run_streamlit_app()
+
+    clear_fleet_cache()
+    invalidate_ai_ui_cache()
+    try:
+        # 1. Erster Kaltstart auf Dashboard prüft Flotte genau 1x
+        at1 = AppTest.from_function(_full_app).run()
+        assert not at1.exception
+        assert fleet_calls["count"] == 1
+
+        # 2. F5-Reload auf Dashboard (leerer session_state) nutzt Prozess-Cache -> KEIN erneuter Worker-/App-Check!
+        at_f5_dash = AppTest.from_function(_full_app).run()
+        assert not at_f5_dash.exception
+        assert fleet_calls["count"] == 1
+
+        # 3. Manueller Klick auf `⚡ Check All` triggert expliziten Check & aktualisiert Cache
+        check_all_btn = next(b for b in at_f5_dash.button if b.label == "⚡ Check All")
+        at_f5_dash = check_all_btn.click().run()
+        assert not at_f5_dash.exception
+        assert fleet_calls["count"] == 2
+
+        # 4. F5-Reload auf `?page=ai&tab=vault`: 0 Fleet-Checks, zustandslose Tabs (id == ""), öffnet direkt Tab 3 (Vault)
+        at_ai = AppTest.from_function(_full_app)
+        at_ai.query_params["page"] = "ai"
+        at_ai.query_params["tab"] = "vault"
+        at_ai = at_ai.run()
+        assert not at_ai.exception
+        assert fleet_calls["count"] == 2
+        assert brain_creations["count"] == 1
+        ai_tc = at_ai.get("tab_container")[0]
+        assert ai_tc.proto.tab_container.id == ""
+        assert ai_tc.proto.tab_container.default_tab_index == 3
+
+        # 5. Aktionen in AI-Brain (Ablauf-Optionen / Filter) nutzen Cache + Lazy-Brain -> 0 neue Brain-/Vault-Instanziierungen!
+        paid_cb = next(c for c in at_ai.checkbox if c.key == "ai_opt_include_paid")
+        assert paid_cb.label == "💰 Paid-Modelle & Checks einbeziehen"
+        at_ai = paid_cb.set_value(True).run()
+        assert not at_ai.exception
+        assert brain_creations["count"] == 1
+
+        budget_radio = next(r for r in at_ai.tabs[1].radio if r.key == "ai_models_budget_filter")
+        at_ai = budget_radio.set_value("🌱 Free").run()
+        assert not at_ai.exception
+        assert brain_creations["count"] == 1
+
+        # 6. Vault-Texte ohne Füllwort 'strikt', eindeutige Free/Paid-Icons (🌱 / 💰), keine Tier-Spalte
+        vault_captions = "\n".join(c.value for c in at_ai.tabs[3].caption)
+        vault_markdowns = "\n".join(m.value for m in at_ai.tabs[3].markdown)
+        assert "strikt" not in vault_captions.lower()
+        assert "🌱 Free" in vault_markdowns
+        assert "💰 Paid" in vault_markdowns
+        assert "🆓" not in vault_markdowns
+        assert "💳" not in vault_markdowns
+        assert "Tier" not in list(at_ai.tabs[1].dataframe[0].value.columns)
+
+        # 7. CSS & JS: Vault-Flush-Alignment, Body-Portal-Backdrop ohne Flackern & Login-Anti-Flash
+        assert '[class*="st-key-ai_vault_list_"] code' in _STATIC_CSS
+        assert "padding: 0 !important;" in _STATIC_CSS
+        assert "ai-brain-global-backdrop" in INSTANT_OVERLAY_HTML
+        assert "document.body.appendChild" in INSTANT_OVERLAY_HTML
+        assert "pointerdown" in INSTANT_OVERLAY_HTML
+        assert "#ai-brain-global-backdrop.priming" in _STATIC_CSS
+        assert "body:has(#ai-brain-global-backdrop.active) .ai-task-backdrop" in _STATIC_CSS
+        assert "@keyframes botDashLoginReveal" in _STATIC_CSS
+        assert "bot-dash-login-ready" in _STATIC_CSS
+        assert "bot-dash-login-ready" in AUTH_BRIDGE_JS
+        assert "SameSite=None; Secure" in AUTH_BRIDGE_JS
+    finally:
+        clear_fleet_cache()
+        invalidate_ai_ui_cache()
+        reset_auth_session_stores()
+
 

@@ -608,7 +608,7 @@ def _run_text_free_first(
         if not has_paid_fallback or not (is_quota_error(exc) or is_transient_llm_error(exc)):
             raise
         if on_action:
-            on_action(f"💳 Free-Tier ausgelastet — wechsle auf Paid-Key für {model.name}...")
+            on_action(f"💰 Free-Tier ausgelastet — wechsle auf Paid-Key für {model.name}...")
         return runner.run_text(
             model,
             prompt,

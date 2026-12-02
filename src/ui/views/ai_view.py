@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import streamlit as st
 from ai_brain import AIWebsearchBrain, BrainError
 
@@ -9,6 +11,7 @@ from src.ai.brain_bridge import create_dashboard_brain
 from src.config.settings import AppSettings
 from src.domain.enums import AuthRole
 from src.ui.notifications import emit_toast, render_dismissible_alert
+from src.ui.task_overlay import render_tab_url_sync_bridge
 from src.ui.views.ai_logs_tab import render_logs_tab
 from src.ui.views.ai_models_tab import render_models_tab
 from src.ui.views.ai_secret_dialog import render_active_secret_dialog
@@ -16,7 +19,7 @@ from src.ui.views.ai_sequences_tab import render_sequences_tab
 from src.ui.views.ai_task_overlay import (
     format_pipeline_feedback,
     invalidate_ai_ui_cache,
-    load_cached_ui_state,
+    load_cached_ui_state_for_settings,
     render_instant_overlay_bridge,
     run_with_task_overlay,
 )
@@ -35,12 +38,46 @@ AI_TAB_LABELS: tuple[str, ...] = (
     AI_TAB_VAULT,
     AI_TAB_LOGS,
 )
+AI_TAB_SLUGS: tuple[str, ...] = ("seq", "ai", "tools", "vault", "logs")
+_AI_SLUG_TO_LABEL: dict[str, str] = dict(zip(AI_TAB_SLUGS, AI_TAB_LABELS, strict=True))
+
+
+class _LazyDashboardBrain:
+    """Instanziiert `AIWebsearchBrain` (inkl. Turso-/Vault-Decrypt) erst bei echtem DB- oder Schreibzugriff."""
+
+    def __init__(self, settings: AppSettings) -> None:
+        self._settings = settings
+        self._brain: AIWebsearchBrain | None = None
+
+    def resolve(self) -> AIWebsearchBrain:
+        if self._brain is None:
+            self._brain = create_dashboard_brain(self._settings)
+        return self._brain
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.resolve(), name)
+
+    def close(self) -> None:
+        if self._brain is not None:
+            self._brain.close()
+            self._brain = None
+
+
+def _resolve_default_ai_tab() -> str:
+    """Liest den gewünschten AI-Tab beim F5-Neuladen aus `?tab=<slug>` (oder Legacy `?ai_brain_tabs=...`)."""
+    raw = str(st.query_params.get("tab") or st.query_params.get("ai_brain_tabs") or "").strip()
+    if raw.lower() in _AI_SLUG_TO_LABEL:
+        return _AI_SLUG_TO_LABEL[raw.lower()]
+    if raw in AI_TAB_LABELS:
+        return raw
+    return AI_TAB_SEQ
 
 
 def _open_ai_tabs() -> tuple[object, ...]:
-    """Rendert die 5 AI-Brain-Tabs mit Query-Param-Persistenz (bleibt auch nach F5 im aktiven Tab)."""
+    """Rendert die 5 zustandslosen AI-Brain-Tabs (0-ms Client-Wechsel, F5-fest via `?tab=...`)."""
+    default_tab = _resolve_default_ai_tab()
     try:
-        return tuple(st.tabs(list(AI_TAB_LABELS), key="ai_brain_tabs", bind="query-params"))
+        return tuple(st.tabs(list(AI_TAB_LABELS), default=default_tab, key="ai_brain_tabs"))
     except TypeError:
         try:
             return tuple(st.tabs(list(AI_TAB_LABELS), key="ai_brain_tabs"))
@@ -126,9 +163,13 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
     """Rendert das zentrale AI-Brain zur Modell-, Tool-, Vault- & Sequenz-Steuerung."""
     st.header("🧠 AI-Brain")
     is_admin = role == AuthRole.ADMIN
-    brain = create_dashboard_brain(settings)
+    lazy_brain = _LazyDashboardBrain(settings)
+    brain: Any = lazy_brain
     try:
-        ui_state, secret_statuses = load_cached_ui_state(brain)
+        ui_state, secret_statuses = load_cached_ui_state_for_settings(
+            settings,
+            lambda: lazy_brain.resolve().load_ui_state(),
+        )
         models, tools, seqs = ui_state.models, ui_state.tools, ui_state.sequences
 
         run_pipeline = st.button(
@@ -161,20 +202,20 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 help="Standardmäßig AUS zum Schonen begrenzter Free-Kontingente (Tavily, Serper, Firecrawl, Browserbase, Grounding).",
             )
             include_paid = st.checkbox(
-                "💳 Paid-Modelle & Checks einbeziehen",
+                "💰 Paid-Modelle & Checks einbeziehen",
                 value=False,
                 key="ai_opt_include_paid",
                 disabled=not is_admin,
                 help=(
-                    "Standardmäßig strikt $0 (nur Free-Tier-Key & Free Basic Check). Aktiviert werden auch Paid-Modelle "
-                    "(Gemini 4 Neon/Carbon/Argon & OpenRouter-Paid) sowie alle Paid-Best-P/L-Konstrukte im Basic Check geprüft."
+                    "Standard: $0 (nur Free-Tier-Key & Free Basic Check). Aktiviert werden auch Paid-Modelle "
+                    "(Gemini 4 Neon/Carbon/Argon & OpenRouter-Paid) sowie alle Paid-Best-P/L-Sequenzen geprüft."
                 ),
             )
 
         if is_admin:
             render_instant_overlay_bridge()
 
-        # Overlay, Spinner & Alerts strikt außerhalb schmaler Spalten rendern
+        # Overlay, Spinner & Alerts außerhalb schmaler Spalten rendern
         if run_pipeline:
             _run_pipeline_action(
                 brain,
@@ -211,7 +252,9 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
             )
         with tab_logs:
             render_logs_tab(brain, is_admin=is_admin, access_logs=ui_state.access_logs)
+
+        render_tab_url_sync_bridge("tab", list(AI_TAB_SLUGS))
     finally:
-        brain.close()
+        lazy_brain.close()
 
     render_active_secret_dialog(settings, is_admin=is_admin, secret_statuses=secret_statuses)

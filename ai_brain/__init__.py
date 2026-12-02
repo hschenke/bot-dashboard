@@ -79,7 +79,7 @@ from ai_brain.thinking import (
 )
 from ai_brain.unblock import UnblockSummary
 
-__version__ = "0.28.0"
+__version__ = "0.29.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured

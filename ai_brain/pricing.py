@@ -180,13 +180,13 @@ def estimate_cost_per_query_cents(
 
 
 def format_cost_per_query(model: AIModelSpec) -> str:
-    """Formatiert die geschätzten Kosten je Abfrage kompakt und greifbar (z. B. `~2.4¢` oder `$0`)."""
-    cents = estimate_cost_per_query_cents(model)
-    if cents <= 0.0:
+    """Formatiert die geschätzten Kosten je Abfrage kompakt in USD (z. B. `~$0.012` oder `$0`)."""
+    usd = estimate_cost_per_query_usd(model)
+    if usd <= 0.0:
         return "$0"
-    if cents < 0.1:
-        return "<0.1¢"
-    return f"~{cents:.1f}¢" if cents >= 1.0 else f"~{cents:.2f}¢"
+    if usd < 0.001:
+        return "<$0.001"
+    return f"~${usd:.3f}"
 
 
 def compute_latency_adjustment(
@@ -289,11 +289,11 @@ def compute_paid_power_score(model: AIModelSpec, tier: BrainTier) -> float:
 def format_model_budget_label(model: AIModelSpec) -> str:
     """Kurze Budget-Einstufung für die AI-Modelle-Tabelle (`Paid-Only`, `Free / Paid`, `Free Only`)."""
     if not model.is_free:
-        return "💳 Paid-Only"
+        return "💰 Paid-Only"
     slug = f"{model.id} {model.model_id}".lower()
     is_strictly_free = ":free" in slug or (
         model.id.lower().startswith("or/") and model.id.lower().endswith("-free")
     )
     if is_strictly_free or not model.paid_api_key_env.strip():
-        return "🆓 Free Only"
-    return "🆓 Free / 💳 Paid"
+        return "🌱 Free Only"
+    return "🌱 Free / 💰 Paid"

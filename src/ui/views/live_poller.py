@@ -157,18 +157,11 @@ def _fast_live_poller(coordinator: FleetCheckCoordinator) -> None:
     _run_poller_tick(coordinator, fast_only=True, min_elapsed=4.0)
 
 
-@st.fragment(run_every=60)
-def _steady_live_poller(coordinator: FleetCheckCoordinator) -> None:
-    _run_poller_tick(coordinator, fast_only=False, min_elapsed=45.0)
-
-
 def render_live_status_poller(
     snapshots: list[AppFleetSnapshot],
     coordinator: FleetCheckCoordinator,
 ) -> None:
-    """Aktiviert automatisches Live-Polling (6s bei aktivem Worker/Wakeup, sonst 60s)."""
+    """Aktiviert automatisches Live-Polling (6s) ausschließlich bei aktivem Worker oder App-Wakeup."""
     st.session_state["_live_poll_last_ts"] = time.monotonic()
     if has_pending_activity(snapshots):
         _fast_live_poller(coordinator)
-    elif snapshots:
-        _steady_live_poller(coordinator)

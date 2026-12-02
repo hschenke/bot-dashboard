@@ -24,8 +24,8 @@ _STATUS_SHORT: dict[ProbeStatus, str] = {
 }
 
 _TIER_BADGES: dict[str, str] = {
-    "free": "🆓 Free-Tier Key (kostenloser Standard)",
-    "paid": "💳 Paid-Tier Key (nur bei allow_paid=True / Paid-Modellen)",
+    "free": "🌱 Free-Tier Key (Standard, $0)",
+    "paid": "💰 Paid-Tier Key (Opt-In / Paid-Modelle)",
     "legacy": "🔁 Legacy-Fallback Key (Fallback für Free & Paid)",
     "tool": "🔧 Websearch / Tool API-Key",
 }

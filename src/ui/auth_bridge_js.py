@@ -48,12 +48,17 @@ export default function(component) {
   };
   const writeCookie = (doc, win, name, val, maxAge) => {
     try {
-      const sec = win?.location?.protocol === "https:" ? "; Secure" : "";
+      const isHttps = win?.location?.protocol === "https:";
+      const attrs = isHttps ? "; SameSite=None; Secure" : "; SameSite=Lax";
       if (maxAge > 0 && val) {
         const exp = new Date(Date.now() + maxAge * 1000).toUTCString();
-        doc.cookie = `${name}=${encodeURIComponent(val)}; max-age=${maxAge}; expires=${exp}; path=/; SameSite=Lax${sec}`;
+        doc.cookie = `${name}=${encodeURIComponent(val)}; max-age=${maxAge}; expires=${exp}; path=/${attrs}`;
       } else {
-        doc.cookie = `${name}=; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; SameSite=Lax${sec}`;
+        if (isHttps) {
+          doc.cookie = `${name}=; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; SameSite=None; Secure`;
+          doc.cookie = `${name}=; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; SameSite=Lax; Secure`;
+        }
+        doc.cookie = `${name}=; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; SameSite=Lax`;
         doc.cookie = `${name}=; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`;
       }
     } catch (_) {}
@@ -129,13 +134,15 @@ export default function(component) {
     return toB64Url(sig);
   };
 
-  const setAutoLoginPending = (pending) => {
+  const setRootFlag = (cls, enabled) => {
     for (const w of getWins()) {
       try {
-        w.document?.documentElement?.classList?.toggle("bot-dash-autologin-pending", Boolean(pending));
+        w.document?.documentElement?.classList?.toggle(cls, Boolean(enabled));
       } catch (_) {}
     }
   };
+  const setAutoLoginPending = (pending) => setRootFlag("bot-dash-autologin-pending", pending);
+  const setLoginReady = (ready) => setRootFlag("bot-dash-login-ready", ready);
   const action = String(data?.action || "noop");
   const cookieName = String(data?.cookieName || "bot_dashboard_auth_token");
   const maxAge = Number(data?.maxAge || 0);
@@ -146,16 +153,20 @@ export default function(component) {
 
   if (action === "save" && isValidToken(token)) {
     setAutoLoginPending(false);
+    setLoginReady(false);
     saveToken(cookieName, token, maxAge);
   } else if (action === "clear") {
     setAutoLoginPending(false);
+    setLoginReady(true);
     clearToken(cookieName);
     window.__botDashRestoreNonce = "";
     window.__botDashBindNonce = "";
   } else if (action === "noop") {
     setAutoLoginPending(false);
+    setLoginReady(true);
   } else if (action === "bind" && challenge) {
     setAutoLoginPending(false);
+    setLoginReady(false);
     if (nonce && window.__botDashBindNonce === nonce) return () => { cancelled = true; };
     window.__botDashBindNonce = nonce || challenge;
     (async () => {
@@ -182,6 +193,7 @@ export default function(component) {
     purgeLegacy(cookieName);
     const saved = readToken(cookieName, candidate);
     if (saved) {
+      setLoginReady(false);
       setAutoLoginPending(true);
       window.__botDashRestoreNonce = nonce || "restored";
       const sid = saved.split(":")[2] || "";
@@ -191,6 +203,7 @@ export default function(component) {
           if (cancelled) return;
           if (!pair) {
             setAutoLoginPending(false);
+            setLoginReady(true);
             setTriggerValue("restored", JSON.stringify({ kind: "restore", token: saved, missing_key: true, challenge }));
             return;
           }
@@ -204,12 +217,14 @@ export default function(component) {
         } catch (_) {
           if (!cancelled) {
             setAutoLoginPending(false);
+            setLoginReady(true);
             setTriggerValue("restored", JSON.stringify({ kind: "restore", token: saved, missing_key: true, challenge }));
           }
         }
       })();
     } else {
       setAutoLoginPending(false);
+      setLoginReady(true);
       if (candidate) {
         window.__botDashRestoreNonce = nonce || "empty";
         setTriggerValue("restored", JSON.stringify({ kind: "restore", empty: true, challenge }));

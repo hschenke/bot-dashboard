@@ -6,6 +6,7 @@ from typing import Any
 
 import streamlit as st
 from ai_brain import AIWebsearchBrain, BrainError, FleetAccessStatus, SecretStatusEntry
+from ai_brain.access import build_fleet_access_status
 
 from src.ui.formatters import format_iso_timestamp
 from src.ui.notifications import render_dismissible_alert
@@ -13,8 +14,8 @@ from src.ui.views.ai_secret_dialog import queue_secret_dialog_on_click
 from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
 
 _TIER_LABELS: dict[str, str] = {
-    "free": "🆓 Free",
-    "paid": "💳 Paid",
+    "free": "🌱 Free",
+    "paid": "💰 Paid",
     "legacy": "🔁 Legacy",
     "tool": "🔧 Tool",
 }
@@ -68,7 +69,7 @@ def _render_secret_table_rows(
 
 def _render_ai_keys_section(ai_entries: list[SecretStatusEntry], *, is_admin: bool) -> None:
     st.subheader("🧠 AI API-Keys")
-    st.caption("Free ($0) und Paid (Opt-In) strikt getrennt.")
+    st.caption("Free ($0) und Paid (Opt-In) getrennt.")
     has_vault_gemini = any(
         s.env_name in {"GEMINI_FREE_API_KEY", "GEMINI_PAID_API_KEY", "GEMINI_API_KEY"} and "Vault" in s.source
         for s in ai_entries
@@ -226,7 +227,11 @@ def render_vault_tab(
     resolved = statuses if statuses is not None else brain.list_secret_statuses()
     ai_entries = [s for s in resolved if s.category == "ai"]
     tool_entries = [s for s in resolved if s.category != "ai"]
-    fleet = brain.get_fleet_access_status(client_record=fleet_client_record)
+    fleet = (
+        build_fleet_access_status(fleet_client_record)
+        if statuses is not None
+        else brain.get_fleet_access_status(client_record=fleet_client_record)
+    )
 
     _render_ai_keys_section(ai_entries, is_admin=is_admin)
     st.divider()

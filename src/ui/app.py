@@ -11,6 +11,7 @@ from src.domain.enums import AuthRole
 from src.domain.models import AppFleetSnapshot
 from src.storage.repository import SqlDashboardRepository, create_dashboard_repository
 from src.ui.auth_view import enforce_authentication
+from src.ui.fleet_cache import build_fleet_cache_key, get_cached_fleet, set_cached_fleet
 from src.ui.styles import inject_global_styles
 from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
 from src.ui.views.ai_view import render_ai_view
@@ -32,10 +33,14 @@ def _sync_page_query_params(page_key: str) -> None:
             del st.query_params["page"]
     elif st.query_params.get("page") != page_key:
         st.query_params["page"] = page_key
-    if page_key != "ai" and "ai_brain_tabs" in st.query_params:
-        del st.query_params["ai_brain_tabs"]
-    if page_key != "db" and "db_view_tabs" in st.query_params:
-        del st.query_params["db_view_tabs"]
+    if page_key != "ai":
+        for param in ("tab", "ai_brain_tabs"):
+            if param in st.query_params:
+                del st.query_params[param]
+    if page_key != "db":
+        for param in ("db_tab", "db_view_tabs"):
+            if param in st.query_params:
+                del st.query_params[param]
 
 
 def _resolve_active_page() -> str:
@@ -53,22 +58,28 @@ def _select_nav_page(page_key: str) -> None:
     """Button-Callback (`on_click`): wechselt die Seite in genau einem Render-Durchlauf."""
     st.session_state["active_page"] = page_key
     _sync_page_query_params(page_key)
-    if page_key != "ai":
-        invalidate_ai_ui_cache()
 
 
 def _ensure_initial_snapshots(
+    settings: AppSettings,
     coordinator: FleetCheckCoordinator,
     get_repository: callable,  # type: ignore[valid-type]
 ) -> list[AppFleetSnapshot]:
+    cache_key = build_fleet_cache_key(settings)
+    st.session_state["_fleet_cache_key"] = cache_key
     if "fleet_snapshots" not in st.session_state:
-        with st.spinner("Checking Apps, Workers & DBs..."):
-            st.session_state["fleet_snapshots"] = coordinator.check_all_apps(
-                repository=get_repository()
-            )
-            st.session_state["fleet_discovery_error"] = getattr(
-                coordinator, "last_discovery_error", ""
-            )
+        cached = get_cached_fleet(settings)
+        if cached is not None:
+            snapshots_cached, err_cached = cached
+            st.session_state["fleet_snapshots"] = snapshots_cached
+            st.session_state["fleet_discovery_error"] = err_cached
+        else:
+            with st.spinner("Checking Apps, Workers & DBs..."):
+                fresh = coordinator.check_all_apps(repository=get_repository())
+                err = getattr(coordinator, "last_discovery_error", "")
+            st.session_state["fleet_snapshots"] = fresh
+            st.session_state["fleet_discovery_error"] = err
+            set_cached_fleet(settings, fresh, err, cache_key=cache_key)
     snapshots = list(st.session_state["fleet_snapshots"])
     pending_persist = st.session_state.pop("_persist_snapshot_indices", None)
     if pending_persist:
@@ -76,6 +87,12 @@ def _ensure_initial_snapshots(
         for idx in pending_persist:
             if 0 <= idx < len(snapshots):
                 repo.record_snapshot(snapshots[idx])
+        set_cached_fleet(
+            settings,
+            snapshots,
+            str(st.session_state.get("fleet_discovery_error", "") or ""),
+            cache_key=cache_key,
+        )
     return snapshots
 
 
@@ -90,7 +107,6 @@ def run_streamlit_app() -> None:
 
     settings: AppSettings = load_app_settings()
     role = enforce_authentication(settings)
-    coordinator = FleetCheckCoordinator(settings)
     repo_holder: dict[str, SqlDashboardRepository | None] = {"repo": None}
 
     def _get_repository() -> SqlDashboardRepository:
@@ -99,7 +115,6 @@ def run_streamlit_app() -> None:
         return repo_holder["repo"]
 
     try:
-        snapshots = _ensure_initial_snapshots(coordinator, _get_repository)
         selected_page = _resolve_active_page()
         _sync_page_query_params(selected_page)
 
@@ -125,19 +140,24 @@ def run_streamlit_app() -> None:
                     from src.ui.auth_view import clear_auth_cookie
 
                     clear_auth_cookie(settings)
-                    for param in ("page", "ai_brain_tabs", "db_view_tabs"):
+                    invalidate_ai_ui_cache()
+                    for param in ("page", "tab", "db_tab", "ai_brain_tabs", "db_view_tabs"):
                         if param in st.query_params:
                             del st.query_params[param]
                     st.session_state.pop("active_page", None)
                     st.session_state["just_logged_out"] = True
                     st.rerun()
 
+        if selected_page == "ai":
+            render_ai_view(settings, role=role)
+            return
+
+        coordinator = FleetCheckCoordinator(settings)
+        snapshots = _ensure_initial_snapshots(settings, coordinator, _get_repository)
         if selected_page == "dashboard":
             render_overview_view(snapshots, coordinator, _get_repository(), role)
-        elif selected_page == "db":
-            render_db_view(snapshots, coordinator=coordinator, repository=_get_repository())
         else:
-            render_ai_view(settings, role=role)
+            render_db_view(snapshots, coordinator=coordinator, repository=_get_repository())
     finally:
         if repo_holder["repo"] is not None:
             repo_holder["repo"].close()

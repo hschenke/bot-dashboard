@@ -12,6 +12,7 @@ from src.domain.enums import HealthStatus, WorkflowRunState
 from src.domain.exceptions import ProbeError
 from src.domain.models import AppFleetSnapshot
 from src.storage.repository import SqlDashboardRepository
+from src.ui.fleet_cache import set_cached_fleet
 from src.ui.task_overlay import run_with_task_overlay
 from src.ui.views.overview_feedback import (
     build_wake_feedback,
@@ -20,6 +21,12 @@ from src.ui.views.overview_feedback import (
 )
 
 _ACTIVE_WORKER_STATES = {WorkflowRunState.QUEUED, WorkflowRunState.RUNNING}
+
+
+def _sync_fleet_cache(snapshots: list[AppFleetSnapshot], discovery_error: str = "") -> None:
+    cache_key = st.session_state.get("_fleet_cache_key")
+    if isinstance(cache_key, tuple):
+        set_cached_fleet(None, snapshots, discovery_error, cache_key=cache_key)
 
 
 def _run_fleet_overlay(
@@ -52,8 +59,10 @@ def run_check_all_action(
                 lambda _cb: coordinator.check_all_apps(repository=repository),
             ),
         )
+        disc_err = getattr(coordinator, "last_discovery_error", "")
         st.session_state["fleet_snapshots"] = snapshots
-        st.session_state["fleet_discovery_error"] = getattr(coordinator, "last_discovery_error", "")
+        st.session_state["fleet_discovery_error"] = disc_err
+        _sync_fleet_cache(snapshots, disc_err)
         st.session_state.pop("overview_feedback", None)
     except Exception as exc:  # noqa: BLE001
         st.session_state["overview_feedback"] = {
@@ -93,6 +102,7 @@ def run_wake_all_action(
             ),
         )
         st.session_state["fleet_snapshots"] = updated
+        _sync_fleet_cache(updated, str(st.session_state.get("fleet_discovery_error", "") or ""))
         st.session_state["overview_feedback"] = build_wake_feedback(wake_results, updated)
     except Exception as exc:  # noqa: BLE001
         st.session_state["overview_feedback"] = {

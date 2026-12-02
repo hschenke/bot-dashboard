@@ -120,9 +120,9 @@ def _render_sequence_card(
     paid_spec = models_map.get(paid_top)
     paid_cost_tag = f" ({format_cost_per_query(paid_spec)}/Abfrage)" if paid_spec is not None else ""
     header_preview = (
-        f"{free_top} → 💳 {paid_top}{paid_cost_tag}"
+        f"{free_top} → 💰 {paid_top}{paid_cost_tag}"
         if paid_top != free_top
-        else f"{free_top} / 💳{paid_cost_tag}"
+        else f"{free_top} / 💰{paid_cost_tag}"
     )
 
     with st.expander(f"{title} · {header_preview}", expanded=False):
@@ -133,7 +133,7 @@ def _render_sequence_card(
 
         free_box = (
             '<div class="ai-seq-box">'
-            f'<div class="ai-seq-head"><span>🆓 Free ($0)</span><span>{html.escape(free_think)}</span></div>'
+            f'<div class="ai-seq-head"><span>🌱 Free ($0)</span><span>{html.escape(free_think)}</span></div>'
             f'<div class="ai-seq-pills">{_render_pills_html(m_ids, primary_cls="ai-seq-pill--primary", models_map=models_map, allow_paid=False)}</div>'
             f'<div class="ai-seq-meta"><b>Suche ({seq.max_search_tools}):</b> {_render_inline_tool_chain(s_ids, max_visible=5)}<br/>'
             f'<b>Scrape ({seq.max_pages_to_scrape if seq.enable_page_scraping else 0}p):</b> {_render_inline_tool_chain(e_ids, max_visible=3)}</div>'
@@ -142,7 +142,7 @@ def _render_sequence_card(
         paid_pages = (seq.max_pages_to_scrape + (1 if seq.tier != BrainTier.FAST else 0)) if seq.enable_page_scraping else 0
         paid_box = (
             '<div class="ai-seq-box ai-seq-box--paid">'
-            f'<div class="ai-seq-head"><span>💳 Paid Best-P/L</span><span>{html.escape(paid_think)}</span></div>'
+            f'<div class="ai-seq-head"><span>💰 Paid Best-P/L</span><span>{html.escape(paid_think)}</span></div>'
             f'<div class="ai-seq-pills">{_render_pills_html(pm_ids, primary_cls="ai-seq-pill--paid", models_map=models_map, allow_paid=True)}</div>'
             f'<div class="ai-seq-meta"><b>Suche ({seq.max_search_tools}):</b> {_render_inline_tool_chain(ps_ids, max_visible=5)}<br/>'
             f'<b>Scrape ({paid_pages}p{html.escape(paid_extra)}):</b> {_render_inline_tool_chain(pe_ids, max_visible=3)}</div>'

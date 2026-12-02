@@ -12,7 +12,7 @@ from ai_brain import (
     ProbeStatus,
     compute_model_power_score,
     compute_paid_value_score,
-    estimate_cost_per_query_cents,
+    estimate_cost_per_query_usd,
     format_model_budget_label,
 )
 
@@ -20,8 +20,8 @@ from src.ui.views.ai_sequences_tab import format_probe_badge
 from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
 
 _FILTER_ALL = "Alle"
-_FILTER_FREE = "🆓 Free"
-_FILTER_PAID = "💳 Paid"
+_FILTER_FREE = "🌱 Free"
+_FILTER_PAID = "💰 Paid"
 
 
 def _set_feedback(level: str, message: str) -> None:
@@ -206,11 +206,10 @@ def render_models_tab(
         {
             "Name": m.name,
             "Budget": format_model_budget_label(m),
-            "Tier": m.tier_hint.value.capitalize(),
             "Status": format_model_status_badge(m),
             "Power": compute_model_power_score(m),
             "P/L": compute_paid_value_score(m, BrainTier.STANDARD),
-            "Kosten/Abfrage": estimate_cost_per_query_cents(m),
+            "Kosten/Abfrage": estimate_cost_per_query_usd(m),
             "Diagnose": m.last_error or "–",
         }
         for m in visible
@@ -220,7 +219,6 @@ def render_models_tab(
         width="stretch",
         hide_index=True,
         column_config={
-            "Tier": st.column_config.TextColumn("Tier", width="small"),
             "Power": st.column_config.NumberColumn(
                 "Power",
                 format="%.1f",
@@ -234,12 +232,12 @@ def render_models_tab(
                 help="Preis-Leistungs-Score im Paid-Betrieb (Stärke, Latenz & Kosten je Abfrage).",
             ),
             "Kosten/Abfrage": st.column_config.NumberColumn(
-                "Paid ¢/Abfrage",
-                format="%.2f ¢",
+                "Paid $/Abfrage",
+                format="$%.3f",
                 width="small",
                 help=(
-                    "Paid-Schätzkosten in US-Cent pro typischer Standard-Abfrage (3.000 Input + 1.000 Output inkl. Thinking) "
-                    "— z. B. 1.20 ¢ = $0.012 (~83 Abfragen pro $1). Im Free-Tier immer $0."
+                    "Paid-Schätzkosten in USD pro Standard-Abfrage (3.000 Input + 1.000 Output inkl. Thinking) "
+                    "— z. B. $0.012 (~83 Abfragen pro $1). Free-Tier: $0."
                 ),
             ),
             "Budget": st.column_config.TextColumn("Budget", width="small"),
