@@ -3788,3 +3788,75 @@ def test_v026_all_app_variants_hardening_matrix(
     assert clean_err.count("[REDACTED]") >= 6
     brain.close()
 
+
+def test_v027_latency_aware_power_and_pl_scores_and_per_query_costs() -> None:
+    from ai_brain import (
+        AIModelSpec,
+        BrainTier,
+        ModelProvider,
+        ProbeStatus,
+        compute_latency_adjustment,
+        compute_model_power_score,
+        compute_paid_value_score,
+        estimate_cost_per_query_cents,
+        estimate_cost_per_query_usd,
+        estimate_model_capability,
+        format_cost_per_query,
+    )
+    from ai_brain.optimizer import compute_tool_quality
+
+    # 1. Ungemessene Latenz (0 ms) ist exakt neutral
+    assert compute_latency_adjustment(0) == 0.0
+    assert compute_latency_adjustment(800) > 0.0
+    assert compute_latency_adjustment(8500) < 0.0
+
+    # 2. Power & P/L berücksichtigen gemessene Latenz indirekt (schneller > langsamer bei gleicher Basis)
+    untested = AIModelSpec(
+        id="gemini-4-neon",
+        name="Gemini 4 Neon",
+        provider=ModelProvider.GOOGLE_GEMINI,
+        model_id="gemini-4-neon",
+        tier_hint=BrainTier.DEEP,
+        is_free=False,
+        last_latency_ms=0,
+    )
+    fast_neon = untested.model_copy(update={"last_latency_ms": 900})
+    slow_neon = untested.model_copy(update={"last_latency_ms": 8400})
+
+    assert compute_model_power_score(untested) == estimate_model_capability(untested)
+    assert compute_model_power_score(fast_neon) > compute_model_power_score(untested)
+    assert compute_model_power_score(untested) > compute_model_power_score(slow_neon)
+
+    for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
+        assert compute_paid_value_score(fast_neon, tier) > compute_paid_value_score(untested, tier)
+        assert compute_paid_value_score(untested, tier) > compute_paid_value_score(slow_neon, tier)
+
+    # 3. Realistische Kosten pro Abfrage (3k Input + 1k Output = 4k Tokens)
+    carbon = AIModelSpec(
+        id="gemini-4-carbon",
+        name="Gemini 4 Carbon",
+        provider=ModelProvider.GOOGLE_GEMINI,
+        model_id="gemini-4-carbon",
+        tier_hint=BrainTier.DEEP,
+        is_free=False,
+    )
+    free_gemma = AIModelSpec(
+        id="gemma-4-31b-it",
+        name="Gemma 4 31B",
+        provider=ModelProvider.GOOGLE_GEMINI,
+        model_id="gemma-4-31b-it",
+        tier_hint=BrainTier.STANDARD,
+        is_free=True,
+    )
+    assert estimate_cost_per_query_usd(carbon) == 0.032
+    assert estimate_cost_per_query_cents(carbon) == 3.2
+    assert format_cost_per_query(carbon) == "~3.2¢"
+    assert estimate_cost_per_query_cents(untested) == 2.4
+    assert format_cost_per_query(untested) == "~2.4¢"
+    assert estimate_cost_per_query_cents(free_gemma) == 0.0
+    assert format_cost_per_query(free_gemma) == "$0"
+
+    # 4. Tool-Score berücksichtigt Latenz weiterhin deutlich
+    assert compute_tool_quality(ProbeStatus.OK, 250, 5) > compute_tool_quality(ProbeStatus.OK, 5500, 5)
+
+

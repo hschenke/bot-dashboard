@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import streamlit as st
-from ai_brain import AIWebsearchBrain, BasicCheckReport, BrainError
+from ai_brain import AIWebsearchBrain, BrainError
 
 from src.ai.brain_bridge import create_dashboard_brain
 from src.config.settings import AppSettings
 from src.domain.enums import AuthRole
+from src.ui.notifications import emit_toast, render_dismissible_alert
 from src.ui.views.ai_logs_tab import render_logs_tab
 from src.ui.views.ai_models_tab import render_models_tab
 from src.ui.views.ai_secret_dialog import render_active_secret_dialog
@@ -48,23 +49,29 @@ def _flash(level: str, message: str) -> None:
     st.session_state["ai_brain_feedback"] = {"level": level, "message": message}
 
 
+def _dismiss_ai_feedback() -> None:
+    st.session_state.pop("ai_brain_feedback", None)
+
+
 def _render_feedback_banner() -> None:
-    feedback = st.session_state.pop("ai_brain_feedback", None)
+    feedback = st.session_state.get("ai_brain_feedback")
     if not isinstance(feedback, dict):
         return
-    level, msg = str(feedback.get("level") or "info"), str(feedback.get("message") or "").strip()
-    if msg:
-        getattr(st, level if level in {"success", "warning", "error"} else "info")(msg)
-
-
-def _format_basic_check_caption(report: BasicCheckReport | None) -> str:
-    if report is None:
-        return "Basic-Check: ⚪ Ausstehend"
-    executed = report.passed_count + report.failed_count
-    scope_lbl = "Free+Paid" if report.include_paid else "Free"
-    if report.failed_count == 0:
-        return f"Basic-Check: 🟢 {report.passed_count}/{executed} {scope_lbl} OK"
-    return f"Basic-Check: 🔴 {report.passed_count}/{executed} {scope_lbl} ({report.failed_count} Fehler)"
+    level = str(feedback.get("level") or "info")
+    msg = str(feedback.get("message") or "").strip()
+    if not msg:
+        st.session_state.pop("ai_brain_feedback", None)
+        return
+    if level in {"success", "info"}:
+        st.session_state.pop("ai_brain_feedback", None)
+        emit_toast(level, msg)
+        return
+    render_dismissible_alert(
+        level,
+        msg,
+        key="ai_brain_feedback",
+        on_dismiss=_dismiss_ai_feedback,
+    )
 
 
 def _run_pipeline_action(
@@ -109,35 +116,7 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
     brain = create_dashboard_brain(settings)
     try:
         ui_state, secret_statuses = load_cached_ui_state(brain)
-        models, tools, seqs, latest_bench, latest_basic = (
-            ui_state.models,
-            ui_state.tools,
-            ui_state.sequences,
-            ui_state.latest_benchmark,
-            ui_state.latest_basic_check,
-        )
-        paid_ready = any(s.is_configured and s.key_tier == "paid" for s in secret_statuses)
-        free_ready = any(s.is_configured and s.key_tier in {"free", "legacy"} for s in secret_statuses)
-        paid_count = sum(1 for m in models if m.enabled and not m.is_free)
-        st.caption(
-            f"Free: {'🟢 Ready' if free_ready else '⚪ Key missing'} · "
-            f"Paid Frontier: {'🟢 Ready' if paid_ready else '⚪ Opt-In Key missing'} ({paid_count} Paid-Modelle) · "
-            f"{_format_basic_check_caption(latest_basic)}"
-        )
-
-        with st.container(key="ai_kpi_row"):
-            k1, k2, k3 = st.columns(3)
-            with k1:
-                st.metric("AI-Modelle", f"{sum(1 for m in models if m.enabled)} / {len(models)}")
-            with k2:
-                st.metric("Tools", f"{sum(1 for t in tools if t.enabled)} / {len(tools)}")
-            with k3:
-                bench_txt = (
-                    f"{latest_bench.healthy_tools_count}T / {latest_bench.healthy_models_count}M OK"
-                    if latest_bench
-                    else "Kein Testlauf"
-                )
-                st.metric("Letzter Testlauf", bench_txt, help="Letztes Benchmark-Ergebnis (gesunde Tools / Modelle).")
+        models, tools, seqs = ui_state.models, ui_state.tools, ui_state.sequences
 
         run_pipeline = st.button(
             "🚀 Sync & Optimize",
@@ -150,7 +129,7 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
             ),
         )
 
-        with st.expander("⚙️ Ablauf-Optionen (Schritte, Kontingent & Paid-Option)", expanded=False):
+        with st.expander("⚙️ Ablauf-Optionen", expanded=False):
             with st.container(key="ai_opt_steps_row"):
                 s1, s2, s3, s4 = st.columns(4)
                 with s1:
@@ -162,14 +141,14 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 with s4:
                     step_prune = st.checkbox("🧹 Prune Failing", value=True, key="ai_opt_prune", disabled=not is_admin)
             include_quota_tools = st.checkbox(
-                "🎟️ Kontingent-Tools im Benchmark mittesten (verbraucht 1 Query/Session)",
+                "🎟️ Kontingent-Tools mittesten",
                 value=False,
                 key="ai_opt_include_quota_tools",
                 disabled=not is_admin,
                 help="Standardmäßig AUS zum Schonen begrenzter Free-Kontingente (Tavily, Serper, Firecrawl, Browserbase, Grounding).",
             )
             include_paid = st.checkbox(
-                "💳 Paid-Konstrukte in Discover, Benchmark & Basic Check einbeziehen (Best-P/L · minimale Kosten)",
+                "💳 Paid-Modelle & Checks einbeziehen",
                 value=False,
                 key="ai_opt_include_paid",
                 disabled=not is_admin,

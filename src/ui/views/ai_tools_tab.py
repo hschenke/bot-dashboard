@@ -64,9 +64,7 @@ def render_tools_tab(
     rows = [
         {
             "Name": t.name,
-            "ID": t.id,
             "Status": format_probe_badge(t.last_status, enabled=t.enabled),
-            "Latenz (ms)": t.last_latency_ms,
             "Score": t.quality_score,
             "Key": t.api_key_env or "Keyless",
             "Kontingent / Kosten": format_quota_label(
@@ -82,14 +80,15 @@ def render_tools_tab(
         width="stretch",
         hide_index=True,
         column_config={
-            "Latenz (ms)": st.column_config.NumberColumn("Latenz", format="%d ms", width="small"),
-            "Score": st.column_config.NumberColumn("Score", format="%.1f", width="small"),
+            "Score": st.column_config.NumberColumn(
+                "Score",
+                format="%.1f",
+                width="small",
+                help="Gesamtscore 0–100 aus Ertrag, Verlässlichkeit & Antwortzeit (Latenz).",
+            ),
         },
     )
-    st.caption(
-        "ℹ️ Kontingent-Tools (Gemini Search/Maps 5.000/Mo, Tavily 1.000/Mo, Serper 2.500, Firecrawl 1.000/Mo, Browserbase 60/Mo) "
-        "werden im Benchmark geschont und im Echtbetrieb passiv mitgemessen."
-    )
+    st.caption("ℹ️ Kontingent-Tools werden im Benchmark geschont und im Echtbetrieb passiv mitgezählt.")
 
     if any(t.last_status == ProbeStatus.AUTH_MISSING for t in resolved):
         st.caption("ℹ️ Fehlende Tool API-Keys werden im Tab **🔐 Vault** verwaltet.")

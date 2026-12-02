@@ -561,3 +561,60 @@ def test_apptest_mobile_first_overview_multi_workflow_and_db_view() -> None:
 
     # Keine "Web-App öffnen"-Buttons im Expander
     assert not any("Web-App öffnen" in b.label for b in at.button)
+
+
+def test_overview_feedback_uses_toast_for_routine_success_and_dismissible_banner_for_pending_or_warnings() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    def _app() -> None:
+        from src.ui.views.overview_feedback import render_feedback_banner
+
+        render_feedback_banner()
+
+    # 1. Abgeschlossene Routine-Meldung ("Online & Awake") -> kurzes Toast-Popup, KEIN Dauer-Banner
+    at = AppTest.from_function(_app)
+    at.session_state["overview_feedback"] = {
+        "level": "success",
+        "message": "Online & Awake: Alert Bot, Research Bot, YouTube Upload Bot.",
+        "wake_titles": [],
+        "worker_titles": [],
+    }
+    at = at.run()
+    assert not at.exception
+    assert any("Online & Awake: Alert Bot" in t.value for t in at.toast)
+    assert len(at.success) == 0
+    assert "overview_feedback" not in at.session_state
+
+    # 2. Laufendes Live-Update ("Booting") -> wegklickbares Banner (✕), Polling-Liste bleibt intakt
+    at.session_state["overview_feedback"] = {
+        "level": "success",
+        "message": "Wakeup gesendet (HTTP 204): Alert Bot startet (Live-Update aktiv).",
+        "wake_titles": ["Alert Bot"],
+        "worker_titles": [],
+    }
+    at = at.run()
+    assert not at.exception
+    assert len(at.success) == 1
+    dismiss_btn = next(b for b in at.button if b.key == "dismiss_btn_overview_feedback")
+    at = dismiss_btn.click().run()
+    assert not at.exception
+    assert len(at.success) == 0
+    assert at.session_state["overview_feedback"]["dismissed"] is True
+    assert at.session_state["overview_feedback"]["wake_titles"] == ["Alert Bot"]
+
+    # 3. Fehler-/Warn-Meldung -> wegklickbares Banner (✕) entfernt State vollständig
+    at.session_state["overview_feedback"] = {
+        "level": "warning",
+        "message": "Failed: Alert Bot (Timeout).",
+        "wake_titles": [],
+        "worker_titles": [],
+    }
+    at = at.run()
+    assert not at.exception
+    assert len(at.warning) == 1
+    dismiss_warn = next(b for b in at.button if b.key == "dismiss_btn_overview_feedback")
+    at = dismiss_warn.click().run()
+    assert not at.exception
+    assert len(at.warning) == 0
+    assert "overview_feedback" not in at.session_state
+

@@ -10,6 +10,7 @@ from src.domain.enums import WorkflowRunState
 from src.domain.models import AppFleetSnapshot, WorkflowRunSummary
 from src.security.sanitization import sanitize_display_url
 from src.ui.formatters import format_workflow_badge
+from src.ui.notifications import emit_toast, render_dismissible_alert
 
 _ACTIVE_WORKER_STATES = {WorkflowRunState.QUEUED, WorkflowRunState.RUNNING}
 
@@ -116,6 +117,7 @@ def update_single_snapshot_state(idx: int, updated: AppFleetSnapshot) -> None:
     if updated.spec.title in wake_titles and updated.url_check.is_streamlit_awake:
         remaining = [t for t in wake_titles if t != updated.spec.title]
         feedback["wake_titles"] = remaining
+        feedback.pop("dismissed", None)
         feedback["message"] = (
             f"Online & Awake: {updated.spec.title}."
             if not remaining
@@ -124,15 +126,30 @@ def update_single_snapshot_state(idx: int, updated: AppFleetSnapshot) -> None:
         st.session_state["overview_feedback"] = feedback
 
 
-def render_feedback_banner() -> None:
-    """Zeigt genau ein kompaktes Status-Banner direkt unter den Top-Buttons."""
-    feedback = st.session_state.get("overview_feedback")
-    if not isinstance(feedback, dict) or not feedback.get("message"):
-        return
-    level, message = str(feedback.get("level", "success")), str(feedback["message"])
-    if level == "error":
-        st.error(message)
-    elif level == "warning":
-        st.warning(message)
+def dismiss_overview_feedback() -> None:
+    """Schließt das sichtbare Übersichts-Banner (laufendes Hintergrund-Polling bleibt intakt)."""
+    raw = st.session_state.get("overview_feedback")
+    if isinstance(raw, dict) and (raw.get("wake_titles") or raw.get("worker_titles")):
+        st.session_state["overview_feedback"] = {**raw, "dismissed": True}
     else:
-        st.success(message)
+        st.session_state.pop("overview_feedback", None)
+
+
+def render_feedback_banner() -> None:
+    """Zeigt Routine-Bestätigungen als kurzes Toast-Popup und wichtige Hinweise wegklickbar an."""
+    feedback = st.session_state.get("overview_feedback")
+    if not isinstance(feedback, dict) or not feedback.get("message") or feedback.get("dismissed"):
+        return
+    level = str(feedback.get("level", "success"))
+    message = str(feedback["message"])
+    has_pending = bool(feedback.get("wake_titles") or feedback.get("worker_titles"))
+    if not has_pending and level in {"success", "info"}:
+        st.session_state.pop("overview_feedback", None)
+        emit_toast(level, message)
+        return
+    render_dismissible_alert(
+        level,
+        message,
+        key="overview_feedback",
+        on_dismiss=dismiss_overview_feedback,
+    )

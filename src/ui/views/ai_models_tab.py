@@ -10,9 +10,9 @@ from ai_brain import (
     BrainTier,
     ModelProvider,
     ProbeStatus,
+    compute_model_power_score,
     compute_paid_value_score,
-    estimate_blended_cost_per_1m,
-    estimate_model_capability,
+    estimate_cost_per_query_cents,
     format_model_budget_label,
 )
 
@@ -160,7 +160,7 @@ def render_models_tab(
 ) -> None:
     """Zeigt alle registrierten Free- & Paid-Frontier AI-Modelle (Power-sortiert) inkl. Einzel-Test."""
     resolved = models if models is not None else brain.list_models()
-    sorted_models = sorted(resolved, key=lambda m: (estimate_model_capability(m), m.is_free, m.id), reverse=True)
+    sorted_models = sorted(resolved, key=lambda m: (compute_model_power_score(m), m.is_free, m.id), reverse=True)
 
     free_cnt = sum(1 for m in sorted_models if m.is_free)
     paid_cnt = sum(1 for m in sorted_models if not m.is_free)
@@ -188,10 +188,9 @@ def render_models_tab(
             "Budget": format_model_budget_label(m),
             "Tier": m.tier_hint.value.capitalize(),
             "Status": format_probe_badge(m.last_status, enabled=m.enabled),
-            "Power": estimate_model_capability(m),
+            "Power": compute_model_power_score(m),
             "P/L": compute_paid_value_score(m, BrainTier.STANDARD),
-            "Latenz (ms)": m.last_latency_ms,
-            "Kosten (~$/1M)": estimate_blended_cost_per_1m(m),
+            "Kosten/Abfrage": estimate_cost_per_query_cents(m),
             "Diagnose": m.last_error or "–",
         }
         for m in visible
@@ -202,10 +201,24 @@ def render_models_tab(
         hide_index=True,
         column_config={
             "Tier": st.column_config.TextColumn("Tier", width="small"),
-            "Power": st.column_config.NumberColumn("Power", format="%.1f", width="small", help="Reine Modellstärke 0–100 (höher = leistungsfähiger)."),
-            "P/L": st.column_config.NumberColumn("P/L", format="%.1f", width="small", help="Preis-Leistungs-Score im Paid-Betrieb (höher = besseres Verhältnis aus Stärke & Token-Kosten)."),
-            "Latenz (ms)": st.column_config.NumberColumn("Latenz", format="%d ms", width="small"),
-            "Kosten (~$/1M)": st.column_config.NumberColumn("$/1M", format="$%.2f", width="small", help="Geschätzte Mischkosten je 1M Tokens (75 % Input + 25 % Output)."),
+            "Power": st.column_config.NumberColumn(
+                "Power",
+                format="%.1f",
+                width="small",
+                help="Effektive Modellstärke 0–100 (Basis-Stärke inkl. gemessener Latenz).",
+            ),
+            "P/L": st.column_config.NumberColumn(
+                "P/L",
+                format="%.1f",
+                width="small",
+                help="Preis-Leistungs-Score im Paid-Betrieb (Stärke, Latenz & Kosten je Abfrage).",
+            ),
+            "Kosten/Abfrage": st.column_config.NumberColumn(
+                "~/Abfrage",
+                format="%.2f ¢",
+                width="small",
+                help="Geschätzte Kosten pro typischer Abfrage (3.000 Input + 1.000 Output Tokens, in US-Cent).",
+            ),
             "Budget": st.column_config.TextColumn("Budget", width="small"),
         },
     )

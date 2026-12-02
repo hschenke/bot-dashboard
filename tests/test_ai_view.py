@@ -55,10 +55,14 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     headers = [h.value for h in at.header]
     assert "🧠 AI-Brain" in headers
 
-    metric_labels = [m.label for m in at.metric]
-    assert metric_labels[:3] == ["AI-Modelle", "Tools", "Letzter Testlauf"]
+    # Bild 1: Top-Status-Caption & 3er KPI-Block (AI-Modelle, Tools, Letzter Testlauf) komplett entfernt
+    top_metric_labels = [m.label for m in at.metric]
+    assert "AI-Modelle" not in top_metric_labels
+    assert "Tools" not in top_metric_labels
+    assert "Letzter Testlauf" not in top_metric_labels
     assert not any("Speicher-Backend" in c.value for c in at.caption)
-    assert any("Basic-Check:" in c.value for c in at.caption)
+    assert not any("Paid Frontier:" in c.value for c in at.caption)
+    assert not any("Basic-Check:" in c.value for c in at.caption)
 
     # 1 vereinter Ablauf-Button statt 4 Einzelbuttons; Clean Previews & Retry Excluded entfernt
     btn_labels = [b.label for b in at.button]
@@ -102,18 +106,23 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
         assert exp.proto.expanded is False
         assert "0% Kosten" not in exp.label
 
-    # Tab 1 (AI) & Tab 2 (Tools): Tabellen intakt, Einzel-Test-Button vorhanden & KEINE API-Key-Buttons außerhalb von Vault
+    # Tab 1 (AI) & Tab 2 (Tools): ohne Latenz-/ID-Spalten, mit Kosten/Abfrage & Einzel-Test-Button
     assert not any("0%-Standard" in c.value for c in at.tabs[1].caption)
     models_df = at.tabs[1].dataframe[0].value
     tools_df = at.tabs[2].dataframe[0].value
-    assert "Latenz (ms)" in models_df.columns
-    assert "Kosten (~$/1M)" in models_df.columns
+    assert "Latenz (ms)" not in models_df.columns
+    assert "Kosten (~$/1M)" not in models_df.columns
+    assert "Kosten/Abfrage" in models_df.columns
     assert "Budget" in models_df.columns
     assert any("Free Tier" in str(val) for val in models_df["Budget"])
+    assert "ID" not in tools_df.columns
+    assert "Latenz (ms)" not in tools_df.columns
+    assert "Score" in tools_df.columns
     assert "Kontingent / Kosten" in tools_df.columns
-    assert "searxng_public" in list(tools_df["ID"])
-    assert "gemini_google_maps" in list(tools_df["ID"])
-    assert "brave_search" not in list(tools_df["ID"])
+    tool_sel = next(s for s in at.tabs[2].selectbox if s.key == "ai_tool_quick_sel")
+    assert "searxng_public" in list(tool_sel.options)
+    assert "gemini_google_maps" in list(tool_sel.options)
+    assert "brave_search" not in list(tool_sel.options)
     assert any("5000/5000/Mo" in str(val) for val in tools_df["Kontingent / Kosten"])
     assert any(b.key == "ai_tool_probe_btn" and b.label == "🧪 Testen" for b in at.tabs[2].button)
 
@@ -125,7 +134,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "Free-Tier API-Key Env" in model_inputs
     assert "Paid-Tier API-Key Env (optional)" in model_inputs
 
-    # Tab 3 (Vault): enthält Free-Tier-, Paid-Tier-, Tool-Keys (ohne Brave!) & 1 gemeinsamen Flotten-Key ohne feste App-Namen
+    # Tab 3 (Vault): kompakt ohne Modell-Auflistungen, mit Free/Paid/Tool-Keys & 1 Flotten-Key
     vault_btn_keys = [b.key for b in at.tabs[3].button]
     assert "ai_vault_row_btn_GEMINI_FREE_API_KEY" in vault_btn_keys
     assert "ai_vault_row_btn_GEMINI_PAID_API_KEY" in vault_btn_keys
@@ -138,7 +147,10 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "ai_vault_row_btn_BROWSERBASE_API_KEY" in vault_btn_keys
     assert "ai_fleet_issue_btn" in vault_btn_keys
     assert any(b.label == "🔒 Secret sicher speichern / ersetzen" for b in at.tabs[3].button)
-    vault_texts = [s.value for s in at.tabs[3].subheader] + [c.value for c in at.tabs[3].caption] + [m.value for m in at.tabs[3].markdown]
+    vault_captions = [c.value for c in at.tabs[3].caption]
+    assert not any("Model:" in cap for cap in vault_captions)
+    assert any(cap == "Nicht gesetzt" for cap in vault_captions)
+    vault_texts = [s.value for s in at.tabs[3].subheader] + vault_captions + [m.value for m in at.tabs[3].markdown]
     assert not any(name in txt for txt in vault_texts for name in ("News-Bot", "Research-Bot", "Alert-Bot", "alle 3 Apps"))
 
     # Tab 4 (Logs): generische Info-Texte ohne Check-Tab-Verweis und ohne feste 3-App-Namen
@@ -313,7 +325,8 @@ def test_ai_vault_tab_secret_dialog_and_three_app_token_management(
     at = save_and_test_btn.click().run()
     assert not at.exception
     assert "ai_active_dialog_env" not in at.session_state
-    assert any("BROWSERBASE_API_KEY" in s.value and "OK" in s.value for s in at.success)
+    assert any("BROWSERBASE_API_KEY" in t.value and "OK" in t.value for t in at.toast)
+    assert len(at.success) == 0
 
     reopened = create_dashboard_brain(AppSettings(brain_sqlite_path=str(db_file)))
     assert reopened._secrets.resolve_key("BROWSERBASE_API_KEY") == "bb_live_dialog_key_777"  # noqa: SLF001
@@ -385,7 +398,7 @@ def test_app_sidebar_has_three_pages_ai_brain_and_divider_before_logout(
     assert active_ai_btn.proto.type == "primary"
 
 
-def test_no_deprecated_use_container_width_and_mobile_ai_kpi_css() -> None:
+def test_no_deprecated_use_container_width_and_modern_ui_css() -> None:
     from src.ui.styles import _STATIC_CSS
 
     src_root = Path(__file__).resolve().parent.parent / "src"
@@ -395,7 +408,8 @@ def test_no_deprecated_use_container_width_and_mobile_ai_kpi_css() -> None:
         if "use_container_width" in p.read_text(encoding="utf-8")
     ]
     assert offenders == []
-    assert ".st-key-ai_kpi_row div[data-testid=\"stHorizontalBlock\"]" in _STATIC_CSS
+    assert ".st-key-ai_kpi_row" not in _STATIC_CSS
+    assert "st-key-dismissible_alert_" in _STATIC_CSS
 
 
 def test_ai_ui_cache_prevents_redundant_loads_and_invalidates_on_write(tmp_path: Path) -> None:
@@ -419,10 +433,9 @@ def test_ai_ui_cache_prevents_redundant_loads_and_invalidates_on_write(tmp_path:
     brain.close()
 
 
-def test_ai_view_basic_check_caption_and_quota_reset_in_tools_tab(
+def test_ai_view_quota_reset_and_dismissible_warning_banner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ai_brain.models import BenchmarkEntry, BenchmarkReport, ProbeStatus
     from ai_brain.quotas import record_quota_usage
     from streamlit.testing.v1 import AppTest
 
@@ -430,43 +443,6 @@ def test_ai_view_basic_check_caption_and_quota_reset_in_tools_tab(
     monkeypatch.setenv("BRAIN_SQLITE_PATH", str(db_file))
     repo = create_brain_repository(sqlite_path=db_file)
     record_quota_usage(repo, tool_counts={"gemini_google_maps": 25})
-    repo.save_benchmark_run(
-        BenchmarkReport(
-            run_id="bench_kpi_run",
-            started_at="2026-11-18T10:00:00+00:00",
-            finished_at="2026-11-18T10:00:05+00:00",
-            test_query="Python AI",
-            test_url="https://de.wikipedia.org/wiki/Python",
-            entries=[
-                BenchmarkEntry(
-                    item_type="tool",
-                    item_id="yahoo_search",
-                    name="Yahoo Search",
-                    status=ProbeStatus.OK,
-                    latency_ms=120,
-                    result_count=5,
-                    quality_score=91.5,
-                    details="5 Treffer",
-                )
-            ],
-            healthy_tools_count=1,
-            healthy_models_count=2,
-        )
-    )
-    repo.save_basic_check_report(
-        BasicCheckReport(
-            checked_at="2026-11-18T10:00:08+00:00",
-            include_paid=True,
-            items=[
-                BasicCheckItem(check_id="free_search", label="Search (Free · Fast)", scope="free", passed=True),
-                BasicCheckItem(check_id="paid_ask", label="Ask E2E (Paid · Standard)", scope="paid", passed=True, estimated_cost_usd=0.0012),
-            ],
-            passed_count=2,
-            failed_count=0,
-            skipped_count=0,
-            total_cost_usd=0.0012,
-        )
-    )
     repo.close()
 
     def _app() -> None:
@@ -482,18 +458,27 @@ def test_ai_view_basic_check_caption_and_quota_reset_in_tools_tab(
     assert not at.exception
     assert len(at.tabs) == 5
 
-    # KPI-Leiste & Status-Caption zeigen Benchmark-Stand + automatischen Basic-Check
-    assert any(m.label == "Letzter Testlauf" and m.value == "1T / 2M OK" for m in at.metric)
-    assert any("Basic-Check: 🟢 2/2 Free+Paid OK" in c.value for c in at.caption)
+    # Keine Top-KPI-Boxen mehr oberhalb der Tabs
+    assert not any(m.label in {"AI-Modelle", "Tools", "Letzter Testlauf"} for m in at.metric)
 
-    # Tools-Tab (tabs[2]) zeigt Kontingent & Reset-Button
+    # Tools-Tab (tabs[2]) zeigt Kontingent & Reset-Button (Bestätigung als Toast)
     tools_df_before = at.tabs[2].dataframe[0].value
     assert any("4975/5000/Mo" in str(v) for v in tools_df_before["Kontingent / Kosten"])
     reset_q_btn = next(b for b in at.tabs[2].button if b.key == "ai_reset_usage_quotas_btn")
     at = reset_q_btn.click().run()
     assert not at.exception
+    assert any("Free-Kontingent-Zähler zurückgesetzt" in t.value for t in at.toast)
     tools_df_after = at.tabs[2].dataframe[0].value
     assert any("5000/5000/Mo" in str(v) for v in tools_df_after["Kontingent / Kosten"])
+
+    # Warnungen im AI-Brain sind wegklickbar (✕ Button)
+    at.session_state["ai_brain_feedback"] = {"level": "warning", "message": "Test-Warnung zum Wegklicken"}
+    at = at.run()
+    assert any("Test-Warnung zum Wegklicken" in w.value for w in at.warning)
+    dismiss_btn = next(b for b in at.button if b.key == "dismiss_btn_ai_brain_feedback")
+    at = dismiss_btn.click().run()
+    assert not at.exception
+    assert not any("Test-Warnung zum Wegklicken" in w.value for w in at.warning)
 
 
 def test_ai_vault_shows_gemini_env_redundancy_and_readonly_dialog_hint(
@@ -517,6 +502,11 @@ def test_ai_vault_shows_gemini_env_redundancy_and_readonly_dialog_hint(
     at = AppTest.from_function(_app).run()
     assert not at.exception
     assert any("App Settings → Secrets" in i.value for i in at.tabs[3].info)
+    # Legacy-Hinweis im Vault ist wegklickbar
+    dismiss_legacy = next(b for b in at.tabs[3].button if b.key == "dismiss_btn_vault_legacy_gemini")
+    at = dismiss_legacy.click().run()
+    assert not at.exception
+    assert not any("App Settings → Secrets" in i.value for i in at.tabs[3].info)
 
     # Klick auf Legacy GEMINI_API_KEY (stammt nur aus ENV/Secrets) zeigt klaren Hinweis statt Dialog-Lösch-Button
     legacy_btn = next(b for b in at.tabs[3].button if b.key == "ai_vault_row_btn_GEMINI_API_KEY")
@@ -560,7 +550,7 @@ def test_ai_tools_tab_single_tool_probe_button(
     probe_btn = next(b for b in at.tabs[2].button if b.key == "ai_tool_probe_btn")
     at = probe_btn.click().run()
     assert not at.exception
-    assert any("browserbase_fetch" in s.value and "OK" in s.value for s in at.success)
+    assert any("browserbase_fetch" in t.value and "OK" in t.value for t in at.toast)
 
     reopened = create_dashboard_brain(AppSettings(brain_sqlite_path=str(db_file)))
     bb = reopened.get_tool("browserbase_fetch")
@@ -705,21 +695,24 @@ def test_ai_view_v024_models_filter_single_probe_and_paid_sequences(
     assert not at.exception
     assert len(at.tabs) == 5
 
-    # 1. Sequencing-Tab zeigt Free-vs-Paid-Karten inkl. Kosten-Badge & aufklappbarem +N-Details (ohne manuellen Editor)
+    # 1. Sequencing-Tab zeigt Free-vs-Paid-Karten inkl. Pro-Abfrage-Kosten & aufklappbarem +N-Details
     seq_markdowns = "\n".join(m.value for m in at.tabs[0].markdown)
     assert "ai-seq-grid" in seq_markdowns
     assert "ai-seq-box--paid" in seq_markdowns
     assert "Paid Best-P/L" in seq_markdowns
-    assert "~$" in seq_markdowns and "/1M" in seq_markdowns
+    assert "¢/Abfrage" in seq_markdowns
+    assert "/1M" not in seq_markdowns
     assert "gemini-4-neon" in seq_markdowns
     assert '<details class="ai-seq-more">' in seq_markdowns
     assert len(at.tabs[0].text_input) == 0
 
-    # 2. AI-Tab zeigt alle 11 Werkskatalog-Modelle inkl. Power + P/L-Score, Free/Paid-Filter & Einzel-Test-Button
+    # 2. AI-Tab zeigt alle 11 Werkskatalog-Modelle inkl. Power, P/L, Kosten/Abfrage (ohne Latenz-Spalte)
     all_models_df = at.tabs[1].dataframe[0].value
     assert len(all_models_df) == 11
     assert "Power" in list(all_models_df.columns)
     assert "P/L" in list(all_models_df.columns)
+    assert "Kosten/Abfrage" in list(all_models_df.columns)
+    assert "Latenz (ms)" not in list(all_models_df.columns)
     budget_radio = next(r for r in at.tabs[1].radio if r.key == "ai_models_budget_filter")
     at = budget_radio.set_value("💳 Paid").run()
     assert not at.exception
@@ -727,26 +720,27 @@ def test_ai_view_v024_models_filter_single_probe_and_paid_sequences(
     assert len(paid_df) == 3
     assert set(paid_df["Name"]) == {"Gemini 4 Carbon", "Gemini 4 Neon", "Gemini 4 Argon"}
 
-    # Einzel-Test für Paid-Modell gemini-4-carbon
+    # Einzel-Test für Paid-Modell gemini-4-carbon (Routine-Erfolg als Toast-Popup)
     model_sel = next(s for s in at.tabs[1].selectbox if s.key == "ai_model_quick_sel")
     at = model_sel.set_value("gemini-4-carbon").run()
     probe_btn = next(b for b in at.tabs[1].button if b.key == "ai_model_probe_btn")
     at = probe_btn.click().run()
     assert not at.exception
-    assert any("gemini-4-carbon" in s.value and "OK" in s.value for s in at.success)
+    assert any("gemini-4-carbon" in t.value and "OK" in t.value for t in at.toast)
 
     reopened = create_dashboard_brain(AppSettings(brain_sqlite_path=str(db_file)))
     carbon = reopened.get_model("gemini-4-carbon")
     assert carbon is not None and carbon.last_status == ProbeStatus.OK
     reopened.close()
 
-    # 3. Mobile-First, Streamlit-Header-Clearance & kompakte nicht-abschneidende KPI-CSS-Selektoren sind verankert
+    # 3. Mobile-First, Streamlit-Header-Clearance & Dismissible-Alert-CSS-Selektoren sind verankert
     for css_hook in (
         "ai_opt_steps_row",
         "ai_logs_kpi_row",
         "ai_model_actions",
         "ai_tool_actions",
         "ai_vault_list_",
+        "dismissible_alert_",
         ".ai-seq-grid",
         "details.ai-seq-more",
         "text-overflow: clip",

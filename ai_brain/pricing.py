@@ -61,14 +61,25 @@ _MINI_WORD_RE = re.compile(r"(?:^|[-_/: ])mini(?:$|[-_/: ])")
 _PAID_ONLY_PRO_RE = re.compile(r"(?:^|[-_/: ])pro(?:$|[-_/: ])")
 _PAID_ONLY_MARKERS = ("deep-research", "argon", "carbon", "neon", "ultra")
 
+# Realistische Referenzgröße pro typischer Bot-Abfrage (3.000 Input + 1.000 Output Tokens = 4k Tokens).
+TYPICAL_QUERY_INPUT_TOKENS = 3000
+TYPICAL_QUERY_OUTPUT_TOKENS = 1000
+
 __all__ = [
+    "TYPICAL_QUERY_INPUT_TOKENS",
+    "TYPICAL_QUERY_OUTPUT_TOKENS",
     "compute_capability_adjustment",
     "compute_cost_score",
+    "compute_latency_adjustment",
+    "compute_model_power_score",
     "compute_paid_power_score",
     "compute_paid_value_score",
     "compute_value_score",
     "estimate_blended_cost_per_1m",
+    "estimate_cost_per_query_cents",
+    "estimate_cost_per_query_usd",
     "estimate_model_capability",
+    "format_cost_per_query",
     "format_model_budget_label",
     "infer_model_is_free",
     "is_small_capacity_model",
@@ -140,6 +151,68 @@ def estimate_blended_cost_per_1m(model: AIModelSpec) -> float:
     return round(0.75 * in_cost + 0.25 * out_cost, 2)
 
 
+def estimate_cost_per_query_usd(
+    model: AIModelSpec,
+    *,
+    input_tokens: int = TYPICAL_QUERY_INPUT_TOKENS,
+    output_tokens: int = TYPICAL_QUERY_OUTPUT_TOKENS,
+) -> float:
+    """Schätzt realistische Kosten in USD pro typischer Bot-Abfrage (Standard: 3k Input + 1k Output)."""
+    in_cost, out_cost = resolve_model_token_costs(model)
+    usd = (max(0, input_tokens) * in_cost + max(0, output_tokens) * out_cost) / 1_000_000.0
+    return round(usd, 6)
+
+
+def estimate_cost_per_query_cents(
+    model: AIModelSpec,
+    *,
+    input_tokens: int = TYPICAL_QUERY_INPUT_TOKENS,
+    output_tokens: int = TYPICAL_QUERY_OUTPUT_TOKENS,
+) -> float:
+    """Schätzt realistische Kosten in US-Cent pro typischer Bot-Abfrage."""
+    return round(
+        estimate_cost_per_query_usd(
+            model, input_tokens=input_tokens, output_tokens=output_tokens
+        )
+        * 100.0,
+        2,
+    )
+
+
+def format_cost_per_query(model: AIModelSpec) -> str:
+    """Formatiert die geschätzten Kosten je Abfrage kompakt und greifbar (z. B. `~2.4¢` oder `$0`)."""
+    cents = estimate_cost_per_query_cents(model)
+    if cents <= 0.0:
+        return "$0"
+    if cents < 0.1:
+        return "<0.1¢"
+    return f"~{cents:.1f}¢" if cents >= 1.0 else f"~{cents:.2f}¢"
+
+
+def compute_latency_adjustment(
+    latency_ms: int,
+    *,
+    reference_ms: int = 2000,
+    weight: float = 1.8,
+    max_bonus: float = 1.5,
+    max_penalty: float = 3.5,
+) -> float:
+    """Berechnet einen sanften Latenz-Auf-/Abschlag (0.0 bei ungemessener Latenz)."""
+    if latency_ms <= 0:
+        return 0.0
+    raw = -weight * math.log2(max(250, latency_ms) / float(max(250, reference_ms)))
+    return round(max(-max_penalty, min(max_bonus, raw)), 2)
+
+
+def compute_model_power_score(model: AIModelSpec) -> float:
+    """Effektive Modellstärke 0–100 (reine Capability inkl. indirekter Latenz-Gewichtung)."""
+    base = estimate_model_capability(model)
+    lat_adj = compute_latency_adjustment(
+        model.last_latency_ms, reference_ms=2000, weight=1.6, max_bonus=1.5, max_penalty=3.5
+    )
+    return round(max(15.0, min(99.5, base + lat_adj)), 1)
+
+
 def compute_cost_score(model: AIModelSpec) -> float:
     """Normiert Modellkosten auf 0..100 Punkte (günstiger = höher)."""
     blended = estimate_blended_cost_per_1m(model)
@@ -156,11 +229,11 @@ def compute_value_score(model: AIModelSpec, *, price_sensitivity: float = 0.45) 
 
 
 def compute_paid_value_score(model: AIModelSpec, tier: BrainTier) -> float:
-    """Optimiert das Preis-Leistungs-Verhältnis je Paid-Tier: hohe Qualität bei strikter Kosteneffizienz.
+    """Optimiert das Preis-Leistungs-Verhältnis je Paid-Tier (inkl. gemessener Latenz).
 
-    - Fast:     günstige, schnelle Workhorses (z. B. Gemini 3.8 Flash $1.50, DeepSeek V3, 120B) statt teurer $6–$10 Flagships.
-    - Standard: bestes P/L im oberen Segment (z. B. Gemini 4 Hydrogen $3.00, Neon $6.00, DeepSeek R1/V3) vor $8–$10 Flagships.
-    - Deep:     Frontier-Power mit Preis-Disziplin (Gemini 4 Neon $6.00 xhigh > Carbon $8.00 / Hydrogen $3.00 > Argon $8.00 / Opus $10.00).
+    - Fast:     günstige, schnelle Workhorses statt teurer Flagships (Latenz stärker gewichtet).
+    - Standard: bestes P/L im oberen Segment mit ausgewogener Latenz-Gewichtung.
+    - Deep:     Frontier-Power mit Preis-Disziplin und moderater Latenz-Toleranz.
     """
     cap = estimate_model_capability(model)
     cost = max(0.0, estimate_blended_cost_per_1m(model))
@@ -172,19 +245,28 @@ def compute_paid_value_score(model: AIModelSpec, tier: BrainTier) -> float:
         cost_pen = 8.4 * math.log2(1.0 + cost / 1.1)
         delib_pen = 14.0 if deliberate else 0.0
         workhorse_fit = 3.2 if (cap >= 84.0 and cost <= 2.0) else 0.0
-        return round(max(10.0, min(99.5, cap + workhorse_fit - cost_pen - delib_pen)), 1)
+        lat_adj = compute_latency_adjustment(
+            model.last_latency_ms, reference_ms=1500, weight=2.4, max_bonus=2.0, max_penalty=5.0
+        )
+        return round(max(10.0, min(99.5, cap + workhorse_fit + lat_adj - cost_pen - delib_pen)), 1)
 
     if tier == BrainTier.STANDARD:
         quality_util = cap + max(0.0, cap - 84.0) * 0.50
         cost_pen = 8.2 * math.log2(1.0 + cost / 1.5)
         delib_pen = 2.0 if deliberate else 0.0
         fast_bonus = 1.5 if fast_frontier else 0.0
-        return round(max(10.0, min(99.5, (quality_util + fast_bonus - cost_pen - delib_pen) * 0.96)), 1)
+        lat_adj = compute_latency_adjustment(
+            model.last_latency_ms, reference_ms=2000, weight=1.8, max_bonus=1.5, max_penalty=4.0
+        )
+        return round(max(10.0, min(99.5, (quality_util + fast_bonus + lat_adj - cost_pen - delib_pen) * 0.96)), 1)
 
     quality_util = cap + max(0.0, cap - 85.0) * 0.90
     cost_pen = 6.2 * math.log2(1.0 + cost / 2.0)
     xhigh_bonus = 1.6 if ("neon" in slug or "hydrogen" in slug) else 0.0
-    return round(max(10.0, min(99.5, (quality_util + xhigh_bonus - cost_pen) * 0.92)), 1)
+    lat_adj = compute_latency_adjustment(
+        model.last_latency_ms, reference_ms=3500, weight=1.0, max_bonus=1.0, max_penalty=2.5
+    )
+    return round(max(10.0, min(99.5, (quality_util + xhigh_bonus + lat_adj - cost_pen) * 0.92)), 1)
 
 
 def compute_paid_power_score(model: AIModelSpec, tier: BrainTier) -> float:

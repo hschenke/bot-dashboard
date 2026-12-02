@@ -40,12 +40,19 @@ from ai_brain.models import (
     derive_tier_key_envs,
 )
 from ai_brain.pricing import (
+    TYPICAL_QUERY_INPUT_TOKENS,
+    TYPICAL_QUERY_OUTPUT_TOKENS,
     compute_cost_score,
+    compute_latency_adjustment,
+    compute_model_power_score,
     compute_paid_power_score,
     compute_paid_value_score,
     compute_value_score,
     estimate_blended_cost_per_1m,
+    estimate_cost_per_query_cents,
+    estimate_cost_per_query_usd,
     estimate_model_capability,
+    format_cost_per_query,
     format_model_budget_label,
     infer_model_is_free,
 )
@@ -71,7 +78,7 @@ from ai_brain.thinking import (
 )
 from ai_brain.unblock import UnblockSummary
 
-__version__ = "0.26.0"
+__version__ = "0.27.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -112,6 +119,8 @@ __all__ = [
     "ProbeStatus",
     "QuotaSnapshot",
     "SecretStatusEntry",
+    "TYPICAL_QUERY_INPUT_TOKENS",
+    "TYPICAL_QUERY_OUTPUT_TOKENS",
     "TierSequenceConfig",
     "ToolCategory",
     "ToolSpec",
@@ -120,6 +129,8 @@ __all__ = [
     "build_inference_generation_config",
     "build_probe_generation_config",
     "compute_cost_score",
+    "compute_latency_adjustment",
+    "compute_model_power_score",
     "compute_paid_power_score",
     "compute_paid_value_score",
     "compute_value_score",
@@ -130,9 +141,12 @@ __all__ = [
     "derive_tier_key_envs",
     "encode_connection_key",
     "estimate_blended_cost_per_1m",
+    "estimate_cost_per_query_cents",
+    "estimate_cost_per_query_usd",
     "estimate_model_capability",
     "evaluate_model_quota",
     "evaluate_tool_quota",
+    "format_cost_per_query",
     "format_model_budget_label",
     "format_quota_label",
     "get_supported_thinking_levels",

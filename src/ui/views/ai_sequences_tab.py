@@ -12,7 +12,7 @@ from ai_brain import (
     ProbeStatus,
     TierSequenceConfig,
     ToolSpec,
-    estimate_blended_cost_per_1m,
+    format_cost_per_query,
     resolve_thinking_level,
 )
 
@@ -54,7 +54,7 @@ def _render_pills_html(
         cls = f"ai-seq-pill {primary_cls}" if idx == 0 else "ai-seq-pill"
         label = f"#{idx + 1} {item}"
         if show_cost and allow_paid and item in models_map:
-            label += f" (~${estimate_blended_cost_per_1m(models_map[item]):.2f})"
+            label += f" ({format_cost_per_query(models_map[item])})"
         return f'<span class="{cls}">{html.escape(label)}</span>'
 
     visible = [_pill(idx, item) for idx, item in enumerate(items[:max_items])]
@@ -93,8 +93,7 @@ def _thinking_hint(model_id: str, models_map: dict[str, AIModelSpec], tier: Brai
         return ""
     parts: list[str] = []
     if allow_paid:
-        cost = estimate_blended_cost_per_1m(spec)
-        parts.append(f"~${cost:.2f}/1M")
+        parts.append(f"{format_cost_per_query(spec)}/Abfrage")
     lvl = resolve_thinking_level(spec, tier, allow_paid=allow_paid)
     if lvl:
         parts.append(f"thinking: {lvl}")
@@ -119,7 +118,7 @@ def _render_sequence_card(
     free_top = m_ids[0] if m_ids else "Heuristik"
     paid_top = pm_ids[0] if pm_ids else free_top
     paid_spec = models_map.get(paid_top)
-    paid_cost_tag = f" (~${estimate_blended_cost_per_1m(paid_spec):.2f}/1M)" if paid_spec is not None else ""
+    paid_cost_tag = f" ({format_cost_per_query(paid_spec)}/Abfrage)" if paid_spec is not None else ""
     header_preview = (
         f"{free_top} → 💳 {paid_top}{paid_cost_tag}"
         if paid_top != free_top
@@ -171,10 +170,7 @@ def render_sequences_tab(
     valid_m_ids = set(models_map)
     valid_t_ids = {t.id for t in resolved_tools}
 
-    st.caption(
-        "🤖 Alle Free- ($0) und Paid-Best-P/L-Sequenzen werden vollautomatisch über **Sync & Optimize** optimiert. "
-        "Klicke auf **+N ▾**, um die komplette Fallback-Kette einzublenden."
-    )
+    st.caption("🤖 Automatisch optimiert via **Sync & Optimize** · **+N ▾** zeigt weitere Fallbacks.")
     for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
         _render_sequence_card(
             seqs[tier],

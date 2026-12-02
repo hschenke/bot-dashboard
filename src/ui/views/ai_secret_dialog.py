@@ -109,14 +109,11 @@ def open_secret_dialog(env_name: str, settings: AppSettings) -> None:
     st.markdown(f"### Secret `{clean_env}`")
     if cur_status:
         st.caption(f"Typ: **{_TIER_BADGES.get(cur_status.key_tier, '🔑 API-Key')}**")
-        if cur_status.affected_items:
+        if cur_status.affected_items and cur_status.key_tier != "paid":
             st.caption(f"Schaltet frei: **{', '.join(cur_status.affected_items[:6])}**")
         if cur_status.is_configured:
             st.caption(f"Aktive Quelle: **{cur_status.source}**")
-    st.caption(
-        "Write-Only Sicherheitsmodus: Bestehende Keys werden niemals im Klartext angezeigt "
-        "und immer komplett neu verschlüsselt im Vault überschrieben."
-    )
+    st.caption("Write-Only: Bestehende Keys werden nie im Klartext angezeigt und verschlüsselt überschrieben.")
 
     secret_val = st.text_input(
         f"Neuen Wert für `{clean_env}` komplett eintragen",

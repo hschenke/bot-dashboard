@@ -8,20 +8,37 @@ import streamlit as st
 from ai_brain import AIWebsearchBrain, BrainError, FleetAccessStatus, SecretStatusEntry
 
 from src.ui.formatters import format_iso_timestamp
+from src.ui.notifications import render_dismissible_alert
 from src.ui.views.ai_secret_dialog import queue_secret_dialog_on_click
 from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
 
 _TIER_LABELS: dict[str, str] = {
-    "free": "🆓 Free-Tier",
-    "paid": "💳 Paid-Tier",
-    "legacy": "🔁 Legacy-Fallback",
-    "tool": "🔧 Tool-Key",
+    "free": "🆓 Free",
+    "paid": "💳 Paid",
+    "legacy": "🔁 Legacy",
+    "tool": "🔧 Tool",
 }
 _ISSUED_KEY_SESSION_KEY = "ai_vault_issued_fleet_key"  # noqa: S105
+_LEGACY_HINT_DISMISSED_KEY = "ai_vault_dismissed_legacy_gemini_hint"
 
 
 def _set_feedback(level: str, message: str) -> None:
     st.session_state["ai_brain_feedback"] = {"level": level, "message": message}
+
+
+def _dismiss_legacy_hint() -> None:
+    st.session_state[_LEGACY_HINT_DISMISSED_KEY] = True
+
+
+def _format_secret_meta(entry: SecretStatusEntry) -> str:
+    """Liefert eine kompakte 1-Zeilen-Statusinfo (Set-Datum, ENV-Quelle oder Nicht gesetzt)."""
+    if not entry.is_configured:
+        return "Nicht gesetzt"
+    if entry.updated_at:
+        return f"Gesetzt: {format_iso_timestamp(entry.updated_at)}"
+    if "ENV" in entry.source or "Secrets" in entry.source:
+        return "ENV / Secrets"
+    return "Gesetzt"
 
 
 def _render_secret_table_rows(
@@ -30,19 +47,17 @@ def _render_secret_table_rows(
     with st.container(key=f"ai_vault_list_{section_key}"):
         for s in entries:
             tier_badge = _TIER_LABELS.get(s.key_tier, "🔑 Key")
-            usage = ", ".join(s.affected_items[:2]) or "Optional"
-            ts_txt = f" · {format_iso_timestamp(s.updated_at)}" if s.updated_at else ""
             c_info, c_action = st.columns([2.2, 1.2], vertical_alignment="center")
             with c_info:
                 st.markdown(f"**`{s.env_name}`** · {tier_badge}")
-                st.caption(f"{s.source} · {usage}{ts_txt}")
+                st.caption(_format_secret_meta(s))
             with c_action:
                 if is_admin:
                     btn_lbl = "🔄 Set (••••)" if s.is_configured else "🔑 Missing Key"
                     st.button(
                         btn_lbl,
                         key=f"ai_vault_row_btn_{s.env_name}",
-                        help="Klicken zum Eintragen, Überschreiben & Testen",
+                        help="Eintragen, ersetzen & testen",
                         on_click=queue_secret_dialog_on_click,
                         args=(s.env_name, None, s.model_dump()),
                         width="stretch",
@@ -52,11 +67,8 @@ def _render_secret_table_rows(
 
 
 def _render_ai_keys_section(ai_entries: list[SecretStatusEntry], *, is_admin: bool) -> None:
-    st.subheader("🧠 AI-Modelle API-Keys (Free-Tier & Paid-Tier)")
-    st.caption(
-        "Strikte Kostentrennung: Free (`allow_paid=False`) nutzt nur den **Free-Tier-Key**; "
-        "**Paid-Tier-Key** schaltet Gemini 4 Carbon/Neon/Argon & Paid Frontier frei."
-    )
+    st.subheader("🧠 AI API-Keys")
+    st.caption("Free ($0) und Paid (Opt-In) strikt getrennt.")
     has_vault_gemini = any(
         s.env_name in {"GEMINI_FREE_API_KEY", "GEMINI_PAID_API_KEY", "GEMINI_API_KEY"} and "Vault" in s.source
         for s in ai_entries
@@ -66,18 +78,18 @@ def _render_ai_keys_section(ai_entries: list[SecretStatusEntry], *, is_admin: bo
         and ("ENV / Streamlit Secrets" in s.source or "überschreibt" in s.source)
         for s in ai_entries
     )
-    if has_vault_gemini and has_env_gemini:
-        st.info(
-            "💡 Ein Gemini-Key ist bereits verschlüsselt im Vault hinterlegt. "
-            "`GEMINI_API_KEY` kann jetzt direkt in **Streamlit Cloud → App Settings → Secrets** gelöscht werden "
-            "(die App hat dort keinen Schreibzugriff; danach verschwindet der Legacy-Eintrag automatisch)."
+    if has_vault_gemini and has_env_gemini and not st.session_state.get(_LEGACY_HINT_DISMISSED_KEY):
+        render_dismissible_alert(
+            "info",
+            "💡 Legacy `GEMINI_API_KEY` kann in **Streamlit Cloud → App Settings → Secrets** gelöscht werden (Vault-Key aktiv).",
+            key="vault_legacy_gemini",
+            on_dismiss=_dismiss_legacy_hint,
         )
     _render_secret_table_rows(ai_entries, is_admin=is_admin, section_key="ai")
 
 
 def _render_tool_keys_section(tool_entries: list[SecretStatusEntry], *, is_admin: bool) -> None:
-    st.subheader("🔧 Websearch & Tool API-Keys")
-    st.caption("Optionale API-Keys für Websearch- & Extraktions-Tools (Write-Only im Vault verschlüsselt).")
+    st.subheader("🔧 Tool API-Keys")
     _render_secret_table_rows(tool_entries, is_admin=is_admin, section_key="tools")
 
 
@@ -87,26 +99,17 @@ def _render_fleet_access_section(
     *,
     is_admin: bool,
 ) -> None:
-    st.subheader("🛡️ App-Zugriff (1 gemeinsamer Key für alle Apps)")
-    st.caption(
-        "Genau **1 kompakter `AI_BRAIN_KEY`** für alle angeschlossenen Apps — "
-        "inkl. Brain-DB-Verbindung & sofortiger Sperr-/Rotationsfunktion."
-    )
+    st.subheader("🛡️ Flotten-Key (`AI_BRAIN_KEY`)")
 
     issued = st.session_state.get(_ISSUED_KEY_SESSION_KEY)
     if is_admin and isinstance(issued, dict) and issued.get("connection_key"):
         conn_key = str(issued["connection_key"])
         has_turso = bool(issued.get("has_turso", False))
-        st.warning(
-            "🔑 **Neuer `AI_BRAIN_KEY` für alle Apps "
-            "(wird nur einmalig angezeigt — dieses EINE Secret in Streamlit Cloud Secrets & GitHub Repository Secrets der Apps einfügen):**"
-        )
+        st.warning("🔑 **Neuer `AI_BRAIN_KEY`** (einmalig sichtbar — in Streamlit Cloud & GitHub Secrets einfügen):")
         st.code(f'AI_BRAIN_KEY = "{conn_key}"\n', language="toml")
         if not has_turso:
             st.info(
-                "ℹ️ Hinweis: Das Dashboard nutzt aktuell lokales SQLite. Für Cloud-Apps (Streamlit Cloud / GitHub Actions) "
-                "bitte zuerst `BRAIN_TURSO_URL` & `BRAIN_TURSO_KEY` (oder `TURSO_URL` & `TURSO_KEY`) im Dashboard setzen "
-                "und den Key danach neu erzeugen."
+                "ℹ️ Aktuell lokales SQLite. Für Cloud-Apps zuerst `BRAIN_TURSO_URL` & `BRAIN_TURSO_KEY` setzen und neu erzeugen."
             )
         if st.button("✅ Key kopiert — Anzeige schließen", key="ai_vault_dismiss_token_btn"):
             st.session_state.pop(_ISSUED_KEY_SESSION_KEY, None)
@@ -115,10 +118,10 @@ def _render_fleet_access_section(
     action_req: str | None = None
     c_app, c_state, c_issue, c_toggle = st.columns([1.8, 1.2, 1.4, 1.2], vertical_alignment="center")
     with c_app:
-        st.markdown("**Alle Apps (Flotten-Key)**")
+        st.markdown("**Alle Apps**")
         ts_parts = [
             f"Erstellt: {format_iso_timestamp(fleet.created_at)}" if fleet.created_at else "Kein Key",
-            f"Zuletzt genutzt: {format_iso_timestamp(fleet.last_used_at)}" if fleet.last_used_at else "",
+            f"Zuletzt: {format_iso_timestamp(fleet.last_used_at)}" if fleet.last_used_at else "",
         ]
         st.caption(" · ".join(p for p in ts_parts if p))
     with c_state:
