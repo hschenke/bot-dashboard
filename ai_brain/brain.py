@@ -160,6 +160,8 @@ def _should_clean_model(model: AIModelSpec, bad: set[ProbeStatus], *, fault_tole
         return False
     if not fault_tolerant:
         return True
+    if model.paid_status == ProbeStatus.OK:
+        return False
     # Temporäre 429-Limits sind KEIN defektes Modell (Recover automatisch / Paid-Key hat eigenes Kontingent)
     if model.last_status == ProbeStatus.QUOTA_LIMITED:
         return False
@@ -771,14 +773,18 @@ class AIWebsearchBrain:
         *,
         include_paid: bool | None = None,
     ) -> BenchmarkEntry:
-        """Testet gezielt genau ein AI-Modell live (Paid-Only automatisch über Paid-Key)."""
+        """Testet gezielt genau ein AI-Modell live (Free zuerst; bei 503/429 optional Paid-Fallback)."""
         model = self._repo.get_model(model_id)
         if model is None:
             raise BrainValidationError(f"Modell '{model_id}' nicht gefunden.")
         self._refresh_runtime_secrets()
         bench = BrainBenchmarkRunner(self._repo, self._secrets, self._runner)
         usage_state = self._repo.load_usage_quotas()
-        use_paid = (not model.is_free) if include_paid is None else bool(include_paid)
+        use_paid = (
+            ((not model.is_free) or self._secrets.has_distinct_paid_key(model))
+            if include_paid is None
+            else bool(include_paid)
+        )
         um, entry = bench.probe_model(
             model,
             usage_state=usage_state,
@@ -789,7 +795,7 @@ class AIWebsearchBrain:
         if um != model:
             self._repo.upsert_model(um)
         updated_seqs = self._repo.list_sequences()
-        if um.last_status != model.last_status or entry.status == ProbeStatus.OK:
+        if um.last_status != model.last_status or um.paid_status != model.paid_status or entry.status == ProbeStatus.OK:
             seqs = optimize_tier_sequences(
                 self._repo.list_models(),
                 self._repo.list_tools(),

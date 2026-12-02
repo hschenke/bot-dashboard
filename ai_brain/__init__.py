@@ -48,6 +48,7 @@ from ai_brain.pricing import (
     compute_paid_power_score,
     compute_paid_value_score,
     compute_value_score,
+    effective_model_latency_ms,
     estimate_blended_cost_per_1m,
     estimate_cost_per_query_cents,
     estimate_cost_per_query_usd,
@@ -78,7 +79,7 @@ from ai_brain.thinking import (
 )
 from ai_brain.unblock import UnblockSummary
 
-__version__ = "0.27.0"
+__version__ = "0.28.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -139,6 +140,7 @@ __all__ = [
     "decode_connection_key",
     "default_app_policy",
     "derive_tier_key_envs",
+    "effective_model_latency_ms",
     "encode_connection_key",
     "estimate_blended_cost_per_1m",
     "estimate_cost_per_query_cents",

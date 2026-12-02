@@ -46,6 +46,7 @@ _TRANSIENT_ERROR_MARKERS = (
     "504",
     "unavailable",
     "overloaded",
+    "high demand",
     "internal",
     "timeout",
     "timed out",
@@ -70,14 +71,19 @@ def is_quota_error(exc: Exception) -> bool:
     return any(tok in msg for tok in _QUOTA_MARKERS)
 
 
-def is_transient_llm_error(exc: Exception) -> bool:
-    """Erkennt vorübergehende 5xx-/503-/Netzwerk-Spikes (ohne 429/400/404 zu wiederholen)."""
-    if is_quota_error(exc):
+def is_transient_error_text(message: str) -> bool:
+    """Erkennt vorübergehende 5xx-/503-/High-Demand-Spikes anhand einer Fehlermeldung."""
+    msg = (message or "").lower()
+    if not msg or any(tok in msg for tok in _QUOTA_MARKERS):
         return False
-    msg = str(exc).lower()
     if any(tok in msg for tok in _PERMANENT_ERROR_MARKERS):
         return False
     return any(tok in msg for tok in _TRANSIENT_ERROR_MARKERS)
+
+
+def is_transient_llm_error(exc: Exception) -> bool:
+    """Erkennt vorübergehende 5xx-/503-/Netzwerk-Spikes (ohne 429/400/404 zu wiederholen)."""
+    return is_transient_error_text(str(exc))
 
 
 def _describe_failed_interaction(interaction: Any) -> str:
@@ -509,9 +515,11 @@ class UnifiedLLMRunner:
         timeout_seconds: float = 40.0,
         allow_paid: bool = False,
         generation_config: dict[str, Any] | None = None,
+        max_attempts: int = 3,
     ) -> ModelT:
         """Erzwingt gültiges Pydantic-JSON vom gewählten Modell (tier-getrennte Keys & Thinking)."""
         effective_paid = bool(allow_paid or not model.is_free)
+        eff_attempts = max(1, int(max_attempts))
         if model.provider == ModelProvider.OPENAI_COMPATIBLE:
             schema_hint = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
             sys_txt = f"{system_instruction}\nGib ausschließlich valides JSON gemäß Schema zurück:\n{schema_hint}".strip()
@@ -529,7 +537,7 @@ class UnifiedLLMRunner:
                     )
                 return schema_cls.model_validate_json(extract_json_object(raw))
 
-            return self._run_with_transient_retry(_invoke_oai_struct, paid=effective_paid)
+            return self._run_with_transient_retry(_invoke_oai_struct, paid=effective_paid, max_attempts=eff_attempts)
         self._limiter_for(paid=effective_paid).acquire()
 
         client = self._get_genai_client(timeout_seconds=timeout_seconds, model=model, allow_paid=effective_paid)
@@ -563,7 +571,7 @@ class UnifiedLLMRunner:
             record_llm_usage(model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=effective_paid)
             return schema_cls.model_validate_json(raw_json)
 
-        return self._run_with_transient_retry(_invoke, paid=effective_paid)
+        return self._run_with_transient_retry(_invoke, paid=effective_paid, max_attempts=eff_attempts)
 
     def _call_gemini_deep_agent(
         self,

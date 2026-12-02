@@ -25,9 +25,34 @@ _NAV_PAGES: tuple[tuple[str, str, str], ...] = (
 _NAV_VALID_KEYS: frozenset[str] = frozenset(k for k, _, _ in _NAV_PAGES)
 
 
+def _sync_page_query_params(page_key: str) -> None:
+    """Synchronisiert die aktuelle Seite mit `?page=...` für F5-Reloads und bereinigt Tab-Parameter."""
+    if page_key == "dashboard":
+        if "page" in st.query_params:
+            del st.query_params["page"]
+    elif st.query_params.get("page") != page_key:
+        st.query_params["page"] = page_key
+    if page_key != "ai" and "ai_brain_tabs" in st.query_params:
+        del st.query_params["ai_brain_tabs"]
+    if page_key != "db" and "db_view_tabs" in st.query_params:
+        del st.query_params["db_view_tabs"]
+
+
+def _resolve_active_page() -> str:
+    """Liest die aktive Seite aus `session_state` oder beim F5-Neuladen aus `?page=...`."""
+    current = st.session_state.get("active_page")
+    if current in _NAV_VALID_KEYS:
+        return str(current)
+    url_page = str(st.query_params.get("page", "") or "").strip().lower()
+    resolved = url_page if url_page in _NAV_VALID_KEYS else "dashboard"
+    st.session_state["active_page"] = resolved
+    return resolved
+
+
 def _select_nav_page(page_key: str) -> None:
     """Button-Callback (`on_click`): wechselt die Seite in genau einem Render-Durchlauf."""
     st.session_state["active_page"] = page_key
+    _sync_page_query_params(page_key)
     if page_key != "ai":
         invalidate_ai_ui_cache()
 
@@ -75,16 +100,15 @@ def run_streamlit_app() -> None:
 
     try:
         snapshots = _ensure_initial_snapshots(coordinator, _get_repository)
-
-        if st.session_state.get("active_page") not in _NAV_VALID_KEYS:
-            st.session_state["active_page"] = "dashboard"
+        selected_page = _resolve_active_page()
+        _sync_page_query_params(selected_page)
 
         with st.sidebar:
             st.title("🎛️ Holli Dashboard")
             st.caption(f"v{__version__} • Control Center")
 
             for page_key, page_icon, page_label in _NAV_PAGES:
-                is_active = st.session_state["active_page"] == page_key
+                is_active = selected_page == page_key
                 st.button(
                     page_label,
                     icon=page_icon,
@@ -101,10 +125,13 @@ def run_streamlit_app() -> None:
                     from src.ui.auth_view import clear_auth_cookie
 
                     clear_auth_cookie(settings)
+                    for param in ("page", "ai_brain_tabs", "db_view_tabs"):
+                        if param in st.query_params:
+                            del st.query_params[param]
+                    st.session_state.pop("active_page", None)
                     st.session_state["just_logged_out"] = True
                     st.rerun()
 
-        selected_page = st.session_state["active_page"]
         if selected_page == "dashboard":
             render_overview_view(snapshots, coordinator, _get_repository(), role)
         elif selected_page == "db":

@@ -188,6 +188,26 @@ def _rank_tools_for_tier(
     return picked
 
 
+def _is_transient_free_error(model: AIModelSpec) -> bool:
+    from ai_brain.llm_runner import is_transient_error_text
+
+    return (
+        model.is_free
+        and model.last_status == ProbeStatus.ERROR
+        and is_transient_error_text(model.last_error)
+    )
+
+
+def _is_paid_eligible_model(model: AIModelSpec) -> bool:
+    if model.paid_status == ProbeStatus.OK:
+        return True
+    if _is_usable_status(model.last_status):
+        return True
+    if model.is_free and model.paid_status != ProbeStatus.ERROR:
+        return model.last_status == ProbeStatus.QUOTA_LIMITED or _is_transient_free_error(model)
+    return False
+
+
 def _score_model_for_tier(
     model: AIModelSpec,
     tier: BrainTier,
@@ -199,13 +219,13 @@ def _score_model_for_tier(
         return 0, -1, -10.0, 0.0, 0.0
 
     cap = estimate_model_capability(model)
-    speed = compute_speed_score(model.last_latency_ms or 1500, max_ms=8000)
     small = is_small_capacity_model(model)
 
     if allow_paid:
-        # Im 0%-Standard-Benchmark geschonte Paid-Modelle oder Free-Tier-429-Modelle (Paid nutzt eigenen Key/Quota!) nicht verdrängen
-        free_quota_only = model.is_free and model.last_status == ProbeStatus.QUOTA_LIMITED
-        status_rank = 2 if (model.last_status in {ProbeStatus.OK, ProbeStatus.UNTESTED} or free_quota_only) else 0
+        # Im 0%-Standard-Benchmark geschonte Paid-Modelle, Free-429/503-Spikes oder Paid-OK-Modelle bleiben oben
+        status_rank = 2 if _is_paid_eligible_model(model) else 0
+        paid_lat = model.paid_latency_ms or model.last_latency_ms or 1500
+        speed = compute_speed_score(paid_lat, max_ms=8000)
 
         if tier == BrainTier.FAST:
             tier_bucket = 0 if small else (1 if is_deliberate_reasoning_model(model) else 2)
@@ -213,12 +233,20 @@ def _score_model_for_tier(
             tier_bucket = 1 if not small else 0
 
         value_score = compute_paid_value_score(model, tier)
-        verified_nudge = 0.25 if model.last_status == ProbeStatus.OK else 0.0
+        verified_nudge = 0.25 if (model.last_status == ProbeStatus.OK or model.paid_status == ProbeStatus.OK) else 0.0
         speed_w = _MODEL_SPEED_WEIGHTS[tier]
         primary = (1.0 - speed_w) * value_score + speed_w * speed + verified_nudge
         return status_rank, tier_bucket, primary, cap, speed
 
-    status_rank = 2 if model.last_status == ProbeStatus.OK else (1 if model.last_status == ProbeStatus.UNTESTED else 0)
+    speed = compute_speed_score(model.last_latency_ms or 1500, max_ms=8000)
+    if model.last_status == ProbeStatus.OK:
+        status_rank = 3
+    elif model.last_status == ProbeStatus.UNTESTED:
+        status_rank = 2
+    elif _is_transient_free_error(model):
+        status_rank = 1
+    else:
+        status_rank = 0
     if tier == BrainTier.FAST:
         tier_bucket = 2 if (is_fast_class_model(model) and not small) else (1 if not small else 0)
     else:
@@ -239,11 +267,9 @@ def _rank_models_for_tier(
     enabled = [m for m in models if m.enabled]
     if not allow_paid:
         enabled = [m for m in enabled if evaluate_model_quota(m, usage_state).is_free_available]
-    usable = [
-        m
-        for m in enabled
-        if _is_usable_status(m.last_status) or (allow_paid and m.is_free and m.last_status == ProbeStatus.QUOTA_LIMITED)
-    ]
+        usable = [m for m in enabled if _is_usable_status(m.last_status) or _is_transient_free_error(m)]
+    else:
+        usable = [m for m in enabled if _is_paid_eligible_model(m)]
     if not usable:
         usable = [m for m in enabled if m.last_status != ProbeStatus.AUTH_MISSING]
 

@@ -279,22 +279,45 @@ div[data-testid="stSelectbox"] div[data-baseweb="select"] > div {
     min-height: 40px !important;
 }
 
-/* Kompakte Feedback-Banner & wegklickbare Alerts ohne vertikales Aufblähen */
-div[data-testid="stAlert"] { margin-bottom: 0.25rem !important; }
+/* Gut lesbare, unbeschnittene Feedback-Banner & wegklickbare Alerts */
+div[data-testid="stAlert"] { margin-bottom: 0.35rem !important; }
 div[data-testid="stAlert"] > div {
-    padding: 0.48rem 0.85rem !important;
+    padding: 0.72rem 1rem !important;
     border-radius: 10px !important;
-    min-height: 38px !important;
+    min-height: 42px !important;
+    height: auto !important;
+    overflow: visible !important;
 }
-div[data-testid="stAlert"] p { margin: 0 !important; font-size: 0.88rem !important; line-height: 1.35 !important; }
+div[data-testid="stAlert"] [data-testid="stMarkdownContainer"],
+div[data-testid="stAlert"] [data-testid="stCaptionContainer"] {
+    margin-bottom: 0 !important;
+}
+div[data-testid="stAlert"] p {
+    margin: 0 0 0.28rem 0 !important;
+    font-size: 0.94rem !important;
+    line-height: 1.44 !important;
+}
+div[data-testid="stAlert"] p:last-child,
+div[data-testid="stAlert"] ul:last-child {
+    margin-bottom: 0 !important;
+}
+div[data-testid="stAlert"] ul {
+    margin: 0.25rem 0 0 0 !important;
+    padding-left: 1.2rem !important;
+}
+div[data-testid="stAlert"] li {
+    margin: 0.16rem 0 !important;
+    font-size: 0.91rem !important;
+    line-height: 1.42 !important;
+}
 div[data-testid="stSpinner"] { margin: 0.35rem 0 0.25rem 0 !important; }
 
 [class*="st-key-dismissible_alert_"] div[data-testid="stHorizontalBlock"] {
     display: flex !important;
     flex-direction: row !important;
     flex-wrap: nowrap !important;
-    align-items: center !important;
-    gap: 0.35rem !important;
+    align-items: flex-start !important;
+    gap: 0.4rem !important;
 }
 [class*="st-key-dismissible_alert_"] :is([data-testid="stColumn"], [data-testid="column"]):first-child {
     flex: 1 1 auto !important;
@@ -302,42 +325,46 @@ div[data-testid="stSpinner"] { margin: 0.35rem 0 0.25rem 0 !important; }
     width: auto !important;
 }
 [class*="st-key-dismissible_alert_"] :is([data-testid="stColumn"], [data-testid="column"]):last-child {
-    flex: 0 0 36px !important;
-    min-width: 36px !important;
-    width: 36px !important;
+    flex: 0 0 38px !important;
+    min-width: 38px !important;
+    width: 38px !important;
 }
 [class*="st-key-dismissible_alert_"] div[data-testid="stAlert"] {
     margin-bottom: 0 !important;
 }
 [class*="st-key-dismissible_alert_"] div[data-testid="stButton"] > button {
-    min-height: 36px !important;
-    height: 36px !important;
+    min-height: 38px !important;
+    height: 38px !important;
     padding: 0 !important;
-    font-size: 0.85rem !important;
+    font-size: 0.88rem !important;
     border-radius: 8px !important;
-    opacity: 0.82;
+    opacity: 0.85;
 }
 [class*="st-key-dismissible_alert_"] div[data-testid="stButton"] > button:hover {
     opacity: 1;
 }
 
-/* Kompakte Vault-Key-Zeilen */
+/* Kompakte Vault-Key-Zeilen (sauber ohne negatives Markdown-Margin-Overlap) */
 [class*="st-key-ai_vault_list_"] > div[data-testid="stVerticalBlock"] {
-    gap: 0.38rem !important;
-    row-gap: 0.38rem !important;
+    gap: 0.48rem !important;
+    row-gap: 0.48rem !important;
 }
-[class*="st-key-ai_vault_list_"] div[data-testid="stColumn"] > div[data-testid="stVerticalBlock"] {
-    gap: 0.08rem !important;
-    row-gap: 0.08rem !important;
+[class*="st-key-ai_vault_list_"] :is([data-testid="stColumn"], [data-testid="column"]) > div[data-testid="stVerticalBlock"] {
+    gap: 0.2rem !important;
+    row-gap: 0.2rem !important;
+}
+[class*="st-key-ai_vault_list_"] [data-testid="stMarkdownContainer"],
+[class*="st-key-ai_vault_list_"] [data-testid="stCaptionContainer"] {
+    margin-bottom: 0 !important;
 }
 [class*="st-key-ai_vault_list_"] p {
-    margin-bottom: 0 !important;
-    line-height: 1.28 !important;
+    margin: 0 !important;
+    line-height: 1.35 !important;
 }
 [class*="st-key-ai_vault_list_"] div[data-testid="stButton"] > button {
-    min-height: 34px !important;
-    height: 34px !important;
-    padding: 0.2rem 0.5rem !important;
+    min-height: 36px !important;
+    height: 36px !important;
+    padding: 0.22rem 0.5rem !important;
     font-size: 0.84rem !important;
 }
 

@@ -3196,6 +3196,7 @@ def test_v025_resilient_sync_empty_text_retry_paid_token_cost_and_90_day_log_ret
     from ai_brain import BrainAccessLogEntry
 
     probe_calls: list[dict[str, Any]] = []
+    free_hydro_quota_blocked = {"active": False}
 
     class _ResilientGenAIClient:
         def __init__(self, api_key: str, **_kw: object) -> None:
@@ -3211,6 +3212,12 @@ def test_v025_resilient_sync_empty_text_retry_paid_token_cost_and_90_day_log_ret
             #    zweiter Call ohne max_output_tokens liefert sauber 'OK'!
             if model_name == "gemini-4-hydrogen" and "max_output_tokens" in gc:
                 return SimpleNamespace(status="completed", output_text="", steps=[])
+            if (
+                free_hydro_quota_blocked["active"]
+                and model_name == "gemini-4-hydrogen"
+                and self.api_key == "AIzaSyResilientFree"
+            ):
+                raise RuntimeError("429 RESOURCE_EXHAUSTED free tier quota")
             # 2) Echte Token-Usage-Metadaten für Paid-Verbrauchs-Tracking zurückgeben
             return SimpleNamespace(
                 status="completed",
@@ -3241,6 +3248,7 @@ def test_v025_resilient_sync_empty_text_retry_paid_token_cost_and_90_day_log_ret
     assert "max_output_tokens" not in (hydro_calls[1].get("generation_config") or {})
 
     # 2. Free-Tier 429 auf Hydrogen: Prune löscht Hydrogen NICHT und Paid Standard nutzt Hydrogen weiter über Paid-Key!
+    free_hydro_quota_blocked["active"] = True
     hydro_spec = brain.get_model("gemini-4-hydrogen")
     assert hydro_spec is not None
     brain.add_or_update_model(
@@ -3432,7 +3440,10 @@ def test_v026_automatic_basic_check_free_and_paid_best_pl(
     assert by_id["paid_generate_structured"].model_used == "gemini-4-neon"
     assert by_id["paid_ask"].model_used == "gemini-4-hydrogen"
     assert by_id["free_generate_text"].estimated_cost_usd == 0.0
-    assert by_id["paid_generate_text"].estimated_cost_usd > 0.0
+    # Hybrid Free/Paid (gemini-3.8-flash & gemini-4-hydrogen ohne Extra-Grounding) nutzen zuerst Free ($0); Paid-Only (gemini-4-neon) nutzt Paid
+    assert by_id["paid_generate_text"].estimated_cost_usd == 0.0
+    assert by_id["paid_ask"].estimated_cost_usd == 0.0
+    assert by_id["paid_generate_structured"].estimated_cost_usd > 0.0
 
     # 3. Vollständige Pipeline führt `basic_check` automatisch nach Optimize/Prune mit `include_paid=True` aus
     from ai_brain import DiscoverySummary, UnblockSummary
@@ -3858,5 +3869,109 @@ def test_v027_latency_aware_power_and_pl_scores_and_per_query_costs() -> None:
 
     # 4. Tool-Score berücksichtigt Latenz weiterhin deutlich
     assert compute_tool_quality(ProbeStatus.OK, 250, 5) > compute_tool_quality(ProbeStatus.OK, 5500, 5)
+
+
+def test_v028_hybrid_free_503_paid_verification_sequencing_and_free_first_failover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from ai_brain import (
+        BrainSecrets,
+        BrainTier,
+        ProbeStatus,
+        format_model_budget_label,
+    )
+    from ai_brain.optimizer import optimize_tier_sequences
+
+    calls: list[tuple[str, str]] = []
+    free_503_models = {"gemini-4-hydrogen", "gemini-3.8-flash", "gemma-4-31b-it"}
+
+    class _Hybrid503Client:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+            self.models = SimpleNamespace(list=lambda: [])
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            mid = str(kwargs.get("model") or "")
+            calls.append((self.api_key, mid))
+            if self.api_key == "AIzaSyHybridFree" and mid in free_503_models:
+                raise RuntimeError(
+                    f"Error code: 503 - {{'error': {{'message': '{mid} is currently experiencing high demand, "
+                    "spikes in demand are usually temporary.', 'code': 'service_unavailable'}}"
+                )
+            return SimpleNamespace(
+                status="completed",
+                output_text=f"OK:{self.api_key}:{mid}",
+                steps=[],
+                usage=SimpleNamespace(total_input_tokens=1000, total_output_tokens=400),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _Hybrid503Client)
+    secrets = BrainSecrets(
+        gemini_free_api_key="AIzaSyHybridFree",
+        gemini_paid_api_key="AIzaSyHybridPaid",
+    )
+    brain = AIWebsearchBrain.for_dashboard(
+        create_brain_repository(sqlite_path=tmp_path / "hybrid_503.db"), secrets
+    )
+
+    # 1. Einzel-Test bei Free 503 prüft automatisch über Paid-Key und markiert paid_status=OK
+    entry_h = brain.probe_single_model("gemini-4-hydrogen")
+    assert entry_h.status == ProbeStatus.OK
+    hydro = brain.get_model("gemini-4-hydrogen")
+    assert hydro is not None
+    assert hydro.last_status == ProbeStatus.ERROR
+    assert hydro.paid_status == ProbeStatus.OK
+    assert format_model_budget_label(hydro) == "🆓 Free / 💳 Paid"
+    assert ("AIzaSyHybridFree", "gemini-4-hydrogen") in calls
+    assert ("AIzaSyHybridPaid", "gemini-4-hydrogen") in calls
+
+    # 2. Auch bei Free 503 verschwindet Hydrogen weder aus Paid- noch aus Free-Sequencing (und wird nicht gepruned!)
+    brain.probe_single_model("gemini-3.8-flash")
+    brain.probe_single_model("gemma-4-31b-it")
+    brain.probe_single_model("gemini-3.5-flash-lite")  # Free OK -> 0 Paid-Calls!
+    assert ("AIzaSyHybridPaid", "gemini-3.5-flash-lite") not in calls
+
+    rem_m, _ = brain.cleanup_unhealthy_items()
+    assert not ({"gemini-4-hydrogen", "gemini-3.8-flash", "gemma-4-31b-it"} & set(rem_m))
+
+    seqs = optimize_tier_sequences(brain.list_models(), brain.list_tools(), {})
+    assert seqs[BrainTier.STANDARD].paid_model_sequence[0] == "gemini-4-hydrogen"
+    assert "gemini-3.8-flash" in seqs[BrainTier.FAST].paid_model_sequence
+    # Free-Sequencing: aktuell OK-Modelle zuerst, temporär 503-busy Modelle bleiben als Fallback erhalten
+    free_std = seqs[BrainTier.STANDARD].model_sequence
+    assert "gemini-4-hydrogen" in free_std
+    assert free_std.index("gemini-3.5-flash-lite") < free_std.index("gemini-4-hydrogen")
+
+    # 3. Produktiver Ablauf (allow_paid=True): Probiert IMMER erst Free; schwenkt NUR bei 503 auf Paid!
+    calls.clear()
+    res_failover = brain.generate_text("Test 503 Failover", tier=BrainTier.STANDARD, allow_paid=True)
+    assert res_failover.model_used == "gemini-4-hydrogen"
+    assert res_failover.text == "OK:AIzaSyHybridPaid:gemini-4-hydrogen"
+    assert res_failover.estimated_cost_usd > 0.0
+    assert calls[:2] == [
+        ("AIzaSyHybridFree", "gemini-4-hydrogen"),
+        ("AIzaSyHybridPaid", "gemini-4-hydrogen"),
+    ]
+
+    # 4. Sobald der 503-Spike weg ist, nutzt derselbe allow_paid=True Aufruf wieder Free ($0) ohne Paid-Key!
+    free_503_models.discard("gemini-4-hydrogen")
+    calls.clear()
+    res_free_saved = brain.generate_text("Test Free-First", tier=BrainTier.STANDARD, allow_paid=True)
+    assert res_free_saved.model_used == "gemini-4-hydrogen"
+    assert res_free_saved.text == "OK:AIzaSyHybridFree:gemini-4-hydrogen"
+    assert res_free_saved.estimated_cost_usd == 0.0
+    assert calls == [("AIzaSyHybridFree", "gemini-4-hydrogen")]
+
+    # 5. Bei allow_paid=False darf trotz 503 NIEMALS der Paid-Key genutzt werden!
+    free_503_models.add("gemini-4-hydrogen")
+    calls.clear()
+    res_strict_free = brain.generate_text("Strikt Free", tier=BrainTier.STANDARD, allow_paid=False)
+    assert res_strict_free.estimated_cost_usd == 0.0
+    assert all(k == "AIzaSyHybridFree" for k, _ in calls)
+    brain.close()
+
 
 

@@ -38,15 +38,22 @@ AI_TAB_LABELS: tuple[str, ...] = (
 
 
 def _open_ai_tabs() -> tuple[object, ...]:
-    """Rendert die 5 AI-Brain-Tabs mit stabiler Client-ID ohne Server-Reload beim Wechsel."""
+    """Rendert die 5 AI-Brain-Tabs mit Query-Param-Persistenz (bleibt auch nach F5 im aktiven Tab)."""
     try:
-        return tuple(st.tabs(list(AI_TAB_LABELS), key="ai_brain_tabs"))
+        return tuple(st.tabs(list(AI_TAB_LABELS), key="ai_brain_tabs", bind="query-params"))
     except TypeError:
-        return tuple(st.tabs(list(AI_TAB_LABELS)))
+        try:
+            return tuple(st.tabs(list(AI_TAB_LABELS), key="ai_brain_tabs"))
+        except TypeError:
+            return tuple(st.tabs(list(AI_TAB_LABELS)))
 
 
-def _flash(level: str, message: str) -> None:
-    st.session_state["ai_brain_feedback"] = {"level": level, "message": message}
+def _flash(level: str, message: str, *, persistent: bool = False) -> None:
+    st.session_state["ai_brain_feedback"] = {
+        "level": level,
+        "message": message,
+        "persistent": persistent,
+    }
 
 
 def _dismiss_ai_feedback() -> None:
@@ -59,10 +66,11 @@ def _render_feedback_banner() -> None:
         return
     level = str(feedback.get("level") or "info")
     msg = str(feedback.get("message") or "").strip()
+    is_persistent = bool(feedback.get("persistent", False))
     if not msg:
         st.session_state.pop("ai_brain_feedback", None)
         return
-    if level in {"success", "info"}:
+    if not is_persistent and level in {"success", "info"}:
         st.session_state.pop("ai_brain_feedback", None)
         emit_toast(level, msg)
         return
@@ -85,7 +93,11 @@ def _run_pipeline_action(
     include_quota_tools: bool,
 ) -> None:
     if not any((run_discover, run_benchmark, run_unblock, run_prune)):
-        _flash("warning", "Kein Ablauf-Schritt ausgewählt — bitte unter 'Ablauf-Optionen' mindestens einen Schritt aktivieren.")
+        _flash(
+            "warning",
+            "Kein Ablauf-Schritt ausgewählt — bitte unter 'Ablauf-Optionen' mindestens einen Schritt aktivieren.",
+            persistent=True,
+        )
         st.rerun()
     try:
         summary = run_with_task_overlay(
@@ -102,9 +114,10 @@ def _run_pipeline_action(
                 on_progress=cb,
             ),
         )
-        _flash(*format_pipeline_feedback(summary))
+        lvl, msg = format_pipeline_feedback(summary)
+        _flash(lvl, msg, persistent=True)
     except (BrainError, Exception) as exc:  # noqa: BLE001
-        _flash("error", f"Sync & Optimize fehlgeschlagen: {exc}")
+        _flash("error", f"Sync & Optimize fehlgeschlagen: {exc}", persistent=True)
     invalidate_ai_ui_cache()
     st.rerun()
 

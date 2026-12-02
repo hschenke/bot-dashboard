@@ -144,9 +144,15 @@ def render_db_view(
 
     tab_labels = [f"{_format_app_label(s)} DB" for s in configured]
     try:
-        tabs = st.tabs(tab_labels, key="db_view_tabs")
+        if len(set(tab_labels)) == len(tab_labels):
+            tabs = st.tabs(tab_labels, key="db_view_tabs", bind="query-params")
+        else:
+            tabs = st.tabs(tab_labels, key="db_view_tabs")
     except TypeError:
-        tabs = st.tabs(tab_labels)
+        try:
+            tabs = st.tabs(tab_labels, key="db_view_tabs")
+        except TypeError:
+            tabs = st.tabs(tab_labels)
     for idx, snap in enumerate(configured):
         with tabs[idx]:
             _render_single_app_db_tab(snap)

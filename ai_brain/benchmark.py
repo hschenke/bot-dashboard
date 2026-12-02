@@ -10,7 +10,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from ai_brain.enums import ProbeStatus, ToolCategory
-from ai_brain.llm_runner import UnifiedLLMRunner, is_quota_error, pop_last_grounding_counts
+from ai_brain.llm_runner import (
+    UnifiedLLMRunner,
+    is_quota_error,
+    is_transient_error_text,
+    pop_last_grounding_counts,
+)
 from ai_brain.models import (
     AIModelSpec,
     BenchmarkEntry,
@@ -271,44 +276,31 @@ class BrainBenchmarkRunner:
         )
         return updated, entry
 
-    def probe_model(
+    def _run_model_probe_once(
         self,
         model: AIModelSpec,
         *,
-        usage_state: dict[str, Any] | None = None,
-        include_paid: bool = False,
-        force_paid_key: bool = False,
-        timeout_seconds: float = 30.0,
-    ) -> tuple[AIModelSpec, BenchmarkEntry]:
+        use_paid_key: bool,
+        timeout_seconds: float,
+    ) -> tuple[ProbeStatus, int, str]:
         from ai_brain.thinking import build_probe_generation_config
 
-        now = _utc_now_iso()
-        m_snap = evaluate_model_quota(model, usage_state)
-        if not include_paid and not force_paid_key and not m_snap.is_free_available:
-            note = "0%-Schutz: Paid-Only / Free-Kontingent erschöpft (Test nur mit Paid-Opt-In)."
-            entry = BenchmarkEntry(
-                item_type="model", item_id=model.id, name=model.name, status=model.last_status,
-                latency_ms=model.last_latency_ms, result_count=0, quality_score=model.quality_score, details=note,
-            )
-            return model, entry
-
-        use_paid_key = bool(force_paid_key or not model.is_free or not m_snap.is_free_available)
         if model.requires_api_key:
             resolved_key, missing_env = self._secrets.resolve_model_key_with_env(
                 model, allow_paid=use_paid_key
             )
             if not resolved_key:
-                return self._record_model_result(
-                    model, ProbeStatus.AUTH_MISSING, 0, f"Key {missing_env or model.api_key_env} fehlt.", now
-                )
+                return ProbeStatus.AUTH_MISSING, 0, f"Key {missing_env or model.api_key_env} fehlt."
+
         t0 = time.monotonic()
         try:
             if model.is_deep_agent:
-                client = self._runner._get_genai_client(timeout_seconds=min(15.0, timeout_seconds), model=model, allow_paid=use_paid_key)  # noqa: SLF001
+                client = self._runner._get_genai_client(  # noqa: SLF001
+                    timeout_seconds=min(15.0, timeout_seconds), model=model, allow_paid=use_paid_key
+                )
                 listed = list(client.models.list())
                 lat = int((time.monotonic() - t0) * 1000)
-                details = f"Deep-Research-Agent API erreichbar ({len(listed)} Modelle, {lat} ms)."
-                return self._record_model_result(model, ProbeStatus.OK, lat, details, now)
+                return ProbeStatus.OK, lat, f"Deep-Research-Agent API erreichbar ({len(listed)} Modelle, {lat} ms)."
 
             probe_gc = build_probe_generation_config(model)
             text, _ = self._runner.run_text(
@@ -320,37 +312,124 @@ class BrainBenchmarkRunner:
                 max_attempts=2,
             )
             lat = int((time.monotonic() - t0) * 1000)
-            return self._record_model_result(model, ProbeStatus.OK, lat, f"Antwort '{text[:30]}' ({lat} ms).", now)
+            return ProbeStatus.OK, lat, f"Antwort '{text[:30]}' ({lat} ms)."
         except Exception as exc:
             lat = int((time.monotonic() - t0) * 1000)
             status = ProbeStatus.QUOTA_LIMITED if is_quota_error(exc) else ProbeStatus.ERROR
-            return self._record_model_result(model, status, lat, str(exc)[:300], now)
+            return status, lat, str(exc)[:300]
+
+    def probe_model(
+        self,
+        model: AIModelSpec,
+        *,
+        usage_state: dict[str, Any] | None = None,
+        include_paid: bool = False,
+        force_paid_key: bool = False,
+        timeout_seconds: float = 30.0,
+    ) -> tuple[AIModelSpec, BenchmarkEntry]:
+        now = _utc_now_iso()
+        m_snap = evaluate_model_quota(model, usage_state)
+        if not include_paid and not force_paid_key and not m_snap.is_free_available:
+            note = "0%-Schutz: Paid-Only / Free-Kontingent erschöpft (Test nur mit Paid-Opt-In)."
+            entry = BenchmarkEntry(
+                item_type="model", item_id=model.id, name=model.name, status=model.last_status,
+                latency_ms=model.last_latency_ms, result_count=0, quality_score=model.quality_score, details=note,
+            )
+            return model, entry
+
+        direct_paid = bool(force_paid_key or not model.is_free or not m_snap.is_free_available)
+        if direct_paid:
+            status, lat, details = self._run_model_probe_once(
+                model, use_paid_key=True, timeout_seconds=timeout_seconds
+            )
+            return self._record_model_result(
+                model, status, lat, details, now, paid_status=status, paid_latency_ms=lat
+            )
+
+        free_status, free_lat, free_details = self._run_model_probe_once(
+            model, use_paid_key=False, timeout_seconds=timeout_seconds
+        )
+        if free_status == ProbeStatus.OK:
+            return self._record_model_result(model, free_status, free_lat, free_details, now)
+
+        should_try_paid_fallback = (
+            include_paid
+            and self._secrets.has_distinct_paid_key(model)
+            and (
+                free_status == ProbeStatus.QUOTA_LIMITED
+                or (free_status == ProbeStatus.ERROR and is_transient_error_text(free_details))
+            )
+        )
+        if not should_try_paid_fallback:
+            return self._record_model_result(model, free_status, free_lat, free_details, now)
+
+        paid_status, paid_lat, paid_details = self._run_model_probe_once(
+            model, use_paid_key=True, timeout_seconds=timeout_seconds
+        )
+        if paid_status == ProbeStatus.OK:
+            tag = "429 Quota" if free_status == ProbeStatus.QUOTA_LIMITED else "503 Busy"
+            combined = f"Free {tag} ({free_details[:140]}) · Paid OK ({paid_lat} ms)"
+            return self._record_model_result(
+                model,
+                free_status,
+                free_lat,
+                combined,
+                now,
+                paid_status=ProbeStatus.OK,
+                paid_latency_ms=paid_lat,
+                entry_status=ProbeStatus.OK,
+                entry_latency_ms=paid_lat,
+            )
+        combined_err = f"Free: {free_details[:140]} | Paid: {paid_details[:140]}"
+        return self._record_model_result(
+            model,
+            free_status,
+            free_lat,
+            combined_err,
+            now,
+            paid_status=paid_status,
+            paid_latency_ms=paid_lat,
+        )
 
     @staticmethod
     def _record_model_result(
-        model: AIModelSpec, status: ProbeStatus, latency_ms: int, details: str, now: str
+        model: AIModelSpec,
+        status: ProbeStatus,
+        latency_ms: int,
+        details: str,
+        now: str,
+        *,
+        paid_status: ProbeStatus | None = None,
+        paid_latency_ms: int | None = None,
+        entry_status: ProbeStatus | None = None,
+        entry_latency_ms: int | None = None,
     ) -> tuple[AIModelSpec, BenchmarkEntry]:
         from ai_brain.capability import resolve_effective_tier
 
-        quality = compute_model_quality(model, status, latency_ms)
+        eff_status = entry_status if entry_status is not None else status
+        eff_lat = entry_latency_ms if entry_latency_ms is not None else latency_ms
+        quality = compute_model_quality(model, eff_status, eff_lat)
         effective_tier = resolve_effective_tier(model) if model.source == "auto_discovered" else model.tier_hint
-        updated = model.model_copy(
-            update={
-                "tier_hint": effective_tier,
-                "last_status": status,
-                "last_latency_ms": latency_ms,
-                "quality_score": quality,
-                "last_tested_at": now,
-                "last_error": "" if status == ProbeStatus.OK else details[:380],
-            }
-        )
+        upd: dict[str, Any] = {
+            "tier_hint": effective_tier,
+            "last_status": status,
+            "last_latency_ms": latency_ms,
+            "quality_score": quality,
+            "last_tested_at": now,
+            "last_error": "" if status == ProbeStatus.OK else details[:380],
+        }
+        if paid_status is not None:
+            upd["paid_status"] = paid_status
+        if paid_latency_ms is not None:
+            upd["paid_latency_ms"] = paid_latency_ms
+        updated = model.model_copy(update=upd)
         entry = BenchmarkEntry(
             item_type="model",
             item_id=model.id,
             name=model.name,
-            status=status,
-            latency_ms=latency_ms,
-            result_count=1 if status == ProbeStatus.OK else 0,
+            status=eff_status,
+            latency_ms=eff_lat,
+            result_count=1 if eff_status == ProbeStatus.OK else 0,
             quality_score=quality,
             details=details,
         )
@@ -474,7 +553,9 @@ class BrainBenchmarkRunner:
             entries=entries,
             sequences=saved_seqs,
             healthy_tools_count=sum(1 for t in updated_tools if t.last_status == ProbeStatus.OK),
-            healthy_models_count=sum(1 for m in updated_models if m.last_status == ProbeStatus.OK),
+            healthy_models_count=sum(
+                1 for m in updated_models if m.last_status == ProbeStatus.OK or m.paid_status == ProbeStatus.OK
+            ),
         )
         self._repo.save_benchmark_run(report)
         if on_progress:

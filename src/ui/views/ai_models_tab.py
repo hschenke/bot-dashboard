@@ -28,6 +28,26 @@ def _set_feedback(level: str, message: str) -> None:
     st.session_state["ai_brain_feedback"] = {"level": level, "message": message}
 
 
+def format_model_status_badge(model: AIModelSpec) -> str:
+    """Liefert ein klares Status-Badge inkl. Free-503/429 + Paid-OK Hybrid-Zustand."""
+    from ai_brain.llm_runner import is_transient_error_text
+
+    if not model.enabled:
+        return "⛔ Disabled"
+    if model.last_status == ProbeStatus.OK:
+        return "🟢 OK"
+    is_503 = model.last_status == ProbeStatus.ERROR and is_transient_error_text(model.last_error)
+    if model.is_free and model.paid_status == ProbeStatus.OK:
+        if model.last_status == ProbeStatus.QUOTA_LIMITED:
+            return "🟠 Free 429 · 🟢 Paid OK"
+        if is_503:
+            return "🟡 Free 503 · 🟢 Paid OK"
+        return "🟡 Free Err · 🟢 Paid OK"
+    if is_503:
+        return "🟡 Free 503" if model.is_free else "🟡 503 Busy"
+    return format_probe_badge(model.last_status, enabled=model.enabled)
+
+
 def _render_model_controls(brain: AIWebsearchBrain, resolved: list[AIModelSpec]) -> None:
     model_ids = [m.id for m in resolved]
     if not model_ids:
@@ -38,7 +58,7 @@ def _render_model_controls(brain: AIWebsearchBrain, resolved: list[AIModelSpec])
     probe_help = (
         f"Testet `{selected_id}` live über den Paid-Key (minimale Token-Kosten)."
         if not selected_obj.is_free
-        else f"Testet `{selected_id}` live über den Free-Tier-Key ($0)."
+        else f"Testet `{selected_id}` zuerst über Free-Tier ($0); bei 503/429 automatischer Paid-Fallback-Check."
     )
 
     with st.container(key="ai_model_actions"):
@@ -187,7 +207,7 @@ def render_models_tab(
             "Name": m.name,
             "Budget": format_model_budget_label(m),
             "Tier": m.tier_hint.value.capitalize(),
-            "Status": format_probe_badge(m.last_status, enabled=m.enabled),
+            "Status": format_model_status_badge(m),
             "Power": compute_model_power_score(m),
             "P/L": compute_paid_value_score(m, BrainTier.STANDARD),
             "Kosten/Abfrage": estimate_cost_per_query_cents(m),
@@ -214,10 +234,13 @@ def render_models_tab(
                 help="Preis-Leistungs-Score im Paid-Betrieb (Stärke, Latenz & Kosten je Abfrage).",
             ),
             "Kosten/Abfrage": st.column_config.NumberColumn(
-                "~/Abfrage",
+                "Paid ¢/Abfrage",
                 format="%.2f ¢",
                 width="small",
-                help="Geschätzte Kosten pro typischer Abfrage (3.000 Input + 1.000 Output Tokens, in US-Cent).",
+                help=(
+                    "Paid-Schätzkosten in US-Cent pro typischer Standard-Abfrage (3.000 Input + 1.000 Output inkl. Thinking) "
+                    "— z. B. 1.20 ¢ = $0.012 (~83 Abfragen pro $1). Im Free-Tier immer $0."
+                ),
             ),
             "Budget": st.column_config.TextColumn("Budget", width="small"),
         },

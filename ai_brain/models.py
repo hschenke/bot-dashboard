@@ -167,6 +167,18 @@ class BrainSecrets:
             return True
         return bool(self.resolve_model_key(model, allow_paid=allow_paid))
 
+    def has_distinct_paid_key(self, model: AIModelSpec) -> bool:
+        """Prüft, ob für ein Modell ein eigener, vom Free-Key getrennter Paid-Key konfiguriert ist."""
+        if not model.requires_api_key:
+            return False
+        paid_key = self.resolve_model_key(model, allow_paid=True)
+        if not paid_key:
+            return False
+        if not model.is_free:
+            return True
+        free_key = self.resolve_model_key(model, allow_paid=False)
+        return bool(paid_key != free_key)
+
     def resolve_tool_key(self, tool: ToolSpec, *, allow_paid: bool = False) -> str:
         """Löst den API-Key eines Tools auf (inkl. Gemini Free-/Paid-Tier-Trennung)."""
         if not tool.requires_api_key:
@@ -269,6 +281,8 @@ class AIModelSpec(BaseModel):
     output_cost_per_1m: float | None = Field(default=None, ge=0.0, le=1000.0)
     last_status: ProbeStatus = ProbeStatus.UNTESTED
     last_latency_ms: int = Field(default=0, ge=0)
+    paid_status: ProbeStatus = ProbeStatus.UNTESTED
+    paid_latency_ms: int = Field(default=0, ge=0)
     quality_score: float = Field(default=0.0, ge=0.0, le=100.0)
     last_tested_at: str = Field(default="", max_length=64)
     last_error: str = Field(default="", max_length=400)

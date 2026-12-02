@@ -142,40 +142,43 @@ def format_discover_feedback(summary: DiscoverySummary, *, prefix: str = "Discov
 
 
 def format_pipeline_feedback(summary: PipelineSummary) -> tuple[str, str]:
-    """Formatiert das Gesamtergebnis des kombinierten AI-Brain-Ablaufs inkl. Basic Check kompakt."""
+    """Formatiert das Gesamtergebnis des kombinierten AI-Brain-Ablaufs übersichtlich und gut lesbar."""
     if not summary.executed_steps:
         return "warning", "Kein Ablauf-Schritt ausgewählt — bitte mindestens eine Option unter 'Ablauf-Optionen' aktivieren."
 
-    parts: list[str] = []
+    lines: list[str] = ["**🚀 Sync & Optimize abgeschlossen**"]
     if summary.discovery is not None:
         d = summary.discovery
         rec = f", {len(d.recovered_models)} recovered" if d.recovered_models else ""
-        parts.append(f"Discover: +{len(d.added_models)}M / +{len(d.added_tools)}T{rec}")
+        lines.append(f"- **Discover:** +{len(d.added_models)}M / +{len(d.added_tools)}T{rec}")
     if summary.benchmark is not None:
         b = summary.benchmark
         fast_seq = b.sequences.get(BrainTier.FAST.value)
         fast_top = " → ".join(fast_seq.search_tool_sequence[:3]) if fast_seq else "–"
-        parts.append(f"Benchmark `{b.run_id}`: {b.healthy_tools_count}T / {b.healthy_models_count}M OK (Fast: `{fast_top or '–'}`)")
-    if summary.unblock is not None:
+        lines.append(
+            f"- **Benchmark** `{b.run_id}`: **{b.healthy_tools_count}T / {b.healthy_models_count}M OK** (Fast: `{fast_top or '–'}`)"
+        )
+    maint_parts: list[str] = []
+    if summary.unblock is not None and (summary.unblock.checked_blocked or summary.unblock.activated_alternatives):
         u = summary.unblock
-        if u.checked_blocked or u.activated_alternatives:
-            parts.append(f"Unblock: {len(u.unblocked_ids)}/{len(u.checked_blocked)} entsperrt")
+        maint_parts.append(f"**Unblock:** {len(u.unblocked_ids)}/{len(u.checked_blocked)} entsperrt")
     if "prune" in summary.executed_steps:
-        parts.append(f"Prune: -{len(summary.pruned_models)}M / -{len(summary.pruned_tools)}T")
+        maint_parts.append(f"**Prune:** -{len(summary.pruned_models)}M / -{len(summary.pruned_tools)}T")
+    if maint_parts:
+        lines.append("- " + " · ".join(maint_parts))
     if summary.basic_check is not None:
         bc = summary.basic_check
         exec_cnt = bc.passed_count + bc.failed_count
         scope_txt = "Free+Paid" if bc.include_paid else "Free"
         cost_txt = f" · ~${bc.total_cost_usd:.4f}" if (bc.include_paid and bc.total_cost_usd > 0.0) else ""
         skip_txt = f", {bc.skipped_count} übersprungen" if bc.skipped_count else ""
-        parts.append(f"Basic Check ({scope_txt}): {bc.passed_count}/{exec_cnt} OK{skip_txt}{cost_txt}")
-
-    text = "Sync & Optimize abgeschlossen — " + " · ".join(parts) + "."
+        lines.append(f"- **Basic Check ({scope_txt}): {bc.passed_count}/{exec_cnt} OK**{skip_txt}{cost_txt}")
     if summary.warnings:
-        text += f" · Hinweise: {'; '.join(summary.warnings[:3])}"
+        lines.append(f"- **Hinweise:** {'; '.join(summary.warnings[:3])}")
+
     has_warn = (
         bool(summary.warnings)
         or bool(summary.unblock and summary.unblock.still_blocked)
         or bool(summary.basic_check and summary.basic_check.failed_count > 0)
     )
-    return ("warning" if has_warn else "success"), text
+    return ("warning" if has_warn else "success"), "\n".join(lines)

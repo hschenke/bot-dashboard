@@ -93,10 +93,10 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert paid_cb.value is False
     assert not any("Ausgeschlossene Modelle erneut prüfen" in c.label for c in at.checkbox)
 
-    # 5 Tabs (Check-Tab komplett entfernt): Sequencing (0), AI (1), Tools (2), Vault (3), Logs (4)
+    # 5 Tabs mit Query-Param-Persistenz für F5-Refresh: Sequencing (0), AI (1), Tools (2), Vault (3), Logs (4)
     assert len(at.tabs) == 5
     ai_tc = at.get("tab_container")[0]
-    assert ai_tc.proto.tab_container.id == ""
+    assert ai_tc.proto.tab_container.query_param_key == "ai_brain_tabs"
     assert "ai_brain_tabs" in ai_tc.proto.id
 
     # Tab 0 (Sequencing): 3 Sequence-Boxen untereinander, standardmäßig zugeklappt & ohne '0% Kosten' im Titel
@@ -114,7 +114,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "Kosten (~$/1M)" not in models_df.columns
     assert "Kosten/Abfrage" in models_df.columns
     assert "Budget" in models_df.columns
-    assert any("Free Tier" in str(val) for val in models_df["Budget"])
+    assert any("Free / 💳 Paid" in str(val) for val in models_df["Budget"])
     assert "ID" not in tools_df.columns
     assert "Latenz (ms)" not in tools_df.columns
     assert "Score" in tools_df.columns
@@ -750,3 +750,88 @@ def test_ai_view_v024_models_filter_single_probe_and_paid_sequences(
         ".st-key-auth_login_gate",
     ):
         assert css_hook in _STATIC_CSS
+
+
+def test_v028_f5_persistence_prominent_dismissible_sync_banner_and_css_overlap_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain import AIModelSpec, BrainTier, ModelProvider, ProbeStatus
+    from src.ui.styles import _STATIC_CSS
+    from src.ui.views.ai_models_tab import format_model_status_badge
+    from streamlit.testing.v1 import AppTest
+
+    # 1. CSS-Fix gegen Überschneidung im Vault & Beschnitt in mehrzeiligen Alerts
+    assert '[class*="st-key-ai_vault_list_"] [data-testid="stCaptionContainer"]' in _STATIC_CSS
+    assert 'div[data-testid="stAlert"] [data-testid="stMarkdownContainer"]' in _STATIC_CSS
+
+    # 2. Hybrid-Status-Badge für Free 503 + Paid OK
+    hybrid_503_paid_ok = AIModelSpec(
+        id="gemini-4-hydrogen",
+        name="Gemini 4 Hydrogen",
+        provider=ModelProvider.GOOGLE_GEMINI,
+        model_id="gemini-4-hydrogen",
+        tier_hint=BrainTier.STANDARD,
+        is_free=True,
+        paid_api_key_env="GEMINI_PAID_API_KEY",
+        last_status=ProbeStatus.ERROR,
+        last_error="Error code: 503 - high demand service_unavailable",
+        paid_status=ProbeStatus.OK,
+    )
+    assert format_model_status_badge(hybrid_503_paid_ok) == "🟡 Free 503 · 🟢 Paid OK"
+    hybrid_503_only = hybrid_503_paid_ok.model_copy(update={"paid_status": ProbeStatus.UNTESTED})
+    assert format_model_status_badge(hybrid_503_only) == "🟡 Free 503"
+
+    # 3. F5-Refresh-Persistenz: URL-Query-Params halten Seite (`?page=ai`) & AI-Tab (`?ai_brain_tabs=🔐 Vault`)
+    monkeypatch.setenv("BRAIN_SQLITE_PATH", str(tmp_path / "f5_nav.db"))
+    monkeypatch.setenv("SQLITE_PATH", ":memory:")
+    monkeypatch.setenv("APP_PASSWORD", "SecretAdminPass123!")
+
+    def _full_app() -> None:
+        from unittest.mock import patch
+
+        import streamlit as st
+        from src.security.auth import generate_admin_token
+        from src.ui.app import run_streamlit_app
+
+        st.session_state["auth_token"] = generate_admin_token("SecretAdminPass123!")
+        with patch("src.checks.coordinator.FleetCheckCoordinator.check_all_apps", return_value=[]):
+            run_streamlit_app()
+
+    # Erstes Laden -> Klick auf AI-Brain schreibt `?page=ai`
+    at = AppTest.from_function(_full_app).run()
+    assert not at.exception
+    ai_nav_btn = next(b for b in at.sidebar.button if b.label == "AI-Brain")
+    at = ai_nav_btn.click().run()
+    assert not at.exception
+    assert at.query_params["page"] == "ai"
+
+    # Simulierter F5-Refresh (frischer AppTest ohne session_state, nur URL-Query-Params aus dem Browser)
+    at_f5_ai = AppTest.from_function(_full_app)
+    at_f5_ai.query_params["page"] = "ai"
+    at_f5_ai.query_params["ai_brain_tabs"] = "🔐 Vault"
+    at_f5_ai = at_f5_ai.run()
+    assert not at_f5_ai.exception
+    assert "🧠 AI-Brain" in [h.value for h in at_f5_ai.header]
+    assert at_f5_ai.get("tab_container")[0].proto.tab_container.default_tab_index == 3
+
+    at_f5_db = AppTest.from_function(_full_app)
+    at_f5_db.query_params["page"] = "db"
+    at_f5_db = at_f5_db.run()
+    assert not at_f5_db.exception
+    assert any("Datenbank-Inspektor" in h.value for h in at_f5_db.header)
+
+    # 4. Sync & Optimize Ergebnis (persistent=True) bleibt als großes, wegklickbares Banner sichtbar (kein Toast)
+    at_f5_ai.session_state["ai_brain_feedback"] = {
+        "level": "success",
+        "message": "**🚀 Sync & Optimize abgeschlossen**\n- **Discover:** +0M / +0T\n- **Basic Check (Free+Paid): 11/11 OK**",
+        "persistent": True,
+    }
+    at_f5_ai = at_f5_ai.run()
+    assert not at_f5_ai.exception
+    assert any("Sync & Optimize abgeschlossen" in s.value for s in at_f5_ai.success)
+    assert len(at_f5_ai.toast) == 0
+    dismiss_sync = next(b for b in at_f5_ai.button if b.key == "dismiss_btn_ai_brain_feedback")
+    at_f5_ai = dismiss_sync.click().run()
+    assert not at_f5_ai.exception
+    assert not any("Sync & Optimize abgeschlossen" in s.value for s in at_f5_ai.success)
+

@@ -204,11 +204,22 @@ def compute_latency_adjustment(
     return round(max(-max_penalty, min(max_bonus, raw)), 2)
 
 
+def effective_model_latency_ms(model: AIModelSpec) -> int:
+    """Liefert die aussagekräftige Antwortzeit (bevorzugt erfolgreich gemessene Free- oder Paid-Latenz)."""
+    from ai_brain.enums import ProbeStatus
+
+    if model.last_status == ProbeStatus.OK and model.last_latency_ms > 0:
+        return model.last_latency_ms
+    if model.paid_status == ProbeStatus.OK and model.paid_latency_ms > 0:
+        return model.paid_latency_ms
+    return model.last_latency_ms or model.paid_latency_ms
+
+
 def compute_model_power_score(model: AIModelSpec) -> float:
     """Effektive Modellstärke 0–100 (reine Capability inkl. indirekter Latenz-Gewichtung)."""
     base = estimate_model_capability(model)
     lat_adj = compute_latency_adjustment(
-        model.last_latency_ms, reference_ms=2000, weight=1.6, max_bonus=1.5, max_penalty=3.5
+        effective_model_latency_ms(model), reference_ms=2000, weight=1.6, max_bonus=1.5, max_penalty=3.5
     )
     return round(max(15.0, min(99.5, base + lat_adj)), 1)
 
@@ -240,13 +251,14 @@ def compute_paid_value_score(model: AIModelSpec, tier: BrainTier) -> float:
     slug = f"{model.id} {model.model_id}".lower()
     deliberate = is_deliberate_reasoning_model(model)
     fast_frontier = is_frontier_fast_model(model)
+    paid_lat = model.paid_latency_ms or effective_model_latency_ms(model)
 
     if tier == BrainTier.FAST:
         cost_pen = 8.4 * math.log2(1.0 + cost / 1.1)
         delib_pen = 14.0 if deliberate else 0.0
         workhorse_fit = 3.2 if (cap >= 84.0 and cost <= 2.0) else 0.0
         lat_adj = compute_latency_adjustment(
-            model.last_latency_ms, reference_ms=1500, weight=2.4, max_bonus=2.0, max_penalty=5.0
+            paid_lat, reference_ms=1500, weight=2.4, max_bonus=2.0, max_penalty=5.0
         )
         return round(max(10.0, min(99.5, cap + workhorse_fit + lat_adj - cost_pen - delib_pen)), 1)
 
@@ -256,7 +268,7 @@ def compute_paid_value_score(model: AIModelSpec, tier: BrainTier) -> float:
         delib_pen = 2.0 if deliberate else 0.0
         fast_bonus = 1.5 if fast_frontier else 0.0
         lat_adj = compute_latency_adjustment(
-            model.last_latency_ms, reference_ms=2000, weight=1.8, max_bonus=1.5, max_penalty=4.0
+            paid_lat, reference_ms=2000, weight=1.8, max_bonus=1.5, max_penalty=4.0
         )
         return round(max(10.0, min(99.5, (quality_util + fast_bonus + lat_adj - cost_pen - delib_pen) * 0.96)), 1)
 
@@ -264,7 +276,7 @@ def compute_paid_value_score(model: AIModelSpec, tier: BrainTier) -> float:
     cost_pen = 6.2 * math.log2(1.0 + cost / 2.0)
     xhigh_bonus = 1.6 if ("neon" in slug or "hydrogen" in slug) else 0.0
     lat_adj = compute_latency_adjustment(
-        model.last_latency_ms, reference_ms=3500, weight=1.0, max_bonus=1.0, max_penalty=2.5
+        paid_lat, reference_ms=3500, weight=1.0, max_bonus=1.0, max_penalty=2.5
     )
     return round(max(10.0, min(99.5, (quality_util + xhigh_bonus + lat_adj - cost_pen) * 0.92)), 1)
 
@@ -275,9 +287,13 @@ def compute_paid_power_score(model: AIModelSpec, tier: BrainTier) -> float:
 
 
 def format_model_budget_label(model: AIModelSpec) -> str:
-    """Kurze Budget-Einstufung für die AI-Modelle-Tabelle."""
+    """Kurze Budget-Einstufung für die AI-Modelle-Tabelle (`Paid-Only`, `Free / Paid`, `Free Only`)."""
     if not model.is_free:
         return "💳 Paid-Only"
-    if estimate_blended_cost_per_1m(model) == 0.0:
-        return "🆓 $0 Forever"
-    return "🆓 Free Tier"
+    slug = f"{model.id} {model.model_id}".lower()
+    is_strictly_free = ":free" in slug or (
+        model.id.lower().startswith("or/") and model.id.lower().endswith("-free")
+    )
+    if is_strictly_free or not model.paid_api_key_env.strip():
+        return "🆓 Free Only"
+    return "🆓 Free / 💳 Paid"
