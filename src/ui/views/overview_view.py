@@ -8,6 +8,8 @@ from src.checks.coordinator import FleetCheckCoordinator
 from src.domain.enums import AuthRole
 from src.domain.models import AppFleetSnapshot
 from src.storage.repository import SqlDashboardRepository
+from src.ui.fleet_cache import is_revalidating
+from src.ui.formatters import format_freshness_caption, latest_snapshot_checked_at
 from src.ui.task_overlay import render_instant_overlay_bridge
 from src.ui.views.live_poller import render_live_status_poller
 from src.ui.views.overview_actions import (
@@ -72,7 +74,17 @@ def render_overview_view(
         render_instant_overlay_bridge()
         return
 
+    cache_key = st.session_state.get("_fleet_cache_key")
+    swr_active = bool(st.session_state.get("_fleet_swr_pending")) or is_revalidating(
+        cache_key if isinstance(cache_key, tuple) else None
+    )
+    st.caption(
+        format_freshness_caption(
+            latest_snapshot_checked_at(snapshots),
+            is_revalidating=swr_active,
+        )
+    )
     for idx, snap in enumerate(snapshots):
         render_app_card(snap, coordinator, repository, role, idx)
     render_instant_overlay_bridge()
-    render_live_status_poller(snapshots, coordinator)
+    render_live_status_poller(snapshots, coordinator, enable_steady=True)

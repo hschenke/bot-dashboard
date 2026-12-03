@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import inspect
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlparse
 
 import streamlit as st
 
+from src.config.constants import FLEET_STALE_BADGE_SECONDS
 from src.domain.enums import HealthStatus, WorkflowRunState
 from src.domain.exceptions import ValidationError
+from src.domain.models import AppFleetSnapshot
 from src.security.sanitization import sanitize_display_url, validate_workflow_filename
 
 _TABLE_SUPPORTS_BORDER = "border" in inspect.signature(st.table).parameters
@@ -67,6 +69,73 @@ def format_iso_timestamp(raw_iso: str | datetime | None) -> str:
         return dt.strftime("%d.%m.%Y - %H:%M")
     except Exception:
         return cleaned
+
+
+def parse_iso_timestamp(raw_iso: str | datetime | None) -> datetime | None:
+    """Parst einen ISO-Zeitstempel oder ein `datetime`-Objekt normalisiert in UTC."""
+    if not raw_iso:
+        return None
+    if isinstance(raw_iso, datetime):
+        return raw_iso.astimezone(UTC) if raw_iso.tzinfo else raw_iso.replace(tzinfo=UTC)
+    cleaned = str(raw_iso).strip()
+    if not cleaned:
+        return None
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def format_relative_age(
+    raw_iso: str | datetime | None,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Formatiert das relative Alter eines Zeitstempels kompakt auf Deutsch."""
+    dt = parse_iso_timestamp(raw_iso)
+    if dt is None:
+        return "–"
+    now_utc = (parse_iso_timestamp(now) if now is not None else None) or datetime.now(UTC)
+    delta_seconds = max(0, int((now_utc - dt).total_seconds()))
+    if delta_seconds < 60:
+        return "gerade eben"
+    if delta_seconds < 3600:
+        return f"vor {delta_seconds // 60} Min"
+    if delta_seconds < 86400:
+        return f"vor {delta_seconds // 3600} Std"
+    return f"vor {delta_seconds // 86400} T"
+
+
+def latest_snapshot_checked_at(snapshots: list[AppFleetSnapshot]) -> datetime | None:
+    """Ermittelt den jüngsten `checked_at`-Zeitstempel über alle Flotten-Snapshots."""
+    timestamps = [
+        dt
+        for snap in snapshots
+        if (dt := parse_iso_timestamp(snap.checked_at or snap.url_check.checked_at)) is not None
+    ]
+    return max(timestamps) if timestamps else None
+
+
+def format_freshness_caption(
+    checked_at: datetime | str | None,
+    *,
+    is_revalidating: bool = False,
+    now: datetime | None = None,
+    stale_threshold_seconds: float = FLEET_STALE_BADGE_SECONDS,
+) -> str:
+    """Erstellt die Statuszeile zur Daten-Aktualität (`Stand:`, `Syncing…`, `Stale`)."""
+    dt = parse_iso_timestamp(checked_at)
+    if dt is None:
+        return "🔄 Syncing…" if is_revalidating else "🕒 Stand: –"
+    now_utc = (parse_iso_timestamp(now) if now is not None else None) or datetime.now(UTC)
+    clock = dt.strftime("%H:%M")
+    age = format_relative_age(dt, now=now_utc)
+    if is_revalidating:
+        return f"🔄 Stand: {clock} ({age}) · Syncing…"
+    if (now_utc - dt).total_seconds() >= stale_threshold_seconds:
+        return f"⚠️ Stale · Stand: {clock} ({age})"
+    return f"🕒 Stand: {clock} ({age})"
 
 
 def build_workflow_file_url(

@@ -668,3 +668,267 @@ def test_overview_feedback_uses_toast_for_routine_success_and_dismissible_banner
     assert len(at.warning) == 0
     assert "overview_feedback" not in at.session_state
 
+
+def test_freshness_formatters_cover_fresh_syncing_stale_and_missing() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from src.ui.formatters import (
+        format_freshness_caption,
+        format_relative_age,
+        latest_snapshot_checked_at,
+        parse_iso_timestamp,
+    )
+
+    now = datetime(2026, 12, 3, 17, 0, tzinfo=UTC)
+    assert parse_iso_timestamp(None) is None
+    assert parse_iso_timestamp("ungueltig") is None
+    assert parse_iso_timestamp("2026-12-03T16:56:00Z") == datetime(2026, 12, 3, 16, 56, tzinfo=UTC)
+
+    assert format_relative_age(None, now=now) == "–"
+    assert format_relative_age(now - timedelta(seconds=25), now=now) == "gerade eben"
+    assert format_relative_age(now - timedelta(minutes=4), now=now) == "vor 4 Min"
+    assert format_relative_age(now - timedelta(hours=2), now=now) == "vor 2 Std"
+    assert format_relative_age(now - timedelta(days=3), now=now) == "vor 3 T"
+
+    assert format_freshness_caption(None, now=now) == "🕒 Stand: –"
+    assert format_freshness_caption(None, is_revalidating=True, now=now) == "🔄 Syncing…"
+    assert format_freshness_caption("2026-12-03T16:56:00Z", now=now) == "🕒 Stand: 16:56 (vor 4 Min)"
+    assert (
+        format_freshness_caption("2026-12-03T16:52:00Z", is_revalidating=True, now=now)
+        == "🔄 Stand: 16:52 (vor 8 Min) · Syncing…"
+    )
+    assert (
+        format_freshness_caption("2026-12-03T16:40:00Z", now=now)
+        == "⚠️ Stale · Stand: 16:40 (vor 20 Min)"
+    )
+
+    older = _create_mock_snapshot("app_a", "App A")
+    newer = _create_mock_snapshot("app_b", "App B")
+    newer_updated = AppFleetSnapshot(
+        spec=newer.spec,
+        overall_status=newer.overall_status,
+        url_check=newer.url_check,
+        workflow_check=newer.workflow_check,
+        workflow_checks=newer.workflow_checks,
+        db_check=newer.db_check,
+        checked_at="2026-12-03T16:58:00Z",
+    )
+    assert latest_snapshot_checked_at([older, newer_updated]) == datetime(
+        2026, 12, 3, 16, 58, tzinfo=UTC
+    )
+
+
+def test_fleet_cache_ttl_and_deduplicated_background_revalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from src.config.settings import AppSettings
+    from src.ui.fleet_cache import (
+        build_fleet_cache_key,
+        clear_fleet_cache,
+        get_cached_fleet_by_key,
+        get_cached_fleet_with_status,
+        is_cache_entry_expired,
+        is_revalidating,
+        set_cached_fleet,
+        trigger_background_revalidation,
+    )
+
+    clear_fleet_cache()
+    try:
+        settings = AppSettings(sqlite_path="data/test_cache.db")
+        cache_key = build_fleet_cache_key(settings)
+        assert cache_key is not None
+
+        snap_old = _create_mock_snapshot("demo_app", "Demo App", url_status=HealthStatus.ASLEEP)
+        snap_new = _create_mock_snapshot("demo_app", "Demo App", url_status=HealthStatus.ONLINE)
+
+        now_holder = {"t": 100.0}
+        monkeypatch.setattr("src.ui.fleet_cache.time.monotonic", lambda: now_holder["t"])
+
+        set_cached_fleet(settings, [snap_old], cache_key=cache_key)
+        entry = get_cached_fleet_by_key(cache_key)
+        assert entry is not None
+        assert is_cache_entry_expired(entry, ttl_seconds=300.0) is False
+
+        now_holder["t"] = 405.0
+        cached_status = get_cached_fleet_with_status(settings, ttl_seconds=300.0)
+        assert cached_status is not None
+        snaps_out, _, expired, _ = cached_status
+        assert expired is True
+        assert snaps_out[0].url_check.status == HealthStatus.ASLEEP
+
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+        calls = {"count": 0}
+
+        def _refresh_fn(_current: list[AppFleetSnapshot]) -> list[AppFleetSnapshot]:
+            calls["count"] += 1
+            started_evt.set()
+            release_evt.wait(timeout=2.0)
+            return [snap_new]
+
+        assert trigger_background_revalidation(cache_key, [snap_old], _refresh_fn) is True
+        assert started_evt.wait(timeout=2.0)
+        assert is_revalidating(cache_key) is True
+        # Deduplizierung: zweiter Aufruf während laufender Revalidierung startet keinen Thread
+        assert trigger_background_revalidation(cache_key, [snap_old], _refresh_fn) is False
+
+        release_evt.set()
+        deadline = threading.Event()
+        for _ in range(100):
+            if not is_revalidating(cache_key):
+                break
+            deadline.wait(0.02)
+
+        assert calls["count"] == 1
+        assert is_revalidating(cache_key) is False
+        updated_entry = get_cached_fleet_by_key(cache_key)
+        assert updated_entry is not None
+        assert updated_entry.snapshots[0].url_check.status == HealthStatus.ONLINE
+
+        # Fehler im Worker darf den Lock nicht dauerhaft blockieren
+        err_done = threading.Event()
+
+        def _failing_refresh(_current: list[AppFleetSnapshot]) -> list[AppFleetSnapshot]:
+            try:
+                raise RuntimeError("transient network error")
+            finally:
+                err_done.set()
+
+        assert trigger_background_revalidation(cache_key, [snap_new], _failing_refresh) is True
+        assert err_done.wait(timeout=2.0)
+        for _ in range(100):
+            if not is_revalidating(cache_key):
+                break
+            deadline.wait(0.02)
+        assert is_revalidating(cache_key) is False
+    finally:
+        clear_fleet_cache()
+
+
+def test_ensure_initial_snapshots_uses_swr_on_expired_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.config.settings import AppSettings
+    from src.ui.app import _ensure_initial_snapshots
+    from src.ui.fleet_cache import build_fleet_cache_key, clear_fleet_cache, set_cached_fleet
+
+    clear_fleet_cache()
+    try:
+        settings = AppSettings(sqlite_path="data/test_swr.db")
+        cache_key = build_fleet_cache_key(settings)
+        snap = _create_mock_snapshot("demo_app", "Demo App")
+
+        now_holder = {"t": 10.0}
+        monkeypatch.setattr("src.ui.fleet_cache.time.monotonic", lambda: now_holder["t"])
+        set_cached_fleet(settings, [snap], cache_key=cache_key)
+        now_holder["t"] = 500.0
+
+        fake_state: dict[str, Any] = {}
+        monkeypatch.setattr("src.ui.app.st.session_state", fake_state)
+        triggered: list[tuple[object, int]] = []
+        monkeypatch.setattr(
+            "src.ui.app.trigger_background_revalidation",
+            lambda key, snaps, _fn, **_kw: triggered.append((key, len(snaps))) or True,
+        )
+
+        coordinator = MagicMock(spec=FleetCheckCoordinator)
+        result = _ensure_initial_snapshots(settings, coordinator, MagicMock())
+
+        assert result == [snap]
+        coordinator.check_all_apps.assert_not_called()
+        assert fake_state["_fleet_swr_pending"] is True
+        assert triggered == [(cache_key, 1)]
+    finally:
+        clear_fleet_cache()
+
+
+def test_live_poller_syncs_swr_and_steady_refresh_without_redundant_db_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.config.settings import AppSettings
+    from src.ui.fleet_cache import (
+        build_fleet_cache_key,
+        clear_fleet_cache,
+        get_cached_fleet_by_key,
+        set_cached_fleet,
+    )
+    from src.ui.views.live_poller import poll_live_updates, sync_revalidated_cache
+
+    clear_fleet_cache()
+    try:
+        settings = AppSettings(sqlite_path="data/test_poller.db")
+        cache_key = build_fleet_cache_key(settings)
+        snap_v1 = _create_mock_snapshot("demo_app", "Demo App", url_status=HealthStatus.ASLEEP)
+        snap_v2 = _create_mock_snapshot("demo_app", "Demo App", url_status=HealthStatus.ONLINE)
+
+        fake_state: dict[str, Any] = {
+            "_fleet_cache_key": cache_key,
+            "fleet_snapshots": [snap_v1],
+            "_fleet_swr_pending": True,
+        }
+        monkeypatch.setattr("src.ui.views.live_poller.st.session_state", fake_state)
+
+        set_cached_fleet(settings, [snap_v2], cache_key=cache_key)
+        assert sync_revalidated_cache() is True
+        assert fake_state["_fleet_swr_pending"] is False
+        assert fake_state["fleet_snapshots"][0].url_check.status == HealthStatus.ONLINE
+        assert fake_state["_persist_snapshot_indices"] == [0]
+
+        # Steady-Refresh mit unverändertem Status aktualisiert Timestamp/Cache ohne DB-Write
+        fake_state.pop("_persist_snapshot_indices", None)
+        snap_v2_refreshed = AppFleetSnapshot(
+            spec=snap_v2.spec,
+            overall_status=snap_v2.overall_status,
+            url_check=snap_v2.url_check,
+            workflow_check=snap_v2.workflow_check,
+            workflow_checks=snap_v2.workflow_checks,
+            db_check=snap_v2.db_check,
+            checked_at="2026-12-03T17:05:00+00:00",
+        )
+        coordinator = MagicMock(spec=FleetCheckCoordinator)
+        coordinator.refresh_quiet_all.return_value = [snap_v2_refreshed]
+
+        assert poll_live_updates(coordinator, fast_only=False) is True
+        assert fake_state["fleet_snapshots"][0].checked_at == "2026-12-03T17:05:00+00:00"
+        assert "_persist_snapshot_indices" not in fake_state
+        entry = get_cached_fleet_by_key(cache_key)
+        assert entry is not None
+        assert entry.snapshots[0].checked_at == "2026-12-03T17:05:00+00:00"
+    finally:
+        clear_fleet_cache()
+
+
+@patch("streamlit.columns", side_effect=_fake_columns)
+@patch("streamlit.container", return_value=_DummyContext())
+@patch("streamlit.expander", return_value=_DummyContext())
+@patch("streamlit.title")
+@patch("streamlit.caption")
+@patch("streamlit.markdown")
+@patch("streamlit.link_button")
+@patch("streamlit.button", return_value=False)
+@patch("src.ui.views.overview_view.render_live_status_poller")
+def test_overview_renders_freshness_caption_and_card_checked_timestamp(
+    mock_poller: MagicMock,
+    mock_btn: MagicMock,
+    mock_link: MagicMock,
+    mock_md: MagicMock,
+    mock_cap: MagicMock,
+    mock_title: MagicMock,
+    mock_expander: MagicMock,
+    mock_container: MagicMock,
+    mock_cols: MagicMock,
+) -> None:
+    snapshot = _create_mock_snapshot("demo_app", "Demo App")
+    coordinator = MagicMock(spec=FleetCheckCoordinator)
+    repository = MagicMock()
+
+    render_overview_view([snapshot], coordinator, repository, role=AuthRole.ADMIN)
+
+    captions = [str(call.args[0]) for call in mock_cap.call_args_list]
+    assert any("Stand: 10:00" in c for c in captions)
+    assert any("Checked: 12.11.2026 - 10:00" in c for c in captions)
+    mock_poller.assert_called_once_with([snapshot], coordinator, enable_steady=True)
+

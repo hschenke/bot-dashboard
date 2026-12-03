@@ -237,8 +237,10 @@ def render_app_card(
                     st.markdown(f"**GitHub Repo:** [{snap.spec.github_repo}]({safe_repo_url})")
                 health_txt = "✅ OK" if snap.url_check.health_endpoint_ok else "⚠️ Down"
                 http_txt = snap.url_check.http_status_code or "–"
+                checked_txt = format_iso_timestamp(snap.checked_at)
                 st.caption(
-                    f"Health: {health_txt} · HTTP {http_txt} · {snap.url_check.latency_ms} ms"
+                    f"Health: {health_txt} · HTTP {http_txt} · "
+                    f"{snap.url_check.latency_ms} ms · Checked: {checked_txt}"
                 )
 
             _render_card_health_breakdown(snap)

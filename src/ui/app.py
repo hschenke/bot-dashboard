@@ -11,7 +11,13 @@ from src.domain.enums import AuthRole
 from src.domain.models import AppFleetSnapshot
 from src.storage.repository import SqlDashboardRepository, create_dashboard_repository
 from src.ui.auth_view import enforce_authentication
-from src.ui.fleet_cache import build_fleet_cache_key, get_cached_fleet, set_cached_fleet
+from src.ui.fleet_cache import (
+    build_fleet_cache_key,
+    get_cached_fleet_by_key,
+    get_cached_fleet_with_status,
+    set_cached_fleet,
+    trigger_background_revalidation,
+)
 from src.ui.styles import inject_global_styles
 from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
 from src.ui.views.ai_view import render_ai_view
@@ -68,11 +74,20 @@ def _ensure_initial_snapshots(
     cache_key = build_fleet_cache_key(settings)
     st.session_state["_fleet_cache_key"] = cache_key
     if "fleet_snapshots" not in st.session_state:
-        cached = get_cached_fleet(settings)
+        cached = get_cached_fleet_with_status(settings)
         if cached is not None:
-            snapshots_cached, err_cached = cached
+            snapshots_cached, err_cached, is_expired, cached_ts = cached
             st.session_state["fleet_snapshots"] = snapshots_cached
             st.session_state["fleet_discovery_error"] = err_cached
+            st.session_state["_fleet_cache_ts"] = cached_ts
+            if is_expired and snapshots_cached:
+                trigger_background_revalidation(
+                    cache_key,
+                    snapshots_cached,
+                    coordinator.refresh_quiet_all,
+                    discovery_error=err_cached,
+                )
+                st.session_state["_fleet_swr_pending"] = True
         else:
             with st.spinner("Checking Apps, Workers & DBs..."):
                 fresh = coordinator.check_all_apps(repository=get_repository())
@@ -80,6 +95,16 @@ def _ensure_initial_snapshots(
             st.session_state["fleet_snapshots"] = fresh
             st.session_state["fleet_discovery_error"] = err
             set_cached_fleet(settings, fresh, err, cache_key=cache_key)
+            entry = get_cached_fleet_by_key(cache_key)
+            if entry is not None:
+                st.session_state["_fleet_cache_ts"] = entry.cached_at_monotonic
+    else:
+        entry = get_cached_fleet_by_key(cache_key)
+        last_ts = float(st.session_state.get("_fleet_cache_ts", 0.0))
+        if entry is not None and entry.cached_at_monotonic > last_ts:
+            st.session_state["fleet_snapshots"] = list(entry.snapshots)
+            st.session_state["_fleet_cache_ts"] = entry.cached_at_monotonic
+
     snapshots = list(st.session_state["fleet_snapshots"])
     pending_persist = st.session_state.pop("_persist_snapshot_indices", None)
     if pending_persist:
@@ -93,6 +118,9 @@ def _ensure_initial_snapshots(
             str(st.session_state.get("fleet_discovery_error", "") or ""),
             cache_key=cache_key,
         )
+        entry = get_cached_fleet_by_key(cache_key)
+        if entry is not None:
+            st.session_state["_fleet_cache_ts"] = entry.cached_at_monotonic
     return snapshots
 
 
