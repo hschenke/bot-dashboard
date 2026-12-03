@@ -134,6 +134,7 @@ class DatabaseHealthSummary:
     checked_at: str = ""
     issues: tuple[DatabaseIssue, ...] = ()
     is_configured: bool = True
+    storage_bytes: int = 0
 
     @property
     def total_rows(self) -> int:

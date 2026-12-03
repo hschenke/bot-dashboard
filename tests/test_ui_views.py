@@ -120,12 +120,39 @@ class _RerunCalled(Exception):
 
 
 def test_format_iso_timestamp_and_workflow_file_url() -> None:
-    from src.ui.formatters import build_workflow_file_url, format_iso_timestamp
+    from src.ui.formatters import (
+        build_turso_dashboard_url,
+        build_workflow_file_url,
+        format_iso_timestamp,
+        format_storage_size,
+    )
 
     assert format_iso_timestamp("2026-11-12T07:05:00Z") == "12.11.2026 - 07:05"
     assert format_iso_timestamp("2026-11-12T10:30:00+00:00") == "12.11.2026 - 10:30"
     assert format_iso_timestamp("") == "–"
     assert format_iso_timestamp(None) == "–"
+
+    assert format_storage_size(None) == "–"
+    assert format_storage_size(0) == "–"
+    assert format_storage_size(512) == "512 B"
+    assert format_storage_size(2048) == "2.0 KB"
+    assert format_storage_size(262144) == "256.0 KB"
+    assert format_storage_size(2 * 1024 * 1024) == "2.00 MB"
+    assert format_storage_size(3 * 1024 * 1024 * 1024) == "3.00 GB"
+
+    assert (
+        build_turso_dashboard_url("libsql://alert-bot-hschenke.aws-eu-west-1.turso.io")
+        == "https://app.turso.tech/hschenke/databases/alert-bot"
+    )
+    assert (
+        build_turso_dashboard_url(
+            "https://my-app-my-org.turso.io",
+            org_hint="my-org",
+        )
+        == "https://app.turso.tech/my-org/databases/my-app"
+    )
+    assert build_turso_dashboard_url("https://example.com/db") == "#"
+    assert build_turso_dashboard_url("") == "#"
 
     assert (
         build_workflow_file_url("https://github.com/owner/demo-app", "daily_job.yaml", "main")
@@ -410,6 +437,7 @@ def test_apptest_mobile_first_overview_multi_workflow_and_db_view() -> None:
             title="Multi Workflow App",
             streamlit_url="https://multi-app.streamlit.app/",
             github_repo="owner/multi-app",
+            turso_url="libsql://multi-app-owner.aws-eu-west-1.turso.io",
         )
         wf1 = WorkflowRunSummary(
             app_id="multi_app",
@@ -472,6 +500,7 @@ def test_apptest_mobile_first_overview_multi_workflow_and_db_view() -> None:
                 message="1 Fehler",
                 checked_at="2026-11-22T07:01:00+00:00",
                 is_configured=True,
+                storage_bytes=262144,
             ),
             checked_at="2026-11-22T07:01:00+00:00",
         )
@@ -526,11 +555,32 @@ def test_apptest_mobile_first_overview_multi_workflow_and_db_view() -> None:
     assert "Apps Online" not in metric_labels
     assert "Apps Awake" not in metric_labels
     assert "DBs Online" not in metric_labels
-    assert metric_labels == ["DB-Status", "Gesamt-Zeilen", "Aktive Elemente", "Abfrage-Latenz"]
+    assert metric_labels == ["DB-Status", "Gesamt-Zeilen", "Aktive Elemente", "Speicherverbrauch"]
+    assert at.metric[3].value == "256.0 KB"
 
     # Keine Health-Tabelle auf der Startseite (nur 1 Tabelle: DB-Inspektor-Übersicht)
     assert len(at.table) == 1
-    assert list(at.table[0].value["App"]) == ["Multi Workflow App"]
+    db_table_df = at.table[0].value
+    assert list(db_table_df["App"]) == ["Multi Workflow App"]
+    assert "Backend" not in db_table_df.columns
+    assert "Verbindung" not in db_table_df.columns
+    assert "Latenz (ms)" not in db_table_df.columns
+    assert list(db_table_df.columns) == [
+        "App",
+        "Status",
+        "Tabellen",
+        "Gesamtzeilen",
+        "Aktiv",
+        "Fehler",
+        "Speicher",
+        "Turso",
+    ]
+    assert list(db_table_df["Speicher"]) == ["256.0 KB"]
+    assert list(db_table_df["Turso"]) == ["[Öffnen ↗](https://app.turso.tech/owner/databases/multi-app)"]
+
+    captions = [c.value for c in at.caption]
+    assert all("Backend:" not in c for c in captions)
+    assert any("https://app.turso.tech/owner/databases/multi-app" in c for c in captions)
 
     # 2 eingeklappte Expander unter den großen Launch-Buttons
     assert len(at.expander) == 2

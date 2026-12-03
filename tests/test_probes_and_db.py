@@ -330,6 +330,7 @@ def test_generic_database_inspector_handles_unconfigured_and_arbitrary_schemas()
     assert degraded.is_configured is True
     assert degraded.status == HealthStatus.DEGRADED
     assert degraded.total_rows == 1
+    assert degraded.storage_bytes > 0
     assert degraded.error_count == 1
     assert len(degraded.issues) == 1
     assert degraded.issues[0].title == "Demo Video 1"

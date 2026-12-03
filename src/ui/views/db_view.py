@@ -9,13 +9,25 @@ from src.domain.enums import HealthStatus
 from src.domain.models import AppFleetSnapshot, DatabaseHealthSummary
 from src.security.sanitization import sanitize_display_url
 from src.storage.repository import SqlDashboardRepository
-from src.ui.formatters import format_health_badge, format_iso_timestamp, render_markdown_table
+from src.ui.formatters import (
+    build_turso_dashboard_url,
+    format_health_badge,
+    format_iso_timestamp,
+    format_storage_size,
+    render_markdown_table,
+)
 from src.ui.views.live_poller import render_live_status_poller
 
 
 def _format_app_label(snap: AppFleetSnapshot) -> str:
     icon = snap.spec.icon.strip()
     return f"{icon} {snap.spec.title}" if icon else snap.spec.title
+
+
+def _turso_url_for_snapshot(snap: AppFleetSnapshot) -> str:
+    repo = snap.spec.github_repo.strip()
+    org_hint = repo.split("/", 1)[0].strip() if "/" in repo else ""
+    return build_turso_dashboard_url(snap.spec.turso_url, org_hint=org_hint)
 
 
 def _render_db_issue_breakdown(db: DatabaseHealthSummary) -> None:
@@ -27,7 +39,7 @@ def _render_db_issue_breakdown(db: DatabaseHealthSummary) -> None:
         return
 
     lines = [
-        f"**DB-Verbindung:** 🟢 Online (`{db.backend_label}`, {db.latency_ms} ms) — die Datenbank selbst funktioniert.",
+        "**DB-Status:** 🟢 Verbindung OK — die Datenbank selbst funktioniert.",
         f"**Ursache für 🟡 Degraded:** {db.error_count} offene(r) Fehler in den gespeicherten App-Daten "
         "(wird beim nächsten Check automatisch auf 🟢 Online zurückgesetzt, sobald kein Fehler mehr vorliegt):",
     ]
@@ -48,14 +60,16 @@ def _render_single_app_db_tab(snap: AppFleetSnapshot) -> None:
     col1.metric("DB-Status", format_health_badge(db.status))
     col2.metric("Gesamt-Zeilen", f"{db.total_rows:,}".replace(",", "."))
     col3.metric("Aktive Elemente", db.active_count)
-    col4.metric("Abfrage-Latenz", f"{db.latency_ms} ms")
+    col4.metric("Speicherverbrauch", format_storage_size(db.storage_bytes))
 
-    conn_label = "🔴 Offline" if db.status == HealthStatus.OFFLINE else "🟢 Online"
-    st.caption(
-        f"**Backend:** `{db.backend_label}` • **Verbindung:** {conn_label} • "
-        f"**Letzte Aktivität:** {format_iso_timestamp(db.last_activity_at)} • "
-        f"**Letzter Check:** {format_iso_timestamp(db.checked_at)}"
-    )
+    caption_parts = [
+        f"**Letzte Aktivität:** {format_iso_timestamp(db.last_activity_at)}",
+        f"**Letzter Check:** {format_iso_timestamp(db.checked_at)}",
+    ]
+    turso_link = _turso_url_for_snapshot(snap)
+    if turso_link != "#":
+        caption_parts.append(f"[🔗 In Turso öffnen]({turso_link})")
+    st.caption(" • ".join(caption_parts))
     _render_db_issue_breakdown(db)
 
     if db.table_metrics:
@@ -96,7 +110,7 @@ def render_db_view(
     """Rendert den Datenbank-Inspektor über alle angebundenen App-Datenbanken."""
     st.header("🗄️ Datenbank-Inspektor (Turso LibSQL & SQLite)")
     st.caption(
-        "Live-Einblick in Verbindung, Tabellenbestände, offene App-Daten-Fehler, Latenzen und jüngste Einträge."
+        "Live-Einblick in Status, Tabellenbestände, Speicherverbrauch, offene App-Daten-Fehler und jüngste Einträge."
     )
 
     if coordinator is not None and st.button(
@@ -129,20 +143,21 @@ def render_db_view(
             render_live_status_poller(snapshots, coordinator)
         return
 
-    overview_rows = [
-        {
-            "App": _format_app_label(s),
-            "Backend": s.db_check.backend_label,
-            "Verbindung": "🔴 Offline" if s.db_check.status == HealthStatus.OFFLINE else "🟢 Online",
-            "Status": format_health_badge(s.db_check.status),
-            "Tabellen": len(s.db_check.table_metrics),
-            "Gesamtzeilen": s.db_check.total_rows,
-            "Aktiv": s.db_check.active_count,
-            "Fehler": s.db_check.error_count,
-            "Latenz (ms)": s.db_check.latency_ms,
-        }
-        for s in configured
-    ]
+    overview_rows = []
+    for s in configured:
+        turso_link = _turso_url_for_snapshot(s)
+        overview_rows.append(
+            {
+                "App": _format_app_label(s),
+                "Status": format_health_badge(s.db_check.status),
+                "Tabellen": len(s.db_check.table_metrics),
+                "Gesamtzeilen": s.db_check.total_rows,
+                "Aktiv": s.db_check.active_count,
+                "Fehler": s.db_check.error_count,
+                "Speicher": format_storage_size(s.db_check.storage_bytes),
+                "Turso": f"[Öffnen ↗]({turso_link})" if turso_link != "#" else "–",
+            }
+        )
     render_markdown_table(overview_rows)
     if unconfigured:
         names = ", ".join(s.spec.title for s in unconfigured)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 from datetime import datetime
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import streamlit as st
 
@@ -84,6 +84,46 @@ def build_workflow_file_url(
         return "#"
     clean_branch = quote((branch or "main").strip() or "main", safe="/")
     return sanitize_display_url(f"{base}/blob/{clean_branch}/.github/workflows/{safe_wf}")
+
+
+def format_storage_size(num_bytes: int | None) -> str:
+    """Formatiert eine Byte-Größe kompakt als B, KB, MB oder GB."""
+    if num_bytes is None or num_bytes <= 0:
+        return "–"
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024**2:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024**3:
+        return f"{num_bytes / (1024**2):.2f} MB"
+    return f"{num_bytes / (1024**3):.2f} GB"
+
+
+def build_turso_dashboard_url(turso_url: str, org_hint: str = "") -> str:
+    """Erstellt einen sicheren Turso-Dashboard-Link aus einer `libsql://` oder `https://` DB-URL."""
+    raw = (turso_url or "").strip()
+    if not raw:
+        return "#"
+    normalized = f"https://{raw.removeprefix('libsql://')}" if raw.startswith("libsql://") else raw
+    if not normalized.startswith(("http://", "https://")):
+        normalized = f"https://{normalized}"
+    host = (urlparse(normalized).hostname or "").strip().lower()
+    if not host.endswith(".turso.io"):
+        return "#"
+    slug = host.split(".", 1)[0]
+    clean_hint = (org_hint or "").strip().lower()
+    if clean_hint and slug.endswith(f"-{clean_hint}"):
+        org = clean_hint
+        db_name = slug[: -(len(clean_hint) + 1)]
+    elif "-" in slug:
+        db_name, org = slug.rsplit("-", 1)
+    else:
+        return "https://app.turso.tech/"
+    if not db_name or not org:
+        return "https://app.turso.tech/"
+    return sanitize_display_url(
+        f"https://app.turso.tech/{quote(org, safe='')}/databases/{quote(db_name, safe='')}"
+    )
 
 
 def render_markdown_table(rows: list[dict[str, Any]]) -> None:

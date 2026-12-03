@@ -60,17 +60,28 @@ def _collect_table_metrics(executor: SqlExecutor) -> list[DatabaseTableMetric]:
     return metrics
 
 
+def _collect_storage_bytes(executor: SqlExecutor) -> int:
+    """Ermittelt den Datenbank-Speicherverbrauch in Bytes via `PRAGMA page_count` * `page_size`."""
+    try:
+        results = executor.execute_batch([("PRAGMA page_count", ()), ("PRAGMA page_size", ())])
+        if len(results) < 2 or not results[0].rows or not results[1].rows:
+            return 0
+        page_count = int(next(iter(results[0].rows[0].values()), 0) or 0)
+        page_size = int(next(iter(results[1].rows[0].values()), 0) or 0)
+        return max(0, page_count * page_size)
+    except (StorageError, ValueError, TypeError):
+        return 0
+
+
 def _format_db_status_message(
-    backend_name: str,
     total_rows: int,
-    latency_ms: int,
     details: GenericDbInspectionDetails,
 ) -> str:
     if details.error_count <= 0:
-        return f"Verbindung OK ({backend_name}, {total_rows} Zeilen, {latency_ms} ms)"
+        return f"Verbindung OK ({total_rows} Zeilen)"
     preview = details.issues[0].title if details.issues else "App-Daten"
     return (
-        f"DB erreichbar ({backend_name}, {total_rows} Zeilen, {latency_ms} ms) — "
+        f"DB erreichbar ({total_rows} Zeilen) — "
         f"{details.error_count} Fehler in App-Daten ({preview})"
     )
 
@@ -108,11 +119,12 @@ class BotDatabaseInspector:
                 executor = _open_app_executor(spec, self._base_dir)
             metrics = _collect_table_metrics(executor)
             details = inspect_generic_database_details(executor, metrics)
+            storage_bytes = _collect_storage_bytes(executor)
 
             latency_ms = int((time.perf_counter() - start_ts) * 1000)
             total_rows = sum(m.row_count for m in metrics)
             status = HealthStatus.DEGRADED if details.error_count > 0 else HealthStatus.ONLINE
-            msg = _format_db_status_message(executor.backend_name, total_rows, latency_ms, details)
+            msg = _format_db_status_message(total_rows, details)
 
             return DatabaseHealthSummary(
                 app_id=spec.app_id,
@@ -128,6 +140,7 @@ class BotDatabaseInspector:
                 checked_at=checked_at,
                 issues=details.issues,
                 is_configured=True,
+                storage_bytes=storage_bytes,
             )
         except (StorageError, ValidationError) as exc:
             latency_ms = int((time.perf_counter() - start_ts) * 1000)

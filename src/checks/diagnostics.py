@@ -76,12 +76,9 @@ def _diagnose_db(db: DatabaseHealthSummary) -> HealthDiagnostic | None:
     issue_lines = tuple(_format_db_issue_line(item) for item in db.issues)
     if db.status == HealthStatus.DEGRADED:
         if db.error_count > 0:
-            summary = (
-                f"Verbindung Online ({db.backend_label}, {db.latency_ms} ms), "
-                f"aber {db.error_count} Fehler in App-Daten"
-            )
+            summary = f"Verbindung Online, aber {db.error_count} Fehler in App-Daten"
         else:
-            summary = db.message or f"Degraded ({db.backend_label})"
+            summary = db.message or "Degraded"
         return HealthDiagnostic(
             component="Datenbank",
             status=HealthStatus.DEGRADED,
@@ -98,7 +95,7 @@ def _diagnose_db(db: DatabaseHealthSummary) -> HealthDiagnostic | None:
     return HealthDiagnostic(
         component="Datenbank",
         status=db.status,
-        summary=db.message or f"Online ({db.backend_label})",
+        summary=db.message or "Online",
     )
 
 
