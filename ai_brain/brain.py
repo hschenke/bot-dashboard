@@ -67,6 +67,11 @@ from ai_brain.telemetry import (
 )
 from ai_brain.unblock import UnblockSummary
 from ai_brain.unblock import resolve_blocked_tools as _resolve_blocked_tools_impl
+from ai_brain.video import (
+    DEFAULT_VIDEO_MIME_TYPE,
+    execute_tiered_video_structured,
+    execute_tiered_video_text,
+)
 
 logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -1451,6 +1456,127 @@ class AIWebsearchBrain:
             summary=f"Schema: {schema_name}",
         )
         return obj, model_used
+
+    def analyze_video_structured(
+        self,
+        video_path: str | Path,
+        prompt: str,
+        schema_cls: type[ModelT],
+        *,
+        mime_type: str = DEFAULT_VIDEO_MIME_TYPE,
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        allow_paid: bool | None = None,
+        on_action: Callable[[str], None] | None = None,
+    ) -> tuple[ModelT, str]:
+        """Analysiert eine Videodatei multimodal über Gemini und liefert ein Pydantic-Schema."""
+        started = time.monotonic()
+        tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
+        schema_name = getattr(schema_cls, "__name__", "Schema")
+        file_label = Path(video_path).name[:40] or "video"
+        reset_usage_accumulator()
+        try:
+            obj, model_used = execute_tiered_video_structured(
+                self._repo,
+                self._secrets,
+                self._runner,
+                video_path,
+                prompt,
+                schema_cls,
+                mime_type=mime_type,
+                tier=tier_enum,
+                system_instruction=system_instruction,
+                allow_paid=eff_paid,
+                on_action=on_action,
+            )
+        except Exception as exc:
+            in_tok, out_tok, est_cost = pop_accumulated_usage()
+            self._record_access(
+                action="analyze_video_structured",
+                status="Failed",
+                tier=tier_enum.value,
+                allow_paid=eff_paid,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost,
+                summary=f"{file_label} ({schema_name}) · {exc}",
+            )
+            raise
+        in_tok, out_tok, est_cost = pop_accumulated_usage()
+        self._record_access(
+            action="analyze_video_structured",
+            status="Success",
+            tier=tier_enum.value,
+            allow_paid=eff_paid,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            model_used=model_used,
+            result_count=1,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            estimated_cost_usd=est_cost,
+            summary=f"{file_label} · Schema: {schema_name}",
+        )
+        return obj, model_used
+
+    def analyze_video_text(
+        self,
+        video_path: str | Path,
+        prompt: str,
+        *,
+        mime_type: str = DEFAULT_VIDEO_MIME_TYPE,
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        allow_paid: bool | None = None,
+        on_action: Callable[[str], None] | None = None,
+    ) -> BrainGenerationResult:
+        """Analysiert eine Videodatei multimodal über Gemini und liefert freien Text."""
+        started = time.monotonic()
+        tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
+        file_label = Path(video_path).name[:40] or "video"
+        reset_usage_accumulator()
+        try:
+            res = execute_tiered_video_text(
+                self._repo,
+                self._secrets,
+                self._runner,
+                video_path,
+                prompt,
+                mime_type=mime_type,
+                tier=tier_enum,
+                system_instruction=system_instruction,
+                allow_paid=eff_paid,
+                on_action=on_action,
+            )
+        except Exception as exc:
+            in_tok, out_tok, est_cost = pop_accumulated_usage()
+            self._record_access(
+                action="analyze_video_text",
+                status="Failed",
+                tier=tier_enum.value,
+                allow_paid=eff_paid,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost,
+                summary=f"{file_label} · {exc}",
+            )
+            raise
+        in_tok, out_tok, est_cost = pop_accumulated_usage()
+        self._record_access(
+            action="analyze_video_text",
+            status="Success",
+            tier=res.tier.value,
+            allow_paid=eff_paid,
+            latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
+            model_used=res.model_used,
+            result_count=len(res.text),
+            input_tokens=res.input_tokens or in_tok,
+            output_tokens=res.output_tokens or out_tok,
+            estimated_cost_usd=res.estimated_cost_usd or est_cost,
+            summary=f"{file_label} ({len(res.text)} Zeichen)",
+        )
+        return res
 
     def ask(
         self,

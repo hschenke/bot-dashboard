@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +20,8 @@ from src.config.constants import (
 )
 from src.domain.models import ManagedAppSpec
 
-load_dotenv()
+if not os.getenv("PYTEST_CURRENT_TEST") and "pytest" not in sys.modules:
+    load_dotenv()
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent.parent

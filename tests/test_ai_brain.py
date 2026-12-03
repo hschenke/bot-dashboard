@@ -1760,7 +1760,7 @@ def test_unified_fleet_access_control_and_admin_guard(tmp_path: Path, monkeypatc
 
     db_file = tmp_path / "access_guard.db"
     monkeypatch.delenv("AI_BRAIN_KEY", raising=False)
-    assert ALLOWED_CLIENT_APPS == ("news_bot", "research_bot", "alert_bot")
+    assert ALLOWED_CLIENT_APPS == ("news_bot", "research_bot", "alert_bot", "youtube_upload_bot")
 
     # 1. Fremde oder unauthentifizierte Aufrufe schlagen fail-closed fehl
     with pytest.raises(BrainAuthError):
@@ -3974,6 +3974,189 @@ def test_v028_hybrid_free_503_paid_verification_sequencing_and_free_first_failov
     assert res_strict_free.estimated_cost_usd == 0.0
     assert all(k == "AIzaSyHybridFree" for k, _ in calls)
     brain.close()
+
+
+def test_v030_video_analysis_structured_text_failover_cleanup_and_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifiziert v0.30.0: multimodale Videoanalyse (Structured & Text), Upload-Reuse, Cleanup & Paid-503-Failover."""
+    import ai_brain
+    from ai_brain import AppBrainPolicy
+    from ai_brain.exceptions import BrainProviderError, BrainValidationError
+    from ai_brain.telemetry import detect_caller_app, normalize_caller_label
+
+    # 1. Caller-Erkennung für youtube-upload-bot
+    assert normalize_caller_label("youtube-upload-bot") == "YouTube-Upload-Bot"
+    assert normalize_caller_label("hschenke/youtube-upload-bot") == "YouTube-Upload-Bot"
+    assert detect_caller_app(explicit_caller="YouTube-Upload-Bot") == "YouTube-Upload-Bot"
+
+    db_file = tmp_path / "video_brain.db"
+    admin = AIWebsearchBrain.for_dashboard(
+        create_brain_repository(sqlite_path=db_file),
+        BrainSecrets(
+            gemini_free_api_key="AIzaSyVideoFreeKey",
+            gemini_paid_api_key="AIzaSyVideoPaidKey",
+        ),
+    )
+    admin.set_secret("GEMINI_FREE_API_KEY", "AIzaSyVideoFreeKey")
+    admin.set_secret("GEMINI_PAID_API_KEY", "AIzaSyVideoPaidKey")
+    fleet_key, _ = admin.issue_fleet_key()
+    admin.close()
+
+    uploads_by_key: list[tuple[str, str]] = []
+    deletes_by_key: list[tuple[str, str]] = []
+    interactions_by_key: list[dict[str, Any]] = []
+    poll_counts: dict[str, int] = {}
+    fail_first_free_model: dict[str, bool] = {"active": True}
+    free_503_all: dict[str, bool] = {"active": False}
+    fail_processing: dict[str, bool] = {"active": False}
+
+    class _VideoFakeGenAIClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.files = SimpleNamespace(
+                upload=self._upload,
+                get=self._get_file,
+                delete=self._delete_file,
+            )
+            self.interactions = SimpleNamespace(create=self._create_interaction)
+            self.models = SimpleNamespace(list=lambda: [])
+
+        def _upload(self, *, file: str, config: dict[str, Any]) -> SimpleNamespace:
+            idx = len(uploads_by_key) + 1
+            fname = f"files/{self.api_key[-7:].lower()}_{idx}"
+            uploads_by_key.append((self.api_key, fname))
+            return SimpleNamespace(
+                name=fname,
+                uri=f"https://generativelanguage.googleapis.com/v1beta/{fname}",
+                mime_type=config.get("mime_type", "video/mp4"),
+                state=SimpleNamespace(name="PROCESSING"),
+            )
+
+        def _get_file(self, *, name: str) -> SimpleNamespace:
+            poll_counts[name] = poll_counts.get(name, 0) + 1
+            state_name = "FAILED" if fail_processing["active"] else "ACTIVE"
+            return SimpleNamespace(
+                name=name,
+                uri=f"https://generativelanguage.googleapis.com/v1beta/{name}",
+                mime_type="video/mp4",
+                state=SimpleNamespace(name=state_name),
+            )
+
+        def _delete_file(self, *, name: str) -> None:
+            deletes_by_key.append((self.api_key, name))
+
+        def _create_interaction(self, **kwargs: Any) -> SimpleNamespace:
+            model = str(kwargs.get("model") or "")
+            interactions_by_key.append({"api_key": self.api_key, **kwargs})
+            if self.api_key == "AIzaSyVideoFreeKey":
+                if free_503_all["active"]:
+                    raise RuntimeError("503 UNAVAILABLE: Free tier overloaded")
+                if fail_first_free_model["active"]:
+                    fail_first_free_model["active"] = False
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED: try next free model")
+            if kwargs.get("response_format"):
+                text = f'{{"topic": "Short ({model})", "score": 92}}'
+            else:
+                text = f"Video summary via {model}"
+            return SimpleNamespace(
+                status="completed",
+                output_text=text,
+                steps=[],
+                usage=SimpleNamespace(
+                    total_input_tokens=1500,
+                    total_output_tokens=250,
+                    total_thought_tokens=50,
+                ),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _VideoFakeGenAIClient)
+
+    empty_file = tmp_path / "empty.mp4"
+    empty_file.write_bytes(b"")
+    video_file = tmp_path / "clip_berlin.mp4"
+    video_file.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 64)
+
+    with ai_brain.connect(fleet_key, caller="YouTube-Upload-Bot", sqlite_path=db_file) as brain:
+        # 2. Validierungsfehler vor jedem Netzwerkaufruf
+        with pytest.raises(BrainValidationError):
+            brain.analyze_video_structured(tmp_path / "missing.mp4", "Prompt", _SampleSchema)
+        with pytest.raises(BrainValidationError):
+            brain.analyze_video_structured(empty_file, "Prompt", _SampleSchema)
+        with pytest.raises(BrainValidationError):
+            brain.analyze_video_structured(video_file, "Prompt", _SampleSchema, mime_type="text/plain")
+        assert uploads_by_key == []
+
+        # 3. Structured Video-Analyse mit tier="auto" (Free $0), Upload-Reuse bei Model-Fallback & Cleanup
+        brain.set_app_policy(AppBrainPolicy(llm_tier=BrainTier.FAST, allow_paid=False))
+        parsed, model_used = brain.analyze_video_structured(
+            video_file,
+            "Erstelle Metadaten",
+            _SampleSchema,
+            mime_type="video/mp4",
+            tier="auto",
+            system_instruction="YouTube Metadata",
+        )
+        assert parsed.score == 92
+        assert model_used.startswith("gemini-")
+        assert all(not str(c["model"]).startswith("gemma-") for c in interactions_by_key)
+        assert len(uploads_by_key) == 1  # Nur 1 Upload für denselben Free-Client trotz Model-Fallback
+        assert len(interactions_by_key) == 2
+        first_input = interactions_by_key[0]["input"]
+        assert first_input[0]["type"] == "video" and first_input[0]["uri"].startswith("https://")
+        assert first_input[1] == {"type": "text", "text": "Erstelle Metadaten"}
+        assert interactions_by_key[0]["response_format"]["mime_type"] == "application/json"
+        assert deletes_by_key == uploads_by_key  # Temp-Datei sauber gelöscht
+
+        logs = brain.list_access_logs(limit=10)
+        v_log = next(entry for entry in logs if entry.action == "analyze_video_structured")
+        assert v_log.caller_app == "YouTube-Upload-Bot"
+        assert v_log.status == "Success"
+        assert v_log.budget_mode == "free"
+        assert v_log.estimated_cost_usd == 0.0
+
+        # 4. Cleanup auch bei FAILED File-Processing
+        uploads_by_key.clear()
+        deletes_by_key.clear()
+        fail_processing["active"] = True
+        with pytest.raises(BrainProviderError):
+            brain.analyze_video_structured(video_file, "Fail", _SampleSchema, tier=BrainTier.FAST)
+        assert len(uploads_by_key) == 1
+        assert deletes_by_key == uploads_by_key
+        fail_processing["active"] = False
+
+        # 5. Free-First -> Paid-503 Hybrid-Failover + Cleanup beider Uploads + USD-Kostenlog
+        uploads_by_key.clear()
+        deletes_by_key.clear()
+        interactions_by_key.clear()
+        free_503_all["active"] = True
+        paid_obj, paid_model = brain.analyze_video_structured(
+            video_file,
+            "Analyse bei 503",
+            _SampleSchema,
+            tier=BrainTier.STANDARD,
+            allow_paid=True,
+        )
+        assert paid_obj.score == 92
+        assert paid_model.startswith("gemini-")
+        assert {k for k, _ in uploads_by_key} == {"AIzaSyVideoFreeKey", "AIzaSyVideoPaidKey"}
+        assert set(deletes_by_key) == set(uploads_by_key)
+        paid_log = brain.list_access_logs(limit=1)[0]
+        assert paid_log.action == "analyze_video_structured"
+        assert paid_log.budget_mode == "paid"
+        assert paid_log.estimated_cost_usd > 0.0
+
+        # 6. Freie Text-Videoanalyse (`analyze_video_text`)
+        free_503_all["active"] = False
+        uploads_by_key.clear()
+        deletes_by_key.clear()
+        txt_res = brain.analyze_video_text(video_file, "Beschreibe den Clip", tier=BrainTier.FAST, allow_paid=False)
+        assert "Video summary via gemini-" in txt_res.text
+        assert txt_res.input_tokens > 0 and txt_res.output_tokens > 0
+        assert txt_res.estimated_cost_usd == 0.0
+        assert deletes_by_key == uploads_by_key
+        assert brain.list_access_logs(limit=1)[0].action == "analyze_video_text"
+
 
 
 

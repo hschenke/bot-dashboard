@@ -573,6 +573,70 @@ class UnifiedLLMRunner:
 
         return self._run_with_transient_retry(_invoke, paid=effective_paid, max_attempts=eff_attempts)
 
+    def get_genai_client(
+        self,
+        timeout_seconds: float = 60.0,
+        *,
+        model: AIModelSpec | None = None,
+        allow_paid: bool = False,
+    ) -> genai.Client:
+        """Liefert einen tier-getrennten `google.genai.Client` (mit Caching pro API-Key)."""
+        return self._get_genai_client(timeout_seconds=timeout_seconds, model=model, allow_paid=allow_paid)
+
+    def run_gemini_input(
+        self,
+        model: AIModelSpec,
+        interaction_input: Any,
+        *,
+        system_instruction: str = "",
+        response_format: dict[str, Any] | None = None,
+        timeout_seconds: float = 120.0,
+        allow_paid: bool = False,
+        generation_config: dict[str, Any] | None = None,
+        max_attempts: int = 3,
+        fallback_prompt_text: str = "",
+    ) -> str:
+        """Führt eine multimodale Gemini-Interactions-Anfrage aus und erfasst Token/Kosten."""
+        effective_paid = bool(allow_paid or not model.is_free)
+        eff_attempts = max(1, int(max_attempts))
+        self._limiter_for(paid=effective_paid).acquire()
+        client = self._get_genai_client(
+            timeout_seconds=timeout_seconds, model=model, allow_paid=effective_paid
+        )
+        kwargs: dict[str, Any] = {
+            "model": model.model_id,
+            "input": interaction_input,
+            "timeout": timeout_seconds,
+        }
+        if system_instruction:
+            kwargs["system_instruction"] = system_instruction
+        if response_format:
+            kwargs["response_format"] = response_format
+        if generation_config:
+            kwargs["generation_config"] = dict(generation_config)
+
+        def _invoke() -> str:
+            interaction = self._create_interaction_with_fallbacks(client, kwargs)
+            fail_reason = _describe_failed_interaction(interaction)
+            if fail_reason:
+                raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
+            text = extract_interaction_text(interaction)
+            if not text:
+                raise BrainProviderError(f"Leere Antwort von Modell '{model.model_id}'.")
+            in_tok, out_tok = extract_interaction_token_usage(
+                interaction,
+                fallback_prompt=f"{system_instruction}\n{fallback_prompt_text}",
+                fallback_output=text,
+            )
+            record_llm_usage(
+                model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=effective_paid
+            )
+            return text
+
+        return self._run_with_transient_retry(
+            _invoke, paid=effective_paid, max_attempts=eff_attempts
+        )
+
     def _call_gemini_deep_agent(
         self,
         model: AIModelSpec,

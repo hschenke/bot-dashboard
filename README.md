@@ -43,6 +43,7 @@ if ai_brain.is_configured():
         hits = brain.search("Aktuelle Entwicklungen KI", tier="auto")
         answer = brain.ask("Tiefgehende Marktanalyse", tier="auto")
         deep_paid = brain.ask("Tiefenanalyse mit Paid-Modellen", tier="deep", allow_paid=True)
+        meta, used_model = brain.analyze_video_structured("clip.mp4", "Analysiere Titel & Tags", MySchema, tier="auto")
 ```
 
 ---

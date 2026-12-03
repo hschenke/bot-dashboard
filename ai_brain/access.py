@@ -1,4 +1,4 @@
-"""Einheitliche Flotten-Zugriffskontrolle für das AI-Brain (1 Key für alle 3 Apps)."""
+"""Einheitliche Flotten-Zugriffskontrolle für das AI-Brain (1 Key für alle Apps)."""
 
 from __future__ import annotations
 
@@ -14,10 +14,15 @@ from ai_brain.exceptions import BrainAuthError
 if TYPE_CHECKING:
     from ai_brain.storage import BrainRepository
 
-ALLOWED_CLIENT_APPS: tuple[str, ...] = ("news_bot", "research_bot", "alert_bot")
+ALLOWED_CLIENT_APPS: tuple[str, ...] = (
+    "news_bot",
+    "research_bot",
+    "alert_bot",
+    "youtube_upload_bot",
+)
 FLEET_CLIENT_ID: str = "fleet"
 INTERNAL_DASHBOARD_APP: str = "bot_dashboard"
-FLEET_DISPLAY_NAME: str = "Bot-Flotte (News-Bot, Research-Bot & Alert-Bot)"
+FLEET_DISPLAY_NAME: str = "Bot-Flotte (News-Bot, Research-Bot, Alert-Bot & YouTube-Upload-Bot)"
 
 FLEET_SECRET_BYTES: int = 16  # 128-Bit kryptographisches Geheimnis (kompakt & sicher)
 _HASH_PREFIX = "sha256_v1:"

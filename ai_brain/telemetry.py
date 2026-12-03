@@ -20,6 +20,8 @@ _KNOWN_CALLER_PATTERNS: tuple[tuple[str, str], ...] = (
     ("news-aggregator", "News-Bot"),
     ("research-bot", "Research-Bot"),
     ("research_bot", "Research-Bot"),
+    ("youtube-upload-bot", "YouTube-Upload-Bot"),
+    ("youtube_upload_bot", "YouTube-Upload-Bot"),
     ("bot-dashboard", "Dashboard"),
     ("bot_dashboard", "Dashboard"),
 )
