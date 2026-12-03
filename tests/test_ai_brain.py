@@ -4158,5 +4158,38 @@ def test_v030_video_analysis_structured_text_failover_cleanup_and_caller(
         assert brain.list_access_logs(limit=1)[0].action == "analyze_video_text"
 
 
+def test_access_logs_preserve_insertion_order_within_same_second() -> None:
+    import datetime
+
+    from ai_brain.models import BrainAccessLogEntry
+
+    repo = create_brain_repository(sqlite_path=":memory:")
+    same_ts = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+    older = BrainAccessLogEntry(
+        id="999_older",
+        created_at=same_ts,
+        caller_app="Dashboard",
+        environment="Local / CLI",
+        action="older_action",
+        status="Success",
+    )
+    newer = BrainAccessLogEntry(
+        id="001_newer",
+        created_at=same_ts,
+        caller_app="Dashboard",
+        environment="Local / CLI",
+        action="newer_action",
+        status="Success",
+    )
+    repo.append_access_log(older)
+    repo.append_access_log(newer)
+
+    logs = repo.list_access_logs(limit=2)
+    assert [entry.id for entry in logs] == ["001_newer", "999_older"]
+    assert [entry.action for entry in logs] == ["newer_action", "older_action"]
+    repo.close()
+
+
+
 
 

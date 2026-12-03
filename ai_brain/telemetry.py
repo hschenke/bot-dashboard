@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import datetime
+import itertools
 import os
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
@@ -31,6 +33,7 @@ _SECRET_SNIPPET_RE = re.compile(
 )
 _WS_RE = re.compile(r"\s+")
 MAX_LOG_SUMMARY_CHARS: int = 160
+_LOG_ID_SEQ = itertools.count(1)
 
 
 def normalize_caller_label(raw: str) -> str:
@@ -135,7 +138,7 @@ def build_access_log_entry(
     clean_tools = [str(t).strip() for t in tools_used if str(t).strip()][:8]
     safe_cost = round(max(0.0, float(estimated_cost_usd)), 6) if allow_paid else 0.0
     return BrainAccessLogEntry(
-        id=f"{int(datetime.datetime.now(datetime.UTC).timestamp() * 1000)}_{uuid.uuid4().hex[:8]}",
+        id=f"{time.time_ns()}_{next(_LOG_ID_SEQ):06d}_{uuid.uuid4().hex[:6]}",
         created_at=now_iso,
         caller_app=caller_app[:40] or "Fleet-App",
         environment=environment[:48] or "Local / CLI",

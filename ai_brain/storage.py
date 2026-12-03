@@ -774,7 +774,7 @@ class BrainRepository:
                 """
                 DELETE FROM brain_access_logs
                 WHERE id NOT IN (
-                    SELECT id FROM brain_access_logs ORDER BY created_at DESC, id DESC LIMIT ?
+                    SELECT id FROM brain_access_logs ORDER BY created_at DESC, rowid DESC, id DESC LIMIT ?
                 )
                 """,
                 (limit,),
@@ -807,7 +807,7 @@ class BrainRepository:
             "input_tokens, output_tokens, estimated_cost_usd, summary "
             "FROM brain_access_logs "
             "WHERE created_at >= ? AND (? = '' OR caller_app = ?) AND (? = '' OR status = ?) "
-            "ORDER BY created_at DESC, id DESC LIMIT ?"
+            "ORDER BY created_at DESC, rowid DESC, id DESC LIMIT ?"
         )
         params = (cutoff_iso, clean_caller, clean_caller, clean_status, clean_status, safe_limit)
         try:
@@ -865,7 +865,7 @@ class BrainRepository:
                 "SELECT id, created_at, caller_app, environment, action, tier, "
                 "budget_mode, status, latency_ms, model_used, tools_used, result_count, "
                 "input_tokens, output_tokens, estimated_cost_usd, summary "
-                "FROM brain_access_logs WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT 500",
+                "FROM brain_access_logs WHERE created_at >= ? ORDER BY created_at DESC, rowid DESC, id DESC LIMIT 500",
                 (cutoff_iso,),
             ),
         ]
