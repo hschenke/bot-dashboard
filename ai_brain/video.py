@@ -714,8 +714,10 @@ def execute_tiered_video_text(
                     model_used=model.id,
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     thinking_level=thinking,
+                    budget_mode="paid" if used_paid else "free",
                     input_tokens=in_tok,
                     output_tokens=out_tok,
+                    thought_tokens=peek_accumulated_thought_tokens(),
                     estimated_cost_usd=est_cost if used_paid else 0.0,
                     warnings=warnings,
                 )

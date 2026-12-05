@@ -464,15 +464,17 @@ class BrainGenerationResult(BaseModel):
     pages_fetched: int = 0
     latency_ms: int = 0
     thinking_level: str = ""
+    budget_mode: str = "free"
     input_tokens: int = 0
     output_tokens: int = 0
+    thought_tokens: int = 0
     estimated_cost_usd: float = 0.0
     warnings: list[str] = Field(default_factory=list)
     used_heuristic_fallback: bool = False
 
 
-class BrainVideoResult(BaseModel, Generic[ModelT]):
-    """Strukturiertes Ergebnis einer multimodalen Videoanalyse inkl. direkter Telemetrie."""
+class BrainStructuredResult(BaseModel, Generic[ModelT]):
+    """Strukturiertes Ergebnis einer Brain-Anfrage inkl. direkter Token- & Kosten-Telemetrie."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -487,6 +489,10 @@ class BrainVideoResult(BaseModel, Generic[ModelT]):
     estimated_cost_usd: float = 0.0
     latency_ms: int = 0
     warnings: list[str] = Field(default_factory=list)
+
+
+class BrainVideoResult(BrainStructuredResult[ModelT], Generic[ModelT]):
+    """Strukturiertes Ergebnis einer multimodalen Videoanalyse inkl. direkter Telemetrie."""
 
 
 class BrainConfigSnapshot(BaseModel):

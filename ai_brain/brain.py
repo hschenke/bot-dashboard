@@ -33,6 +33,7 @@ from ai_brain.execution import (
     execute_tiered_fetch_page,
     execute_tiered_search,
     execute_tiered_structured,
+    execute_tiered_structured_with_details,
     execute_tiered_text,
 )
 from ai_brain.llm_runner import UnifiedLLMRunner, pop_accumulated_usage, reset_usage_accumulator
@@ -48,6 +49,7 @@ from ai_brain.models import (
     BrainGenerationResult,
     BrainSearchResult,
     BrainSecrets,
+    BrainStructuredResult,
     BrainVideoResult,
     SecretStatusEntry,
     TierSequenceConfig,
@@ -1457,6 +1459,62 @@ class AIWebsearchBrain:
             summary=f"Schema: {schema_name}",
         )
         return obj, model_used
+
+    def generate_structured_with_details(
+        self,
+        prompt: str,
+        schema_cls: type[ModelT],
+        *,
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        allow_paid: bool | None = None,
+    ) -> BrainStructuredResult[ModelT]:
+        """Erzeugt strukturiertes Pydantic-JSON inkl. direkter Token-, Thinking- & Kosten-Telemetrie."""
+        started = time.monotonic()
+        tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
+        schema_name = getattr(schema_cls, "__name__", "Schema")
+        reset_usage_accumulator()
+        try:
+            res = execute_tiered_structured_with_details(
+                self._repo,
+                self._secrets,
+                self._runner,
+                prompt,
+                schema_cls,
+                tier=tier_enum,
+                system_instruction=system_instruction,
+                allow_paid=eff_paid,
+            )
+        except Exception as exc:
+            in_tok, out_tok, est_cost = pop_accumulated_usage()
+            self._record_access(
+                action="generate_structured",
+                status="Failed",
+                tier=tier_enum.value,
+                allow_paid=eff_paid,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost,
+                summary=f"Schema: {schema_name} · {exc}",
+            )
+            raise
+        in_tok, out_tok, est_cost = pop_accumulated_usage()
+        used_paid = res.budget_mode == "paid"
+        self._record_access(
+            action="generate_structured",
+            status="Success",
+            tier=res.tier.value,
+            allow_paid=used_paid,
+            latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
+            model_used=res.model_used,
+            result_count=1,
+            input_tokens=res.input_tokens or in_tok,
+            output_tokens=res.output_tokens or out_tok,
+            estimated_cost_usd=res.estimated_cost_usd if used_paid else 0.0,
+            summary=f"Schema: {schema_name}",
+        )
+        return res
 
     def analyze_video_structured_with_details(
         self,

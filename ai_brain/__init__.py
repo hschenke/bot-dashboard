@@ -33,6 +33,7 @@ from ai_brain.models import (
     BrainGenerationResult,
     BrainSearchResult,
     BrainSecrets,
+    BrainStructuredResult,
     BrainVideoResult,
     SecretStatusEntry,
     TierSequenceConfig,
@@ -81,7 +82,7 @@ from ai_brain.thinking import (
 from ai_brain.unblock import UnblockSummary
 from ai_brain.video import VIDEO_QUOTA_COOLDOWN_SECONDS, preview_video_sequences
 
-__version__ = "0.34.0"
+__version__ = "0.35.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -110,6 +111,7 @@ __all__ = [
     "BrainSearchResult",
     "BrainSecrets",
     "BrainStorageError",
+    "BrainStructuredResult",
     "BrainTier",
     "BrainValidationError",
     "BrainVideoResult",

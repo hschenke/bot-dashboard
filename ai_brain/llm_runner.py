@@ -700,7 +700,13 @@ class UnifiedLLMRunner:
                 in_tok, out_tok = extract_interaction_token_usage(
                     current, fallback_prompt=prompt, fallback_output=text
                 )
-                record_llm_usage(model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=allow_paid)
+                record_llm_usage(
+                    model,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    allow_paid=allow_paid,
+                    thought_tokens=extract_interaction_thought_tokens(current),
+                )
                 return text, extract_citations_from_interaction(current)
             if status in {"failed", "cancelled", "incomplete"}:
                 raise BrainProviderError(f"Deep Agent '{model.model_id}' Status: {status}")

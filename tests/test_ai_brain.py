@@ -4463,6 +4463,134 @@ def test_v033_video_priority_cooldown_thinking_budget_and_details_telemetry(
         assert paid_res.estimated_cost_usd > 0.0
 
 
+def test_v035_general_telemetry_thought_tokens_budget_mode_and_structured_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifiziert v0.35.0: thought_tokens & budget_mode in BrainGenerationResult + generate_structured_with_details."""
+    import ai_brain
+    from ai_brain import BrainGenerationResult, BrainStructuredResult, BrainVideoResult
+    from ai_brain.models import BrainCitation, BrainFetchedPage
+
+    db_file = tmp_path / "v035_telemetry.db"
+    secrets = BrainSecrets(
+        gemini_free_api_key="AIzaSyV035Free",
+        gemini_paid_api_key="AIzaSyV035Paid",
+    )
+    admin = AIWebsearchBrain.for_dashboard(create_brain_repository(sqlite_path=db_file), secrets)
+    admin.set_secret("GEMINI_FREE_API_KEY", "AIzaSyV035Free")
+    admin.set_secret("GEMINI_PAID_API_KEY", "AIzaSyV035Paid")
+    fleet_key, _ = admin.issue_fleet_key()
+    admin.close()
+
+    free_503 = {"active": False}
+
+    class _V035GenAIClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.files = SimpleNamespace(
+                upload=lambda *, file, config: SimpleNamespace(
+                    name="files/v035_1",
+                    uri="https://generativelanguage.googleapis.com/v1beta/files/v035_1",
+                    mime_type=config.get("mime_type", "video/mp4"),
+                    state=SimpleNamespace(name="ACTIVE"),
+                ),
+                get=lambda *, name: SimpleNamespace(name=name, state=SimpleNamespace(name="ACTIVE")),
+                delete=lambda **_k: None,
+            )
+            self.interactions = SimpleNamespace(create=self._create)
+            self.models = SimpleNamespace(list=lambda: [])
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            if self.api_key == "AIzaSyV035Free" and free_503["active"]:
+                raise RuntimeError("503 UNAVAILABLE: overloaded")
+            text = '{"topic": "Agenten", "score": 94}' if kwargs.get("response_format") else "Antwort mit Fakten"
+            return SimpleNamespace(
+                status="completed",
+                output_text=text,
+                steps=[],
+                usage=SimpleNamespace(
+                    total_input_tokens=900,
+                    total_output_tokens=120,
+                    total_thought_tokens=45,
+                ),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _V035GenAIClient)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_search_tool",
+        lambda tool, q, **_kw: [
+            BrainCitation(url=f"https://example.org/{tool.id}", title=f"{tool.id} {q}", snippet="Info", source_tool=tool.id)
+        ],
+    )
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_extractor_tool",
+        lambda tool, url, **_kw: BrainFetchedPage(
+            url=url, title="Page", text_content="Volltext " * 15, extractor_used=tool.id, latency_ms=20
+        ),
+    )
+
+    clip_path = tmp_path / "v035_clip.mp4"
+    clip_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 64)
+
+    with ai_brain.connect(fleet_key, caller="News-Bot", sqlite_path=db_file) as brain:
+        # 1. Free generate_text & ask -> budget_mode="free", thought_tokens=45
+        txt_free = brain.generate_text("Kurztest", tier=BrainTier.STANDARD, allow_paid=False)
+        assert isinstance(txt_free, BrainGenerationResult)
+        assert txt_free.budget_mode == "free"
+        assert txt_free.thought_tokens == 45
+        assert txt_free.estimated_cost_usd == 0.0
+
+        ask_free = brain.ask("Was gibt es Neues?", tier=BrainTier.STANDARD, allow_paid=False)
+        assert ask_free.budget_mode == "free"
+        assert ask_free.thought_tokens == 45
+        assert ask_free.estimated_cost_usd == 0.0
+
+        # 2. generate_structured_with_details (Free) + Rückwärtskompatibilität von generate_structured
+        struct_free = brain.generate_structured_with_details(
+            "Strukturiere", _SampleSchema, tier=BrainTier.STANDARD, allow_paid=False
+        )
+        assert isinstance(struct_free, BrainStructuredResult)
+        assert struct_free.parsed == _SampleSchema(topic="Agenten", score=94)
+        assert struct_free.tier == BrainTier.STANDARD
+        assert struct_free.budget_mode == "free"
+        assert struct_free.thinking_level == "medium"
+        assert struct_free.input_tokens == 900
+        assert struct_free.output_tokens == 165  # 120 + 45
+        assert struct_free.thought_tokens == 45
+        assert struct_free.estimated_cost_usd == 0.0
+        assert struct_free.latency_ms >= 0
+
+        compat_obj, compat_model = brain.generate_structured(
+            "Strukturiere", _SampleSchema, tier=BrainTier.STANDARD, allow_paid=False
+        )
+        assert compat_obj == struct_free.parsed
+        assert compat_model == struct_free.model_used
+
+        # 3. Free-503 -> Paid-Failover bei generate_text & generate_structured_with_details
+        free_503["active"] = True
+        txt_paid = brain.generate_text("Paid-Failover", tier=BrainTier.STANDARD, allow_paid=True)
+        assert txt_paid.budget_mode == "paid"
+        assert txt_paid.thought_tokens == 45
+        assert txt_paid.estimated_cost_usd > 0.0
+
+        struct_paid = brain.generate_structured_with_details(
+            "Paid-Struct", _SampleSchema, tier=BrainTier.STANDARD, allow_paid=True
+        )
+        assert struct_paid.budget_mode == "paid"
+        assert struct_paid.thought_tokens == 45
+        assert struct_paid.estimated_cost_usd > 0.0
+        assert brain.list_access_logs(limit=1)[0].budget_mode == "paid"
+
+        # 4. BrainVideoResult erbt sauber von BrainStructuredResult
+        free_503["active"] = False
+        vid_res = brain.analyze_video_structured_with_details(
+            clip_path, "Video", _SampleSchema, tier=BrainTier.STANDARD, allow_paid=False
+        )
+        assert isinstance(vid_res, BrainVideoResult)
+        assert isinstance(vid_res, BrainStructuredResult)
+
+
+
 
 
 

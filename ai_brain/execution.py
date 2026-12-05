@@ -18,6 +18,7 @@ from ai_brain.llm_runner import (
     is_quota_error,
     is_transient_llm_error,
     merge_accumulated_usage,
+    peek_accumulated_thought_tokens,
     peek_accumulated_usage,
     pop_accumulated_usage,
     pop_last_grounding_counts,
@@ -31,6 +32,7 @@ from ai_brain.models import (
     BrainGenerationResult,
     BrainSearchResult,
     BrainSecrets,
+    BrainStructuredResult,
     TierSequenceConfig,
     ToolSpec,
 )
@@ -512,6 +514,7 @@ def _build_heuristic_answer(
     *,
     input_tokens: int = 0,
     output_tokens: int = 0,
+    thought_tokens: int = 0,
     estimated_cost_usd: float = 0.0,
 ) -> BrainGenerationResult:
     if not citations and not pages:
@@ -537,8 +540,10 @@ def _build_heuristic_answer(
         tools_executed=tools_executed,
         pages_fetched=len(pages),
         latency_ms=latency_ms,
+        budget_mode="paid" if estimated_cost_usd > 0.0 else "free",
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        thought_tokens=thought_tokens,
         estimated_cost_usd=estimated_cost_usd,
         warnings=warnings,
         used_heuristic_fallback=True,
@@ -574,7 +579,7 @@ def _run_text_free_first(
     generation_config: dict[str, Any] | None,
     usage_state: dict[str, Any] | None,
     on_action: Callable[[str], None] | None = None,
-) -> tuple[str, list[BrainCitation]]:
+) -> tuple[str, list[BrainCitation], bool]:
     """Probiert bei Free/Paid-Modellen immer zuerst Free ($0) und schwenkt nur bei 503/429 auf Paid."""
     if not _can_try_free_first(
         model,
@@ -583,18 +588,20 @@ def _run_text_free_first(
         usage_state=usage_state,
         has_paid_only_tools=bool(tools),
     ):
-        return runner.run_text(
+        used_paid = bool(allow_paid or not model.is_free)
+        text, citations = runner.run_text(
             model,
             prompt,
             system_instruction=system_instruction,
             timeout_seconds=timeout_seconds,
             tools=tools,
-            allow_paid=allow_paid,
+            allow_paid=used_paid,
             generation_config=generation_config,
         )
+        return text, citations, used_paid
     has_paid_fallback = secrets.has_distinct_paid_key(model)
     try:
-        return runner.run_text(
+        text, citations = runner.run_text(
             model,
             prompt,
             system_instruction=system_instruction,
@@ -604,12 +611,13 @@ def _run_text_free_first(
             generation_config=generation_config,
             max_attempts=1 if has_paid_fallback else 3,
         )
+        return text, citations, False
     except Exception as exc:
         if not has_paid_fallback or not (is_quota_error(exc) or is_transient_llm_error(exc)):
             raise
         if on_action:
             on_action(f"💰 Free-Tier ausgelastet — wechsle auf Paid-Key für {model.name}...")
-        return runner.run_text(
+        text, citations = runner.run_text(
             model,
             prompt,
             system_instruction=system_instruction,
@@ -618,6 +626,7 @@ def _run_text_free_first(
             allow_paid=True,
             generation_config=generation_config,
         )
+        return text, citations, True
 
 
 def _run_structured_free_first(
@@ -632,21 +641,23 @@ def _run_structured_free_first(
     allow_paid: bool,
     generation_config: dict[str, Any] | None,
     usage_state: dict[str, Any] | None,
-) -> ModelT:
+) -> tuple[ModelT, bool]:
     """Probiert Structured Output bei Free/Paid-Modellen erst über Free ($0), bei 503/429 über Paid."""
     if not _can_try_free_first(model, secrets, allow_paid=allow_paid, usage_state=usage_state):
-        return runner.run_structured(
+        used_paid = bool(allow_paid or not model.is_free)
+        parsed = runner.run_structured(
             model,
             prompt,
             schema_cls,
             system_instruction=system_instruction,
             timeout_seconds=timeout_seconds,
-            allow_paid=allow_paid,
+            allow_paid=used_paid,
             generation_config=generation_config,
         )
+        return parsed, used_paid
     has_paid_fallback = secrets.has_distinct_paid_key(model)
     try:
-        return runner.run_structured(
+        parsed = runner.run_structured(
             model,
             prompt,
             schema_cls,
@@ -656,10 +667,11 @@ def _run_structured_free_first(
             generation_config=generation_config,
             max_attempts=1 if has_paid_fallback else 3,
         )
+        return parsed, False
     except Exception as exc:
         if not has_paid_fallback or not (is_quota_error(exc) or is_transient_llm_error(exc)):
             raise
-        return runner.run_structured(
+        parsed = runner.run_structured(
             model,
             prompt,
             schema_cls,
@@ -668,6 +680,7 @@ def _run_structured_free_first(
             allow_paid=True,
             generation_config=generation_config,
         )
+        return parsed, True
 
 
 def execute_tiered_text(
@@ -694,7 +707,7 @@ def execute_tiered_text(
             t_lbl = f" · thinking={thinking}" if thinking else ""
             on_action(f"🤖 AI-Synthese via {model.name}{t_lbl}...")
         try:
-            text, citations = _run_text_free_first(
+            text, citations, used_paid = _run_text_free_first(
                 runner,
                 secrets,
                 model,
@@ -710,6 +723,7 @@ def execute_tiered_text(
             if model.free_quota_limit > 0:
                 record_quota_usage(repo, model_counts={model.id: 1})
             in_tok, out_tok, est_cost = peek_accumulated_usage()
+            thought_tok = peek_accumulated_thought_tokens()
             return BrainGenerationResult(
                 text=text,
                 tier=tier,
@@ -717,9 +731,11 @@ def execute_tiered_text(
                 citations=citations,
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 thinking_level=thinking,
+                budget_mode="paid" if used_paid else "free",
                 input_tokens=in_tok,
                 output_tokens=out_tok,
-                estimated_cost_usd=est_cost if allow_paid else 0.0,
+                thought_tokens=thought_tok,
+                estimated_cost_usd=est_cost if used_paid else 0.0,
                 warnings=warnings,
             )
         except Exception as exc:
@@ -728,7 +744,7 @@ def execute_tiered_text(
     raise BrainProviderError(f"Alle Modelle für Tier '{tier.value}' fehlgeschlagen: {'; '.join(warnings)}")
 
 
-def execute_tiered_structured(
+def execute_tiered_structured_with_details(
     repo: BrainRepository,
     secrets: BrainSecrets,
     runner: UnifiedLLMRunner,
@@ -738,7 +754,8 @@ def execute_tiered_structured(
     tier: BrainTier = BrainTier.FAST,
     system_instruction: str = "",
     allow_paid: bool = False,
-) -> tuple[ModelT, str]:
+) -> BrainStructuredResult[ModelT]:
+    t0 = time.monotonic()
     usage_state = repo.load_usage_quotas()
     timeout_s = _resolve_timeout_seconds(tier, allow_paid=allow_paid)
     warnings: list[str] = []
@@ -746,8 +763,9 @@ def execute_tiered_structured(
         if not model.supports_structured_output or not secrets.has_model_key(model, allow_paid=allow_paid):
             continue
         gen_cfg = build_inference_generation_config(model, tier, allow_paid=allow_paid, structured=True)
+        thinking = str((gen_cfg or {}).get("thinking_level") or "")
         try:
-            parsed = _run_structured_free_first(
+            parsed, used_paid = _run_structured_free_first(
                 runner,
                 secrets,
                 model,
@@ -761,10 +779,48 @@ def execute_tiered_structured(
             )
             if model.free_quota_limit > 0:
                 record_quota_usage(repo, model_counts={model.id: 1})
-            return parsed, model.id
+            in_tok, out_tok, est_cost = peek_accumulated_usage()
+            thought_tok = peek_accumulated_thought_tokens()
+            return BrainStructuredResult(
+                parsed=parsed,
+                model_used=model.id,
+                tier=tier,
+                budget_mode="paid" if used_paid else "free",
+                thinking_level=thinking,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                thought_tokens=thought_tok,
+                estimated_cost_usd=est_cost if used_paid else 0.0,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                warnings=warnings,
+            )
         except Exception as exc:
             warnings.append(f"{model.id}: {str(exc)[:120]}")
     raise BrainProviderError(f"Structured Output fehlgeschlagen: {'; '.join(warnings)}")
+
+
+def execute_tiered_structured(
+    repo: BrainRepository,
+    secrets: BrainSecrets,
+    runner: UnifiedLLMRunner,
+    prompt: str,
+    schema_cls: type[ModelT],
+    *,
+    tier: BrainTier = BrainTier.FAST,
+    system_instruction: str = "",
+    allow_paid: bool = False,
+) -> tuple[ModelT, str]:
+    res = execute_tiered_structured_with_details(
+        repo,
+        secrets,
+        runner,
+        prompt,
+        schema_cls,
+        tier=tier,
+        system_instruction=system_instruction,
+        allow_paid=allow_paid,
+    )
+    return res.parsed, res.model_used
 
 
 def _run_paid_followup_research(
@@ -975,7 +1031,7 @@ def execute_tiered_ask(
             on_action(f"🤖 Synthese via {model.name}{t_lbl}{g_lbl}...")
         try:
             try:
-                text, extra_cites = _run_text_free_first(
+                text, extra_cites, used_paid = _run_text_free_first(
                     runner,
                     secrets,
                     model,
@@ -990,7 +1046,7 @@ def execute_tiered_ask(
                 )
             except Exception as exc:
                 if synth_tools and not is_quota_error(exc):
-                    text, extra_cites = _run_text_free_first(
+                    text, extra_cites, used_paid = _run_text_free_first(
                         runner,
                         secrets,
                         model,
@@ -1032,6 +1088,8 @@ def execute_tiered_ask(
                     all_cites.append(ec)
                     seen.add(ec.url)
             in_tok, out_tok, est_cost = peek_accumulated_usage()
+            thought_tok = peek_accumulated_thought_tokens()
+            eff_cost = est_cost if allow_paid else 0.0
             return BrainGenerationResult(
                 text=text,
                 tier=tier,
@@ -1041,15 +1099,18 @@ def execute_tiered_ask(
                 pages_fetched=len(pages),
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 thinking_level=thinking,
+                budget_mode="paid" if (used_paid or eff_cost > 0.0) else "free",
                 input_tokens=in_tok,
                 output_tokens=out_tok,
-                estimated_cost_usd=est_cost if allow_paid else 0.0,
+                thought_tokens=thought_tok,
+                estimated_cost_usd=eff_cost,
                 warnings=warnings,
             )
         except Exception as exc:
             warnings.append(f"{model.id}: {str(exc)[:140]}")
 
     in_tok, out_tok, est_cost = peek_accumulated_usage()
+    thought_tok = peek_accumulated_thought_tokens()
     return _build_heuristic_answer(
         query,
         tier,
@@ -1060,5 +1121,6 @@ def execute_tiered_ask(
         tools_executed,
         input_tokens=in_tok,
         output_tokens=out_tok,
+        thought_tokens=thought_tok,
         estimated_cost_usd=est_cost if allow_paid else 0.0,
     )
