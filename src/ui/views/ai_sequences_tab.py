@@ -6,6 +6,7 @@ import html
 
 import streamlit as st
 from ai_brain import (
+    VIDEO_QUOTA_COOLDOWN_SECONDS,
     AIModelSpec,
     AIWebsearchBrain,
     BrainTier,
@@ -13,6 +14,7 @@ from ai_brain import (
     TierSequenceConfig,
     ToolSpec,
     format_cost_per_query,
+    preview_video_sequences,
     resolve_thinking_level,
 )
 
@@ -87,14 +89,24 @@ def _render_inline_tool_chain(items: list[str], *, max_visible: int) -> str:
     )
 
 
-def _thinking_hint(model_id: str, models_map: dict[str, AIModelSpec], tier: BrainTier, *, allow_paid: bool) -> str:
+def _thinking_hint(
+    model_id: str,
+    models_map: dict[str, AIModelSpec],
+    tier: BrainTier,
+    *,
+    allow_paid: bool,
+    structured: bool = False,
+    video: bool = False,
+) -> str:
     spec = models_map.get(model_id)
     if spec is None:
         return ""
     parts: list[str] = []
     if allow_paid:
         parts.append(f"{format_cost_per_query(spec)}/Abfrage")
-    lvl = resolve_thinking_level(spec, tier, allow_paid=allow_paid)
+    lvl = resolve_thinking_level(
+        spec, tier, allow_paid=allow_paid, structured=structured, video=video
+    )
     if lvl:
         parts.append(f"thinking: {lvl}")
     return " · ".join(parts)
@@ -153,6 +165,58 @@ def _render_sequence_card(
             st.caption(seq.optimization_rationale)
 
 
+def _render_video_sequence_expander(
+    models: list[AIModelSpec],
+    sequences: dict[BrainTier, TierSequenceConfig],
+    models_map: dict[str, AIModelSpec],
+) -> None:
+    """Rendert die dedizierte Video-Sequencing-Übersicht (Free/Paid-Priorität, Cooldown & Thinking)."""
+    video_seqs = preview_video_sequences(models, sequences)
+    std_free = [m.id for m in video_seqs[BrainTier.STANDARD][0]]
+    deep_paid = [m.id for m in video_seqs[BrainTier.DEEP][1]]
+    free_top = std_free[0] if std_free else "–"
+    paid_top = deep_paid[0] if deep_paid else free_top
+    header_preview = (
+        f"{free_top} → 💰 {paid_top} (Deep)"
+        if paid_top != free_top
+        else f"{free_top}"
+    )
+    cooldown_min = int(VIDEO_QUOTA_COOLDOWN_SECONDS // 60)
+
+    with st.expander(f"🎬 Video · {header_preview}", expanded=False):
+        st.caption(
+            f"Multimodale Videoanalyse (Gemini Files API) · {cooldown_min}-Min 429-Cooldown · schlankes Video-Thinking."
+        )
+        for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
+            free_specs, paid_specs = video_seqs[tier]
+            free_ids = [m.id for m in free_specs]
+            paid_ids = [m.id for m in paid_specs]
+            tier_label = _TIER_TITLES[tier][0]
+            free_hint = (
+                _thinking_hint(free_ids[0], models_map, tier, allow_paid=False, structured=True, video=True)
+                if free_ids
+                else ""
+            )
+            paid_hint = (
+                _thinking_hint(paid_ids[0], models_map, tier, allow_paid=True, structured=True, video=True)
+                if paid_ids
+                else ""
+            )
+            free_box = (
+                '<div class="ai-seq-box">'
+                f'<div class="ai-seq-head"><span>{html.escape(tier_label)} · 🌱 Free ($0)</span><span>{html.escape(free_hint)}</span></div>'
+                f'<div class="ai-seq-pills">{_render_pills_html(free_ids, primary_cls="ai-seq-pill--primary", models_map=models_map, allow_paid=False)}</div>'
+                "</div>"
+            )
+            paid_box = (
+                '<div class="ai-seq-box ai-seq-box--paid">'
+                f'<div class="ai-seq-head"><span>{html.escape(tier_label)} · 💰 Paid Best-P/L</span><span>{html.escape(paid_hint)}</span></div>'
+                f'<div class="ai-seq-pills">{_render_pills_html(paid_ids, primary_cls="ai-seq-pill--paid", models_map=models_map, allow_paid=True)}</div>'
+                "</div>"
+            )
+            st.markdown(f'<div class="ai-seq-grid">{free_box}{paid_box}</div>', unsafe_allow_html=True)
+
+
 def render_sequences_tab(
     brain: AIWebsearchBrain,
     is_admin: bool,
@@ -178,3 +242,4 @@ def render_sequences_tab(
             valid_model_ids=valid_m_ids,
             valid_tool_ids=valid_t_ids,
         )
+    _render_video_sequence_expander(resolved_models, seqs, models_map)

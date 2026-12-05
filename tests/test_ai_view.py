@@ -100,12 +100,22 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert ai_tc.proto.tab_container.query_param_key == ""
     assert "ai_brain_tabs" in ai_tc.proto.id
 
-    # Tab 0 (Sequencing): 3 Sequence-Boxen untereinander, standardmäßig zugeklappt & ohne '0% Kosten' im Titel
+    # Tab 0 (Sequencing): 3 Sequence-Boxen + 1 Video-Expander untereinander, standardmäßig zugeklappt & ohne '0% Kosten' im Titel
     seq_exps = [e for e in at.tabs[0].expander if any(t in e.label for t in ("⚡ Fast", "⚖️ Standard", "🔬 Deep"))]
     assert len(seq_exps) == 3
     for exp in seq_exps:
         assert exp.proto.expanded is False
         assert "0% Kosten" not in exp.label
+
+    video_exps = [e for e in at.tabs[0].expander if e.label.startswith("🎬 Video")]
+    assert len(video_exps) == 1
+    assert video_exps[0].proto.expanded is False
+    video_html = "\n".join(m.value for m in video_exps[0].markdown)
+    assert "gemini-3.8-flash" in video_html
+    assert "gemini-4-hydrogen" in video_html
+    assert "gemini-4-neon" in video_html
+    assert "thinking: low" in video_html
+    assert "thinking: medium" in video_html
 
     # Tab 1 (AI) & Tab 2 (Tools): ohne Tier-/Latenz-/ID-Spalten, mit USD-Kosten/Abfrage & Einzel-Test-Button
     assert not any("0%-Standard" in c.value for c in at.tabs[1].caption)

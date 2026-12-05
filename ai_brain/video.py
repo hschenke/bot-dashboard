@@ -23,7 +23,13 @@ from ai_brain.llm_runner import (
     peek_accumulated_thought_tokens,
     peek_accumulated_usage,
 )
-from ai_brain.models import AIModelSpec, BrainGenerationResult, BrainSecrets, BrainVideoResult
+from ai_brain.models import (
+    AIModelSpec,
+    BrainGenerationResult,
+    BrainSecrets,
+    BrainVideoResult,
+    TierSequenceConfig,
+)
 from ai_brain.quotas import record_quota_usage
 from ai_brain.storage import BrainRepository
 from ai_brain.thinking import build_inference_generation_config
@@ -412,7 +418,7 @@ def _is_permanent_video_error(last_error: str) -> bool:
 
 def _video_health_bucket(
     model: AIModelSpec,
-    secrets: BrainSecrets,
+    secrets: BrainSecrets | None,
     *,
     allow_paid: bool,
     now: datetime.datetime | None = None,
@@ -422,7 +428,7 @@ def _video_health_bucket(
         return 3
     if (
         allow_paid
-        and secrets.has_distinct_paid_key(model)
+        and (secrets is None or secrets.has_distinct_paid_key(model))
         and model.paid_status in {ProbeStatus.OK, ProbeStatus.UNTESTED}
     ):
         return 0
@@ -435,22 +441,23 @@ def _video_health_bucket(
     return 3
 
 
-def _select_video_candidates(
-    repo: BrainRepository,
-    secrets: BrainSecrets,
+def rank_video_models(
+    models: list[AIModelSpec],
     tier: BrainTier,
     *,
     allow_paid: bool,
-    require_structured: bool,
-    usage_state: dict[str, Any] | None,
+    secrets: BrainSecrets | None = None,
+    require_structured: bool = True,
     now: datetime.datetime | None = None,
 ) -> list[AIModelSpec]:
-    ordered = _ordered_models(repo, tier, allow_paid=allow_paid, usage_state=usage_state)
+    """Sortiert videofähige Gemini-Modelle nach Health/Cooldown, Tier-Priorität und Kosten."""
     candidates = [
         m
-        for m in ordered
-        if is_video_capable_model(m, require_structured=require_structured)
-        and secrets.has_model_key(m, allow_paid=allow_paid)
+        for m in models
+        if m.enabled
+        and is_video_capable_model(m, require_structured=require_structured)
+        and (allow_paid or m.is_free)
+        and (secrets is None or secrets.has_model_key(m, allow_paid=allow_paid))
     ]
     if tier != BrainTier.DEEP:
         non_deep = [m for m in candidates if not _is_deep_only_video_model(m)]
@@ -466,6 +473,67 @@ def _select_video_candidates(
         ),
     )
     return [pair[1] for pair in ranked]
+
+
+def _select_video_candidates(
+    repo: BrainRepository,
+    secrets: BrainSecrets,
+    tier: BrainTier,
+    *,
+    allow_paid: bool,
+    require_structured: bool,
+    usage_state: dict[str, Any] | None,
+    now: datetime.datetime | None = None,
+) -> list[AIModelSpec]:
+    ordered = _ordered_models(repo, tier, allow_paid=allow_paid, usage_state=usage_state)
+    return rank_video_models(
+        ordered,
+        tier,
+        allow_paid=allow_paid,
+        secrets=secrets,
+        require_structured=require_structured,
+        now=now,
+    )
+
+
+def _order_models_for_sequence_preview(
+    models: list[AIModelSpec],
+    seq_ids: list[str],
+    *,
+    allow_paid: bool,
+) -> list[AIModelSpec]:
+    allowed = {m.id: m for m in models if m.enabled and (allow_paid or m.is_free)}
+    ordered = [allowed[mid] for mid in seq_ids if mid in allowed]
+    seen = {m.id for m in ordered}
+    ordered.extend(m for m in allowed.values() if m.id not in seen)
+    return ordered
+
+
+def preview_video_sequences(
+    models: list[AIModelSpec],
+    sequences: dict[BrainTier, TierSequenceConfig],
+    *,
+    now: datetime.datetime | None = None,
+) -> dict[BrainTier, tuple[list[AIModelSpec], list[AIModelSpec]]]:
+    """Berechnet die aktuelle Free- & Paid-Video-Modellreihenfolge je Tier für das Dashboard."""
+    result: dict[BrainTier, tuple[list[AIModelSpec], list[AIModelSpec]]] = {}
+    for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
+        seq = sequences.get(tier)
+        free_seq_ids = seq.model_sequence if seq is not None else []
+        paid_seq_ids = (
+            (seq.paid_model_sequence or seq.model_sequence) if seq is not None else []
+        )
+        free_base = _order_models_for_sequence_preview(models, free_seq_ids, allow_paid=False)
+        paid_base = _order_models_for_sequence_preview(models, paid_seq_ids, allow_paid=True)
+        result[tier] = (
+            rank_video_models(
+                free_base, tier, allow_paid=False, secrets=None, require_structured=True, now=now
+            ),
+            rank_video_models(
+                paid_base, tier, allow_paid=True, secrets=None, require_structured=True, now=now
+            ),
+        )
+    return result
 
 
 def execute_tiered_video_structured_with_details(

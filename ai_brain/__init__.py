@@ -79,8 +79,9 @@ from ai_brain.thinking import (
     resolve_thinking_level,
 )
 from ai_brain.unblock import UnblockSummary
+from ai_brain.video import VIDEO_QUOTA_COOLDOWN_SECONDS, preview_video_sequences
 
-__version__ = "0.33.0"
+__version__ = "0.34.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -128,6 +129,7 @@ __all__ = [
     "ToolCategory",
     "ToolSpec",
     "UnblockSummary",
+    "VIDEO_QUOTA_COOLDOWN_SECONDS",
     "__version__",
     "build_inference_generation_config",
     "build_probe_generation_config",
@@ -160,5 +162,6 @@ __all__ = [
     "is_geo_or_maps_query",
     "is_preview_or_experimental_model",
     "is_quota_limited_tool",
+    "preview_video_sequences",
     "resolve_thinking_level",
 ]
