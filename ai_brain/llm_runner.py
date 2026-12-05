@@ -153,6 +153,16 @@ def _safe_int_attr(obj: Any, *names: str) -> int:
     return 0
 
 
+def extract_interaction_thought_tokens(interaction: Any) -> int:
+    """Liest Thinking-/Reasoning-Tokens aus `interaction.usage`."""
+    usage = getattr(interaction, "usage", None)
+    if usage is None:
+        return 0
+    return _safe_int_attr(
+        usage, "total_thought_tokens", "thought_tokens", "reasoning_tokens", "thoughts_token_count"
+    )
+
+
 def extract_interaction_token_usage(
     interaction: Any,
     *,
@@ -163,7 +173,7 @@ def extract_interaction_token_usage(
     usage = getattr(interaction, "usage", None)
     in_tok = _safe_int_attr(usage, "total_input_tokens", "input_tokens", "prompt_tokens", "prompt_token_count") if usage is not None else 0
     out_tok = _safe_int_attr(usage, "total_output_tokens", "output_tokens", "completion_tokens", "candidates_token_count") if usage is not None else 0
-    thought_tok = _safe_int_attr(usage, "total_thought_tokens", "thought_tokens", "reasoning_tokens", "thoughts_token_count") if usage is not None else 0
+    thought_tok = extract_interaction_thought_tokens(interaction)
     eff_out = out_tok + thought_tok
     if in_tok <= 0 and fallback_prompt:
         in_tok = max(1, len(fallback_prompt) // 4)
@@ -176,6 +186,7 @@ def reset_usage_accumulator() -> None:
     """Setzt den Thread-lokalen Token- & Kosten-Akkumulator für eine neue Brain-Anfrage zurück."""
     _USAGE_LOCAL.in_tokens = 0
     _USAGE_LOCAL.out_tokens = 0
+    _USAGE_LOCAL.thought_tokens = 0
     _USAGE_LOCAL.cost_usd = 0.0
 
 
@@ -185,12 +196,15 @@ def record_llm_usage(
     input_tokens: int,
     output_tokens: int,
     allow_paid: bool,
+    thought_tokens: int = 0,
 ) -> None:
     """Akkumuliert Token-Verbrauch und geschätzte USD-Kosten für den aktuellen Thread."""
     in_t = max(0, int(input_tokens))
     out_t = max(0, int(output_tokens))
+    thought_t = max(0, int(thought_tokens))
     _USAGE_LOCAL.in_tokens = int(getattr(_USAGE_LOCAL, "in_tokens", 0)) + in_t
     _USAGE_LOCAL.out_tokens = int(getattr(_USAGE_LOCAL, "out_tokens", 0)) + out_t
+    _USAGE_LOCAL.thought_tokens = int(getattr(_USAGE_LOCAL, "thought_tokens", 0)) + thought_t
     if allow_paid:
         in_rate, out_rate = resolve_model_token_costs(model)
         cost = (in_t * in_rate + out_t * out_rate) / 1_000_000.0
@@ -220,6 +234,11 @@ def peek_accumulated_usage() -> tuple[int, int, float]:
         int(getattr(_USAGE_LOCAL, "out_tokens", 0)),
         round(float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)), 6),
     )
+
+
+def peek_accumulated_thought_tokens() -> int:
+    """Liest akkumulierte Thinking-Tokens ohne Zurücksetzen."""
+    return int(getattr(_USAGE_LOCAL, "thought_tokens", 0))
 
 
 def pop_accumulated_usage() -> tuple[int, int, float]:
@@ -494,7 +513,13 @@ class UnifiedLLMRunner:
                 fallback_prompt=f"{system_instruction}\n{prompt}",
                 fallback_output=text,
             )
-            record_llm_usage(model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=effective_paid)
+            record_llm_usage(
+                model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                allow_paid=effective_paid,
+                thought_tokens=extract_interaction_thought_tokens(interaction),
+            )
             _GROUNDING_LOCAL.counts = extract_grounding_tool_counts(interaction)
             return text, extract_citations_from_interaction(interaction)
 
@@ -568,7 +593,13 @@ class UnifiedLLMRunner:
                 fallback_prompt=f"{system_instruction}\n{prompt}",
                 fallback_output=raw_json,
             )
-            record_llm_usage(model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=effective_paid)
+            record_llm_usage(
+                model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                allow_paid=effective_paid,
+                thought_tokens=extract_interaction_thought_tokens(interaction),
+            )
             return schema_cls.model_validate_json(raw_json)
 
         return self._run_with_transient_retry(_invoke, paid=effective_paid, max_attempts=eff_attempts)
@@ -629,7 +660,11 @@ class UnifiedLLMRunner:
                 fallback_output=text,
             )
             record_llm_usage(
-                model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=effective_paid
+                model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                allow_paid=effective_paid,
+                thought_tokens=extract_interaction_thought_tokens(interaction),
             )
             return text
 

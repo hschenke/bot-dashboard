@@ -48,6 +48,7 @@ from ai_brain.models import (
     BrainGenerationResult,
     BrainSearchResult,
     BrainSecrets,
+    BrainVideoResult,
     SecretStatusEntry,
     TierSequenceConfig,
     ToolSpec,
@@ -69,7 +70,7 @@ from ai_brain.unblock import UnblockSummary
 from ai_brain.unblock import resolve_blocked_tools as _resolve_blocked_tools_impl
 from ai_brain.video import (
     DEFAULT_VIDEO_MIME_TYPE,
-    execute_tiered_video_structured,
+    execute_tiered_video_structured_with_details,
     execute_tiered_video_text,
 )
 
@@ -1457,7 +1458,7 @@ class AIWebsearchBrain:
         )
         return obj, model_used
 
-    def analyze_video_structured(
+    def analyze_video_structured_with_details(
         self,
         video_path: str | Path,
         prompt: str,
@@ -1468,15 +1469,15 @@ class AIWebsearchBrain:
         system_instruction: str = "",
         allow_paid: bool | None = None,
         on_action: Callable[[str], None] | None = None,
-    ) -> tuple[ModelT, str]:
-        """Analysiert eine Videodatei multimodal über Gemini und liefert ein Pydantic-Schema."""
+    ) -> BrainVideoResult[ModelT]:
+        """Analysiert eine Videodatei multimodal via Gemini und liefert Schema + direkte Telemetrie."""
         started = time.monotonic()
         tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
         schema_name = getattr(schema_cls, "__name__", "Schema")
         file_label = Path(video_path).name[:40] or "video"
         reset_usage_accumulator()
         try:
-            obj, model_used = execute_tiered_video_structured(
+            res = execute_tiered_video_structured_with_details(
                 self._repo,
                 self._secrets,
                 self._runner,
@@ -1504,20 +1505,46 @@ class AIWebsearchBrain:
             )
             raise
         in_tok, out_tok, est_cost = pop_accumulated_usage()
+        used_paid = res.budget_mode == "paid"
         self._record_access(
             action="analyze_video_structured",
             status="Success",
-            tier=tier_enum.value,
-            allow_paid=eff_paid,
-            latency_ms=int((time.monotonic() - started) * 1000),
-            model_used=model_used,
+            tier=res.tier.value,
+            allow_paid=used_paid,
+            latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
+            model_used=res.model_used,
             result_count=1,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            estimated_cost_usd=est_cost,
+            input_tokens=res.input_tokens or in_tok,
+            output_tokens=res.output_tokens or out_tok,
+            estimated_cost_usd=res.estimated_cost_usd if used_paid else 0.0,
             summary=f"{file_label} · Schema: {schema_name}",
         )
-        return obj, model_used
+        return res
+
+    def analyze_video_structured(
+        self,
+        video_path: str | Path,
+        prompt: str,
+        schema_cls: type[ModelT],
+        *,
+        mime_type: str = DEFAULT_VIDEO_MIME_TYPE,
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        allow_paid: bool | None = None,
+        on_action: Callable[[str], None] | None = None,
+    ) -> tuple[ModelT, str]:
+        """Analysiert eine Videodatei multimodal über Gemini und liefert ein Pydantic-Schema."""
+        res = self.analyze_video_structured_with_details(
+            video_path,
+            prompt,
+            schema_cls,
+            mime_type=mime_type,
+            tier=tier,
+            system_instruction=system_instruction,
+            allow_paid=allow_paid,
+            on_action=on_action,
+        )
+        return res.parsed, res.model_used
 
     def analyze_video_text(
         self,

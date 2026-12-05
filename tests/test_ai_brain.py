@@ -4190,6 +4190,280 @@ def test_access_logs_preserve_insertion_order_within_same_second() -> None:
     repo.close()
 
 
+def test_v033_video_priority_cooldown_thinking_budget_and_details_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifiziert v0.33.0: Video-Modellpriorität, Cooldown-Handling, schlankes Thinking & BrainVideoResult."""
+    import datetime
+
+    import ai_brain
+    from ai_brain import BrainVideoResult, build_inference_generation_config, resolve_thinking_level
+    from ai_brain.models import TierSequenceConfig
+    from ai_brain.video import _select_video_candidates
+
+    now = datetime.datetime(2026, 12, 5, 12, 0, 0, tzinfo=datetime.UTC)
+    expired_ts = (now - datetime.timedelta(hours=2)).isoformat()
+    fresh_ts = (now - datetime.timedelta(minutes=3)).isoformat()
+
+    repo = create_brain_repository(sqlite_path=tmp_path / "v033_video.db")
+    # Text-Sequenz absichtlich ungünstig sortieren (Flash-Lite vor 3.8-Flash / 4-Hydrogen)
+    for tier_val in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
+        repo.upsert_sequence(
+            TierSequenceConfig(
+                tier=tier_val,
+                model_sequence=[
+                    "gemini-3.5-flash-lite",
+                    "gemini-3.6-flash",
+                    "gemini-4-hydrogen",
+                    "gemini-3.8-flash",
+                ],
+                paid_model_sequence=[
+                    "gemini-4-neon",
+                    "gemini-4-argon",
+                    "gemini-4-hydrogen",
+                    "gemini-3.8-flash",
+                    "gemini-3.6-flash",
+                    "gemini-3.5-flash-lite",
+                ],
+            )
+        )
+
+    # 1. Free-Tier: abgelaufener 429-Cooldown auf gemini-3.8-flash -> bleibt #1 vor 4-hydrogen, 3.6-flash, 3.5-flash-lite
+    m38 = repo.get_model("gemini-3.8-flash")
+    m4h = repo.get_model("gemini-4-hydrogen")
+    m36 = repo.get_model("gemini-3.6-flash")
+    m35 = repo.get_model("gemini-3.5-flash-lite")
+    m4n = repo.get_model("gemini-4-neon")
+    assert m38 and m4h and m36 and m35 and m4n
+
+    repo.upsert_model(
+        m38.model_copy(
+            update={
+                "last_status": ProbeStatus.QUOTA_LIMITED,
+                "last_tested_at": expired_ts,
+                "last_error": "429 free rpm",
+            }
+        )
+    )
+    secrets_both = BrainSecrets(
+        gemini_free_api_key="AIzaSyV033Free",
+        gemini_paid_api_key="AIzaSyV033Paid",
+    )
+    free_std = _select_video_candidates(
+        repo,
+        secrets_both,
+        BrainTier.STANDARD,
+        allow_paid=False,
+        require_structured=True,
+        usage_state=None,
+        now=now,
+    )
+    free_std_ids = [m.id for m in free_std]
+    assert free_std_ids[:4] == [
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+    ]
+    assert "gemini-4-neon" not in free_std_ids
+
+    # 2a. Frischer 429-Cooldown (3 Min alt) im strikten Free-Modus: gesunde Modelle zuerst
+    repo.upsert_model(
+        m38.model_copy(
+            update={"last_status": ProbeStatus.QUOTA_LIMITED, "last_tested_at": fresh_ts}
+        )
+    )
+    free_fresh = [
+        m.id
+        for m in _select_video_candidates(
+            repo,
+            secrets_both,
+            BrainTier.STANDARD,
+            allow_paid=False,
+            require_structured=True,
+            usage_state=None,
+            now=now,
+        )
+    ]
+    assert free_fresh[0] == "gemini-4-hydrogen"
+    assert free_fresh.index("gemini-3.5-flash-lite") < free_fresh.index("gemini-3.8-flash")
+
+    # 2b. Mit allow_paid=True & Paid-Key bleibt gemini-3.8-flash trotz frischem Free-429 auf #1 (Paid-P/L!)
+    paid_std_ids = [
+        m.id
+        for m in _select_video_candidates(
+            repo,
+            secrets_both,
+            BrainTier.STANDARD,
+            allow_paid=True,
+            require_structured=True,
+            usage_state=None,
+            now=now,
+        )
+    ]
+    assert paid_std_ids[:3] == ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.6-flash"]
+    assert "gemini-4-neon" not in paid_std_ids
+    assert "gemini-4-argon" not in paid_std_ids
+
+    # 2c. Permanenter 404-Fehler verbannt gemini-3.8-flash dauerhaft ans Ende
+    repo.upsert_model(
+        m38.model_copy(
+            update={
+                "last_status": ProbeStatus.ERROR,
+                "last_tested_at": expired_ts,
+                "last_error": "404 NOT_FOUND: model retired",
+            }
+        )
+    )
+    perm_ids = [
+        m.id
+        for m in _select_video_candidates(
+            repo,
+            secrets_both,
+            BrainTier.STANDARD,
+            allow_paid=True,
+            require_structured=True,
+            usage_state=None,
+            now=now,
+        )
+    ]
+    assert perm_ids[0] == "gemini-4-hydrogen"
+    assert perm_ids[-1] == "gemini-3.8-flash"
+
+    # 3. Paid DEEP priorisiert gemini-4-neon / gemini-4-argon vor 4-hydrogen & 3.8-flash
+    repo.upsert_model(m38.model_copy(update={"last_status": ProbeStatus.OK, "last_error": ""}))
+    paid_deep_ids = [
+        m.id
+        for m in _select_video_candidates(
+            repo,
+            secrets_both,
+            BrainTier.DEEP,
+            allow_paid=True,
+            require_structured=True,
+            usage_state=None,
+            now=now,
+        )
+    ]
+    assert paid_deep_ids[:4] == [
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+    ]
+
+    # 4. Schlankeres Thinking-Budget exklusiv für video=True, structured=True (Text bleibt unverändert)
+    assert resolve_thinking_level(m36, BrainTier.FAST, structured=True, video=True) == "minimal"
+    assert resolve_thinking_level(m38, BrainTier.FAST, structured=True, video=True) == "low"
+    assert resolve_thinking_level(m4h, BrainTier.STANDARD, structured=True, video=True) == "low"
+    assert resolve_thinking_level(m38, BrainTier.STANDARD, structured=True, video=True) == "low"
+    assert resolve_thinking_level(m4h, BrainTier.STANDARD, structured=True, video=False) == "medium"
+    assert (
+        resolve_thinking_level(m4n, BrainTier.DEEP, allow_paid=True, structured=True, video=True)
+        == "medium"
+    )
+    assert (
+        resolve_thinking_level(m4n, BrainTier.DEEP, allow_paid=True, structured=True, video=False)
+        == "high"
+    )
+    assert build_inference_generation_config(m4h, BrainTier.STANDARD, structured=True, video=True) == {
+        "thinking_level": "low"
+    }
+
+    # 5. End-to-End Telemetrie über analyze_video_structured_with_details + Rückwärtskompatibilität
+    admin = AIWebsearchBrain.for_dashboard(repo, secrets_both)
+    admin.set_secret("GEMINI_FREE_API_KEY", "AIzaSyV033Free")
+    admin.set_secret("GEMINI_PAID_API_KEY", "AIzaSyV033Paid")
+    fleet_key, _ = admin.issue_fleet_key()
+    admin.close()
+
+    recorded_calls: list[dict[str, Any]] = []
+    free_fails_503 = {"active": False}
+
+    class _V033GenAIClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.files = SimpleNamespace(
+                upload=self._upload,
+                get=self._get_file,
+                delete=lambda **_k: None,
+            )
+            self.interactions = SimpleNamespace(create=self._create_interaction)
+            self.models = SimpleNamespace(list=lambda: [])
+
+        def _upload(self, *, file: str, config: dict[str, Any]) -> SimpleNamespace:
+            return SimpleNamespace(
+                name="files/v033_1",
+                uri="https://generativelanguage.googleapis.com/v1beta/files/v033_1",
+                mime_type=config.get("mime_type", "video/mp4"),
+                state=SimpleNamespace(name="ACTIVE"),
+            )
+
+        def _get_file(self, *, name: str) -> SimpleNamespace:
+            return SimpleNamespace(name=name, state=SimpleNamespace(name="ACTIVE"))
+
+        def _create_interaction(self, **kwargs: Any) -> SimpleNamespace:
+            recorded_calls.append({"api_key": self.api_key, **kwargs})
+            if self.api_key == "AIzaSyV033Free" and free_fails_503["active"]:
+                raise RuntimeError("503 UNAVAILABLE: overloaded")
+            return SimpleNamespace(
+                status="completed",
+                output_text='{"topic": "Berlin Clip", "score": 97}',
+                steps=[],
+                usage=SimpleNamespace(
+                    total_input_tokens=1800,
+                    total_output_tokens=180,
+                    total_thought_tokens=77,
+                ),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _V033GenAIClient)
+    clip_path = tmp_path / "berlin_short.mp4"
+    clip_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 64)
+
+    with ai_brain.connect(fleet_key, caller="YouTube-Upload-Bot", sqlite_path=tmp_path / "v033_video.db") as brain:
+        free_res = brain.analyze_video_structured_with_details(
+            clip_path,
+            "Analysiere Clip",
+            _SampleSchema,
+            tier=BrainTier.STANDARD,
+            allow_paid=False,
+        )
+        assert isinstance(free_res, BrainVideoResult)
+        assert free_res.parsed == _SampleSchema(topic="Berlin Clip", score=97)
+        assert free_res.model_used == "gemini-3.8-flash"
+        assert free_res.tier == BrainTier.STANDARD
+        assert free_res.budget_mode == "free"
+        assert free_res.thinking_level == "low"
+        assert free_res.input_tokens == 1800
+        assert free_res.output_tokens == 257  # 180 + 77
+        assert free_res.thought_tokens == 77
+        assert free_res.estimated_cost_usd == 0.0
+        assert free_res.latency_ms >= 0
+        assert recorded_calls[-1]["generation_config"] == {"thinking_level": "low"}
+
+        # Abwärtskompatibles Tupel bleibt identisch
+        compat_obj, compat_model = brain.analyze_video_structured(
+            clip_path, "Analysiere Clip", _SampleSchema, tier=BrainTier.STANDARD, allow_paid=False
+        )
+        assert compat_obj == free_res.parsed
+        assert compat_model == "gemini-3.8-flash"
+
+        # Free-503 -> Paid-Failover liefert budget_mode="paid" & USD-Kosten direkt zurück
+        free_fails_503["active"] = True
+        paid_res = brain.analyze_video_structured_with_details(
+            clip_path,
+            "Analysiere Clip",
+            _SampleSchema,
+            tier=BrainTier.STANDARD,
+            allow_paid=True,
+        )
+        assert paid_res.model_used == "gemini-3.8-flash"
+        assert paid_res.budget_mode == "paid"
+        assert paid_res.thought_tokens == 77
+        assert paid_res.estimated_cost_usd > 0.0
+
+
+
 
 
 

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus, ToolCategory
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
 def _is_placeholder_secret(value: str) -> bool:
@@ -467,6 +469,24 @@ class BrainGenerationResult(BaseModel):
     estimated_cost_usd: float = 0.0
     warnings: list[str] = Field(default_factory=list)
     used_heuristic_fallback: bool = False
+
+
+class BrainVideoResult(BaseModel, Generic[ModelT]):
+    """Strukturiertes Ergebnis einer multimodalen Videoanalyse inkl. direkter Telemetrie."""
+
+    model_config = ConfigDict(frozen=True)
+
+    parsed: ModelT
+    model_used: str
+    tier: BrainTier
+    budget_mode: str = "free"
+    thinking_level: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    latency_ms: int = 0
+    warnings: list[str] = Field(default_factory=list)
 
 
 class BrainConfigSnapshot(BaseModel):

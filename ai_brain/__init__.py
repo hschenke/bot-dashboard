@@ -33,6 +33,7 @@ from ai_brain.models import (
     BrainGenerationResult,
     BrainSearchResult,
     BrainSecrets,
+    BrainVideoResult,
     SecretStatusEntry,
     TierSequenceConfig,
     ToolSpec,
@@ -79,7 +80,7 @@ from ai_brain.thinking import (
 )
 from ai_brain.unblock import UnblockSummary
 
-__version__ = "0.32.0"
+__version__ = "0.33.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -110,6 +111,7 @@ __all__ = [
     "BrainStorageError",
     "BrainTier",
     "BrainValidationError",
+    "BrainVideoResult",
     "CONNECTION_KEY_ENV",
     "DiscoverySummary",
     "FLEET_CLIENT_ID",

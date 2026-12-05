@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 import os
 import time
@@ -11,7 +12,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from ai_brain.enums import BrainTier, ModelProvider
+from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus
 from ai_brain.exceptions import BrainProviderError, BrainValidationError
 from ai_brain.execution import _can_try_free_first, _ordered_models
 from ai_brain.llm_runner import (
@@ -19,9 +20,10 @@ from ai_brain.llm_runner import (
     extract_json_object,
     is_quota_error,
     is_transient_llm_error,
+    peek_accumulated_thought_tokens,
     peek_accumulated_usage,
 )
-from ai_brain.models import AIModelSpec, BrainGenerationResult, BrainSecrets
+from ai_brain.models import AIModelSpec, BrainGenerationResult, BrainSecrets, BrainVideoResult
 from ai_brain.quotas import record_quota_usage
 from ai_brain.storage import BrainRepository
 from ai_brain.thinking import build_inference_generation_config
@@ -50,6 +52,83 @@ MAX_VIDEO_FILE_BYTES: int = 2 * 1024 * 1024 * 1024  # Gemini Files API Limit: 2 
 VIDEO_FILE_MAX_WAIT_SECONDS: float = 180.0
 VIDEO_FILE_POLL_INTERVAL_SECONDS: float = 2.0
 VIDEO_INTERACTION_TIMEOUT_SECONDS: float = 120.0
+VIDEO_QUOTA_COOLDOWN_SECONDS: float = 900.0  # 15 Min Cooldown bei temporärem 429
+
+_VIDEO_DEEP_ONLY_PREFIXES: tuple[str, ...] = (
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+)
+_VIDEO_PERMANENT_ERROR_MARKERS: tuple[str, ...] = (
+    "400",
+    "401",
+    "403",
+    "404",
+    "410",
+    "not_found",
+    "not found",
+    "gone",
+    "deprecated",
+    "decommissioned",
+    "retired",
+    "invalid_argument",
+    "permission_denied",
+    "unauthenticated",
+    "api_key",
+)
+_VIDEO_FREE_PRIORITY: dict[BrainTier, tuple[str, ...]] = {
+    BrainTier.FAST: (
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+    ),
+    BrainTier.STANDARD: (
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+    ),
+    BrainTier.DEEP: (
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+    ),
+}
+_VIDEO_PAID_PRIORITY: dict[BrainTier, tuple[str, ...]] = {
+    BrainTier.FAST: (
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+    ),
+    BrainTier.STANDARD: (
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+    ),
+    BrainTier.DEEP: (
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-4-carbon",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+    ),
+}
 
 
 def is_video_capable_model(model: AIModelSpec, *, require_structured: bool = False) -> bool:
@@ -237,10 +316,11 @@ def _run_video_free_first(
     usage_state: dict[str, Any] | None,
     uploaded_by_client: dict[int, tuple[Any, Any]],
     on_action: Callable[[str], None] | None = None,
-) -> Any:
+) -> tuple[Any, bool]:
     """Probiert Videoanalyse bei Free/Paid-Modellen erst über Free ($0), bei 503/429 über Paid."""
     if not _can_try_free_first(model, secrets, allow_paid=allow_paid, usage_state=usage_state):
-        return _run_video_attempt(
+        used_paid = bool(allow_paid or not model.is_free)
+        res = _run_video_attempt(
             runner,
             model,
             path,
@@ -248,14 +328,15 @@ def _run_video_free_first(
             prompt,
             schema_cls=schema_cls,
             system_instruction=system_instruction,
-            effective_paid=bool(allow_paid or not model.is_free),
+            effective_paid=used_paid,
             generation_config=generation_config,
             uploaded_by_client=uploaded_by_client,
             max_attempts=3,
         )
+        return res, used_paid
     has_paid_fallback = secrets.has_distinct_paid_key(model)
     try:
-        return _run_video_attempt(
+        res = _run_video_attempt(
             runner,
             model,
             path,
@@ -268,12 +349,13 @@ def _run_video_free_first(
             uploaded_by_client=uploaded_by_client,
             max_attempts=1 if has_paid_fallback else 3,
         )
+        return res, False
     except Exception as exc:
         if not has_paid_fallback or not (is_quota_error(exc) or is_transient_llm_error(exc)):
             raise
         if on_action:
             on_action(f"💰 Free-Tier ausgelastet — wechsle auf Paid-Key für {model.name}...")
-        return _run_video_attempt(
+        res = _run_video_attempt(
             runner,
             model,
             path,
@@ -286,6 +368,71 @@ def _run_video_free_first(
             uploaded_by_client=uploaded_by_client,
             max_attempts=3,
         )
+        return res, True
+
+
+def _is_deep_only_video_model(model: AIModelSpec) -> bool:
+    low = model.model_id.strip().lower()
+    return any(low.startswith(prefix) for prefix in _VIDEO_DEEP_ONLY_PREFIXES)
+
+
+def _video_priority_rank(model: AIModelSpec, tier: BrainTier, *, allow_paid: bool) -> int:
+    table = _VIDEO_PAID_PRIORITY if allow_paid else _VIDEO_FREE_PRIORITY
+    prefixes = table.get(tier, ())
+    low = model.model_id.strip().lower()
+    for idx, prefix in enumerate(prefixes):
+        if low.startswith(prefix):
+            return idx
+    return len(prefixes)
+
+
+def _is_quota_cooldown_active(
+    model: AIModelSpec, *, now: datetime.datetime | None = None
+) -> bool:
+    if model.last_status != ProbeStatus.QUOTA_LIMITED:
+        return False
+    raw_ts = (model.last_tested_at or "").strip()
+    if not raw_ts:
+        return False
+    try:
+        tested_dt = datetime.datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if tested_dt.tzinfo is None:
+        tested_dt = tested_dt.replace(tzinfo=datetime.UTC)
+    ref_now = now or datetime.datetime.now(datetime.UTC)
+    elapsed = (ref_now - tested_dt).total_seconds()
+    return elapsed < VIDEO_QUOTA_COOLDOWN_SECONDS
+
+
+def _is_permanent_video_error(last_error: str) -> bool:
+    low = (last_error or "").lower()
+    return any(tok in low for tok in _VIDEO_PERMANENT_ERROR_MARKERS)
+
+
+def _video_health_bucket(
+    model: AIModelSpec,
+    secrets: BrainSecrets,
+    *,
+    allow_paid: bool,
+    now: datetime.datetime | None = None,
+) -> int:
+    """Klassifiziert Modelle für Videoanalyse: 0=Primär bereit, 1=Cooldown/Transient, 3=Permanent."""
+    if model.last_status == ProbeStatus.ERROR and _is_permanent_video_error(model.last_error):
+        return 3
+    if (
+        allow_paid
+        and secrets.has_distinct_paid_key(model)
+        and model.paid_status in {ProbeStatus.OK, ProbeStatus.UNTESTED}
+    ):
+        return 0
+    if model.last_status in {ProbeStatus.OK, ProbeStatus.UNTESTED}:
+        return 0
+    if model.last_status == ProbeStatus.QUOTA_LIMITED:
+        return 1 if _is_quota_cooldown_active(model, now=now) else 0
+    if model.last_status == ProbeStatus.ERROR:
+        return 1
+    return 3
 
 
 def _select_video_candidates(
@@ -296,17 +443,32 @@ def _select_video_candidates(
     allow_paid: bool,
     require_structured: bool,
     usage_state: dict[str, Any] | None,
+    now: datetime.datetime | None = None,
 ) -> list[AIModelSpec]:
     ordered = _ordered_models(repo, tier, allow_paid=allow_paid, usage_state=usage_state)
-    return [
+    candidates = [
         m
         for m in ordered
         if is_video_capable_model(m, require_structured=require_structured)
         and secrets.has_model_key(m, allow_paid=allow_paid)
     ]
+    if tier != BrainTier.DEEP:
+        non_deep = [m for m in candidates if not _is_deep_only_video_model(m)]
+        if non_deep:
+            candidates = non_deep
+
+    ranked = sorted(
+        enumerate(candidates),
+        key=lambda pair: (
+            _video_health_bucket(pair[1], secrets, allow_paid=allow_paid, now=now),
+            _video_priority_rank(pair[1], tier, allow_paid=allow_paid),
+            pair[0],
+        ),
+    )
+    return [pair[1] for pair in ranked]
 
 
-def execute_tiered_video_structured(
+def execute_tiered_video_structured_with_details(
     repo: BrainRepository,
     secrets: BrainSecrets,
     runner: UnifiedLLMRunner,
@@ -319,8 +481,9 @@ def execute_tiered_video_structured(
     system_instruction: str = "",
     allow_paid: bool = False,
     on_action: Callable[[str], None] | None = None,
-) -> tuple[ModelT, str]:
-    """Analysiert ein Video multimodal via Gemini Files API und liefert strukturiertes JSON."""
+) -> BrainVideoResult[ModelT]:
+    """Analysiert ein Video multimodal via Gemini Files API und liefert Schema + Telemetrie."""
+    t0 = time.monotonic()
     path, clean_mime = _validate_video_input(video_path, mime_type)
     usage_state = repo.load_usage_quotas()
     candidates = _select_video_candidates(
@@ -341,12 +504,13 @@ def execute_tiered_video_structured(
     try:
         for model in candidates:
             gen_cfg = build_inference_generation_config(
-                model, tier, allow_paid=allow_paid, structured=True
+                model, tier, allow_paid=allow_paid, structured=True, video=True
             )
+            thinking = str((gen_cfg or {}).get("thinking_level") or "")
             if on_action:
                 on_action(f"🎬 Videoanalyse via {model.name}...")
             try:
-                parsed = _run_video_free_first(
+                parsed, used_paid = _run_video_free_first(
                     runner,
                     secrets,
                     model,
@@ -363,13 +527,58 @@ def execute_tiered_video_structured(
                 )
                 if model.free_quota_limit > 0:
                     record_quota_usage(repo, model_counts={model.id: 1})
-                return parsed, model.id
+                in_tok, out_tok, est_cost = peek_accumulated_usage()
+                thought_tok = peek_accumulated_thought_tokens()
+                return BrainVideoResult(
+                    parsed=parsed,
+                    model_used=model.id,
+                    tier=tier,
+                    budget_mode="paid" if used_paid else "free",
+                    thinking_level=thinking,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    thought_tokens=thought_tok,
+                    estimated_cost_usd=est_cost if used_paid else 0.0,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    warnings=warnings,
+                )
             except Exception as exc:  # noqa: BLE001
                 kind = "Quota 429" if is_quota_error(exc) else "Fehler"
                 warnings.append(f"{model.id}: {kind} ({str(exc)[:120]})")
         raise BrainProviderError(f"Videoanalyse (Structured) fehlgeschlagen: {'; '.join(warnings)}")
     finally:
         _cleanup_uploaded_files(uploaded_by_client)
+
+
+def execute_tiered_video_structured(
+    repo: BrainRepository,
+    secrets: BrainSecrets,
+    runner: UnifiedLLMRunner,
+    video_path: str | Path,
+    prompt: str,
+    schema_cls: type[ModelT],
+    *,
+    mime_type: str = DEFAULT_VIDEO_MIME_TYPE,
+    tier: BrainTier = BrainTier.FAST,
+    system_instruction: str = "",
+    allow_paid: bool = False,
+    on_action: Callable[[str], None] | None = None,
+) -> tuple[ModelT, str]:
+    """Analysiert ein Video multimodal via Gemini Files API und liefert strukturiertes JSON."""
+    res = execute_tiered_video_structured_with_details(
+        repo,
+        secrets,
+        runner,
+        video_path,
+        prompt,
+        schema_cls,
+        mime_type=mime_type,
+        tier=tier,
+        system_instruction=system_instruction,
+        allow_paid=allow_paid,
+        on_action=on_action,
+    )
+    return res.parsed, res.model_used
 
 
 def execute_tiered_video_text(
@@ -406,12 +615,14 @@ def execute_tiered_video_text(
     warnings: list[str] = []
     try:
         for model in candidates:
-            gen_cfg = build_inference_generation_config(model, tier, allow_paid=allow_paid)
+            gen_cfg = build_inference_generation_config(
+                model, tier, allow_paid=allow_paid, video=True
+            )
             thinking = str((gen_cfg or {}).get("thinking_level") or "")
             if on_action:
                 on_action(f"🎬 Videoanalyse via {model.name}...")
             try:
-                text = _run_video_free_first(
+                text, used_paid = _run_video_free_first(
                     runner,
                     secrets,
                     model,
@@ -437,7 +648,7 @@ def execute_tiered_video_text(
                     thinking_level=thinking,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
-                    estimated_cost_usd=est_cost if allow_paid else 0.0,
+                    estimated_cost_usd=est_cost if used_paid else 0.0,
                     warnings=warnings,
                 )
             except Exception as exc:  # noqa: BLE001

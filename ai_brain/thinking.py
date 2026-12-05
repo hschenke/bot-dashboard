@@ -46,6 +46,7 @@ def resolve_thinking_level(
     *,
     allow_paid: bool = False,
     structured: bool = False,
+    video: bool = False,
 ) -> str | None:
     """Bestimmt das optimale `thinking_level` je Modell, Tier und Free/Paid-Modus."""
     if model.provider != ModelProvider.GOOGLE_GEMINI or model.is_deep_agent:
@@ -56,7 +57,14 @@ def resolve_thinking_level(
     low_id = model.model_id.lower()
     is_carbon_or_argon = "carbon" in low_id or "argon" in low_id
 
-    if tier == BrainTier.FAST:
+    if video and structured:
+        if tier == BrainTier.FAST:
+            desired = "minimal"
+        elif tier == BrainTier.STANDARD:
+            desired = "low"
+        else:
+            desired = "medium"
+    elif tier == BrainTier.FAST:
         desired = "low" if allow_paid else "minimal"
     elif tier == BrainTier.STANDARD:
         if structured:
@@ -107,9 +115,12 @@ def build_inference_generation_config(
     *,
     allow_paid: bool = False,
     structured: bool = False,
+    video: bool = False,
 ) -> dict[str, Any] | None:
     """Erstellt die optimale `generation_config` für produktive Text-/Ask-/Structured-Calls."""
-    level = resolve_thinking_level(model, tier, allow_paid=allow_paid, structured=structured)
+    level = resolve_thinking_level(
+        model, tier, allow_paid=allow_paid, structured=structured, video=video
+    )
     return {"thinking_level": level} if level else None
 
 
