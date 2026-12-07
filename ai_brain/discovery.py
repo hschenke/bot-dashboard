@@ -16,6 +16,7 @@ from ai_brain.benchmark import BrainBenchmarkRunner
 from ai_brain.capability import estimate_model_capability, infer_model_tier
 from ai_brain.catalog import build_default_models, build_default_tools
 from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus, ToolCategory
+from ai_brain.exceptions import BrainValidationError
 from ai_brain.llm_runner import UnifiedLLMRunner
 from ai_brain.models import AIModelSpec, BrainSecrets, ToolSpec
 from ai_brain.optimizer import optimize_tier_sequences
@@ -78,6 +79,30 @@ _PREVIEW_MARKERS = (
 )
 _VERSION_RE = re.compile(r"(?:gemini|gemma)-(\d+)(?:\.(\d+))?")
 _DATED_CLONE_RE = re.compile(r"-(?:00[1-9]|202\d|\d{2}-\d{2,4})$")
+_DISALLOWED_ID_CHARS_RE = re.compile(r"[^a-z0-9_./-]+")
+
+
+def _build_safe_discovered_id(prefix: str, raw_model_id: str, label: str) -> str | None:
+    """Normalisiert erkannte Modell-IDs auf die Whitelist und überspringt fehlerhafte Einträge."""
+    cleaned = _DISALLOWED_ID_CHARS_RE.sub("-", (raw_model_id or "").strip().lower().replace(":", "-"))
+    segments: list[str] = []
+    for part in cleaned.split("/"):
+        seg = part.strip("-.")
+        while ".." in seg:
+            seg = seg.replace("..", ".")
+        seg = seg.strip("-.")
+        if seg:
+            segments.append(seg)
+    normalized = "/".join(segments)
+    if not normalized:
+        logger.debug("Überspringe ungültige %s '%s': leer nach Bereinigung.", label, raw_model_id)
+        return None
+    candidate = f"{prefix}{normalized}"[:94].rstrip("-.")
+    try:
+        return validate_identifier(candidate, label)
+    except BrainValidationError as exc:
+        logger.debug("Überspringe ungültige %s '%s': %s", label, raw_model_id, exc)
+        return None
 
 
 def is_preview_or_experimental_model(model_id: str, display_name: str = "") -> bool:
@@ -195,9 +220,12 @@ def _discover_gemini_models(client: genai.Client) -> tuple[list[AIModelSpec], li
         prov = ModelProvider.GEMINI_DEEP_AGENT if is_deep else ModelProvider.GOOGLE_GEMINI
         is_free_flag = infer_model_is_free(model_id, display, provider=prov)
         is_gemma = low.startswith("gemma-")
+        safe_id = _build_safe_discovered_id("", model_id, "Modell-ID")
+        if not safe_id:
+            continue
         discovered.append(
             AIModelSpec(
-                id=validate_identifier(model_id, "Modell-ID"),
+                id=safe_id,
                 name=display,
                 provider=prov,
                 model_id=model_id,
@@ -272,9 +300,12 @@ def _discover_groq_models(api_key: str) -> list[AIModelSpec]:
         if not mid or any(bad in mid.lower() for bad in ("whisper", "guard", "tts")):
             continue
         tier = infer_model_tier(mid)
+        safe_id = _build_safe_discovered_id("groq/", mid, "Groq-Modell-ID")
+        if not safe_id:
+            continue
         specs.append(
             AIModelSpec(
-                id=validate_identifier(f"groq/{mid}"[:94], "Groq-Modell-ID"),
+                id=safe_id,
                 name=f"Groq: {mid}"[:120],
                 provider=ModelProvider.OPENAI_COMPATIBLE,
                 model_id=mid,
@@ -318,7 +349,9 @@ def _discover_openrouter_free_models(api_key: str) -> list[AIModelSpec]:
         is_zero = str(pricing.get("prompt", "")) == "0" and str(pricing.get("completion", "")) == "0"
         if not (mid.endswith(":free") or is_zero):
             continue
-        safe_id = validate_identifier(f"or/{mid.replace(':', '-')}"[:94], "OpenRouter-ID")
+        safe_id = _build_safe_discovered_id("or/", mid, "OpenRouter-ID")
+        if not safe_id:
+            continue
         specs.append(
             AIModelSpec(
                 id=safe_id,
@@ -369,7 +402,9 @@ def _discover_openrouter_paid_models(api_key: str) -> list[AIModelSpec]:
         out_cost = _parse_openrouter_per_1m(pricing.get("completion"))
         if in_cost <= 0.0 and out_cost <= 0.0:
             continue
-        safe_id = validate_identifier(f"or/{mid.replace(':', '-')}"[:94], "OpenRouter-Paid-ID")
+        safe_id = _build_safe_discovered_id("or/", mid, "OpenRouter-Paid-ID")
+        if not safe_id:
+            continue
         spec = AIModelSpec(
             id=safe_id,
             name=f"OpenRouter: {display[:100]}",

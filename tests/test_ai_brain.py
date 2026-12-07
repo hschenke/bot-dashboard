@@ -2078,6 +2078,46 @@ def test_openrouter_discovery_handles_large_and_truncated_json_payloads(monkeypa
     assert found[0].model_id == "meta-llama/llama-4-scout:free"
 
 
+def test_openrouter_discovery_sanitizes_special_chars_and_skips_invalid_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from ai_brain.discovery import _discover_openrouter_free_models
+
+    payload = json.dumps(
+        {
+            "data": [
+                {
+                    "id": "~recursive/flint-latest:free",
+                    "name": "Flint Latest",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                },
+                {
+                    "id": "..",
+                    "name": "Broken",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                },
+                {
+                    "id": "meta-llama/llama-3.3-70b-instruct:free",
+                    "name": "Llama 3.3 70B",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                },
+            ]
+        }
+    ).encode("utf-8")
+
+    monkeypatch.setattr(
+        "ai_brain.discovery.safe_http_request",
+        lambda *_a, **_kw: (200, "https://openrouter.ai/api/v1/models", "application/json", payload),
+    )
+
+    found = _discover_openrouter_free_models("sk-or-test-key")
+    by_id = {m.id: m for m in found}
+    assert "or/recursive/flint-latest-free" in by_id
+    assert by_id["or/recursive/flint-latest-free"].model_id == "~recursive/flint-latest:free"
+    assert "or/meta-llama/llama-3.3-70b-instruct-free" in by_id
+    assert len(found) == 2
+
+
 def test_dynamic_vault_hides_unconfigured_tool_keys_when_tool_removed(tmp_path: Path) -> None:
     brain = AIWebsearchBrain.for_dashboard(
         create_brain_repository(sqlite_path=tmp_path / "vault_dyn.db"), BrainSecrets()
