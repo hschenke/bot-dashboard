@@ -11,6 +11,7 @@ from src.domain.enums import AuthRole
 from src.domain.models import AppFleetSnapshot
 from src.storage.repository import SqlDashboardRepository, create_dashboard_repository
 from src.ui.auth_view import enforce_authentication
+from src.ui.branding import get_page_icon, render_sidebar_brand
 from src.ui.fleet_cache import (
     build_fleet_cache_key,
     get_cached_fleet_by_key,
@@ -128,7 +129,7 @@ def run_streamlit_app() -> None:
     """Initialisiert Seite, Authentifizierung, Navigation und die gewählte Dashboard-Ansicht."""
     st.set_page_config(
         page_title="Holli Dashboard",
-        page_icon="🎛️",
+        page_icon=get_page_icon(),
         layout="wide",
     )
     inject_global_styles()
@@ -147,8 +148,7 @@ def run_streamlit_app() -> None:
         _sync_page_query_params(selected_page)
 
         with st.sidebar:
-            st.title("🎛️ Holli Dashboard")
-            st.caption(f"v{__version__} • Control Center")
+            render_sidebar_brand(__version__)
 
             for page_key, page_icon, page_label in _NAV_PAGES:
                 is_active = selected_page == page_key
