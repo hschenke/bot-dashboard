@@ -590,7 +590,7 @@ def _resolve_retry_model_ids(
             if excluded_reasons.get(mid, "legacy") in {"quota_limited", "legacy"}
         )
     if include_paid:
-        # Bei Paid-Opt-In vormals fehlgeschlagene Paid-Only-Modelle (nicht manuell gelöschte) erneut zulassen
+        # Bei Paid-Opt-In vormals fehlgeschlagene Paid-Only-Modelle (nicht manuell gelöschte oder dauerhaft abgeschaltete/"retired") erneut zulassen
         retry.update(
             mid
             for mid in excluded_models

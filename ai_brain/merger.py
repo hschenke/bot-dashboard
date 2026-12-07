@@ -21,7 +21,7 @@ from ai_brain.llm_runner import (
     reset_usage_accumulator,
 )
 from ai_brain.models import AIModelSpec, BrainCitation
-from ai_brain.thinking import build_inference_generation_config
+from ai_brain.thinking import build_inference_generation_config, build_probe_generation_config
 
 logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -224,6 +224,7 @@ def merge_text_outcomes(
     timeout_seconds: float = 40.0,
     preserve_citations: bool = False,
     prior_warnings: Sequence[str] = (),
+    probe_mode: bool = False,
     on_action: Callable[[str], None] | None = None,
 ) -> MergedTextResult:
     """Führt zwischengespeicherte Slot-Ergebnisse per Smart-Merge oder verlustfreiem Fallback zusammen."""
@@ -296,7 +297,11 @@ def merge_text_outcomes(
         "Du bist ein präziser Redakteur. Synthetisiere aus zwei Entwürfen die beste, faktisch sauberste Antwort."
     )
     for model, use_paid in merge_candidates:
-        gen_cfg = build_inference_generation_config(model, tier, allow_paid=use_paid, merge=True)
+        gen_cfg = (
+            build_probe_generation_config(model)
+            if probe_mode
+            else build_inference_generation_config(model, tier, allow_paid=use_paid, merge=True)
+        )
         thinking = str((gen_cfg or {}).get("thinking_level") or "")
         if on_action:
             on_action(f"🔀 Merge via {model.name}...")
@@ -348,6 +353,7 @@ def merge_structured_outcomes(
     system_instruction: str = "",
     timeout_seconds: float = 40.0,
     prior_warnings: Sequence[str] = (),
+    probe_mode: bool = False,
 ) -> MergedStructuredResult[ModelT]:
     """Führt zwei strukturierte Pydantic-Ergebnisse über das Schema zusammen (mit verlustfreiem Fallback)."""
     warnings = list(prior_warnings)
@@ -391,8 +397,12 @@ def merge_structured_outcomes(
     for model, use_paid in merge_candidates:
         if not model.supports_structured_output:
             continue
-        gen_cfg = build_inference_generation_config(
-            model, tier, allow_paid=use_paid, structured=True, merge=True
+        gen_cfg = (
+            build_probe_generation_config(model)
+            if probe_mode
+            else build_inference_generation_config(
+                model, tier, allow_paid=use_paid, structured=True, merge=True
+            )
         )
         thinking = str((gen_cfg or {}).get("thinking_level") or "")
         try:

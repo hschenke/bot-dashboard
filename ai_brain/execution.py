@@ -51,7 +51,7 @@ from ai_brain.quotas import (
     select_grounding_model,
 )
 from ai_brain.storage import BrainRepository
-from ai_brain.thinking import build_inference_generation_config
+from ai_brain.thinking import build_inference_generation_config, build_probe_generation_config
 from ai_brain.tools.registry import (
     execute_extractor_tool,
     execute_search_tool,
@@ -784,13 +784,18 @@ def _execute_text_slot_chain(
     system_instruction: str,
     timeout_seconds: float,
     tools_fn: Callable[[AIModelSpec], list[dict[str, Any]] | None] | None = None,
+    probe_mode: bool = False,
     on_action: Callable[[str], None] | None = None,
 ) -> SlotOutcome:
     warnings: list[str] = []
     for model in candidates:
         if model.is_deep_agent and tier != BrainTier.DEEP:
             continue
-        gen_cfg = build_inference_generation_config(model, tier, allow_paid=use_paid)
+        gen_cfg = (
+            build_probe_generation_config(model)
+            if probe_mode
+            else build_inference_generation_config(model, tier, allow_paid=use_paid)
+        )
         thinking = str((gen_cfg or {}).get("thinking_level") or "")
         synth_tools = tools_fn(model) if tools_fn is not None else None
         if on_action:
@@ -870,12 +875,17 @@ def _execute_structured_slot_chain(
     tier: BrainTier,
     system_instruction: str,
     timeout_seconds: float,
+    probe_mode: bool = False,
 ) -> SlotOutcome:
     warnings: list[str] = []
     for model in candidates:
         if not model.supports_structured_output:
             continue
-        gen_cfg = build_inference_generation_config(model, tier, allow_paid=use_paid, structured=True)
+        gen_cfg = (
+            build_probe_generation_config(model)
+            if probe_mode
+            else build_inference_generation_config(model, tier, allow_paid=use_paid, structured=True)
+        )
         thinking = str((gen_cfg or {}).get("thinking_level") or "")
         t_start = time.monotonic()
         try:
@@ -916,6 +926,7 @@ def execute_tiered_text(
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
+    probe_mode: bool = False,
     on_action: Callable[[str], None] | None = None,
 ) -> BrainGenerationResult:
     t0 = time.monotonic()
@@ -938,6 +949,7 @@ def execute_tiered_text(
         tier=tier,
         system_instruction=system_instruction,
         timeout_seconds=timeout_s,
+        probe_mode=probe_mode,
         on_action=on_action,
     )
     s2_fn = (
@@ -951,6 +963,7 @@ def execute_tiered_text(
             tier=tier,
             system_instruction=system_instruction,
             timeout_seconds=timeout_s,
+            probe_mode=probe_mode,
             on_action=on_action,
         )
     ) if slot2_cands else None
@@ -966,6 +979,7 @@ def execute_tiered_text(
         system_instruction=system_instruction,
         timeout_seconds=timeout_s,
         prior_warnings=prior_warnings,
+        probe_mode=probe_mode,
         on_action=on_action,
     )
     snap = peek_usage_snapshot()
@@ -999,6 +1013,7 @@ def execute_tiered_structured_with_details(
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
+    probe_mode: bool = False,
 ) -> BrainStructuredResult[ModelT]:
     t0 = time.monotonic()
     eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
@@ -1021,6 +1036,7 @@ def execute_tiered_structured_with_details(
         tier=tier,
         system_instruction=system_instruction,
         timeout_seconds=timeout_s,
+        probe_mode=probe_mode,
     )
     s2_fn = (
         lambda: _execute_structured_slot_chain(  # noqa: E731
@@ -1034,6 +1050,7 @@ def execute_tiered_structured_with_details(
             tier=tier,
             system_instruction=system_instruction,
             timeout_seconds=timeout_s,
+            probe_mode=probe_mode,
         )
     ) if slot2_cands else None
 
@@ -1049,6 +1066,7 @@ def execute_tiered_structured_with_details(
         system_instruction=system_instruction,
         timeout_seconds=timeout_s,
         prior_warnings=prior_warnings,
+        probe_mode=probe_mode,
     )
     snap = peek_usage_snapshot()
     return BrainStructuredResult(
@@ -1223,13 +1241,18 @@ def execute_tiered_ask(
     use_maps: bool | None = None,
     latitude: float | None = None,
     longitude: float | None = None,
+    probe_mode: bool = False,
     on_action: Callable[[str], None] | None = None,
 ) -> BrainGenerationResult:
     """Vollständige Brain-Anfrage: 1x Suche & Scraping -> parallele Dual-Synthese -> Smart-Merge."""
     t0 = time.monotonic()
     eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
     seq = repo.get_sequence(tier)
-    max_hits = (16 if eff_paid else 12) if tier == BrainTier.DEEP else ((10 if eff_paid else 8) if tier == BrainTier.STANDARD else 5)
+    max_hits = (
+        3
+        if probe_mode
+        else ((16 if eff_paid else 12) if tier == BrainTier.DEEP else ((10 if eff_paid else 8) if tier == BrainTier.STANDARD else 5))
+    )
     search_res = execute_tiered_search(
         repo,
         secrets,
@@ -1248,7 +1271,7 @@ def execute_tiered_ask(
     combined_citations = list(search_res.citations)
     tools_executed = list(search_res.tools_executed)
 
-    if eff_paid and tier == BrainTier.DEEP and seq.max_followup_rounds >= 1 and combined_citations:
+    if not probe_mode and eff_paid and tier == BrainTier.DEEP and seq.max_followup_rounds >= 1 and combined_citations:
         extra_cites, extra_tools = _run_paid_followup_research(
             repo,
             secrets,
@@ -1268,12 +1291,16 @@ def execute_tiered_ask(
 
     pages: list[BrainFetchedPage] = []
     if seq.enable_page_scraping and seq.max_pages_to_scrape > 0 and combined_citations:
-        target_pages = seq.max_pages_to_scrape + (1 if eff_paid and tier in {BrainTier.STANDARD, BrainTier.DEEP} else 0)
+        target_pages = (
+            1
+            if probe_mode
+            else (seq.max_pages_to_scrape + (1 if eff_paid and tier in {BrainTier.STANDARD, BrainTier.DEEP} else 0))
+        )
         urls_to_fetch = [c.url for c in combined_citations[: min(8, target_pages)]]
         pages = _fetch_pages_parallel(repo, secrets, urls_to_fetch, allow_paid=False, on_action=on_action)
 
-    max_cite_lines = 16 if (eff_paid and tier == BrainTier.DEEP) else 12
-    page_char_budget = 4500 if (eff_paid and tier == BrainTier.DEEP) else (3200 if eff_paid else 2200)
+    max_cite_lines = 3 if probe_mode else (16 if (eff_paid and tier == BrainTier.DEEP) else 12)
+    page_char_budget = 600 if probe_mode else (4500 if (eff_paid and tier == BrainTier.DEEP) else (3200 if eff_paid else 2200))
     sources_block = "\n".join(
         f"{i}. [{c.title}]({c.url}) ({c.source_tool}): {c.snippet}"
         for i, c in enumerate(combined_citations[:max_cite_lines], start=1)
@@ -1296,6 +1323,8 @@ def execute_tiered_ask(
 
     def _tools_for_slot(use_paid_slot: bool) -> Callable[[AIModelSpec], list[dict[str, Any]] | None]:
         def _resolve(model: AIModelSpec) -> list[dict[str, Any]] | None:
+            if probe_mode:
+                return None
             if _should_attach_synthesis_grounding(
                 repo, model, tier, allow_paid=use_paid_slot, citations=combined_citations, usage_state=usage_state
             ):
@@ -1331,6 +1360,7 @@ def execute_tiered_ask(
         system_instruction=sys_msg,
         timeout_seconds=timeout_s,
         tools_fn=_tools_for_slot(slot1_paid),
+        probe_mode=probe_mode,
         on_action=on_action,
     )
     s2_fn = (
@@ -1345,6 +1375,7 @@ def execute_tiered_ask(
             system_instruction=sys_msg,
             timeout_seconds=timeout_s,
             tools_fn=_tools_for_slot(slot2_paid),
+            probe_mode=probe_mode,
             on_action=on_action,
         )
     ) if slot2_cands else None
@@ -1378,6 +1409,7 @@ def execute_tiered_ask(
         timeout_seconds=timeout_s,
         preserve_citations=True,
         prior_warnings=all_warnings,
+        probe_mode=probe_mode,
         on_action=on_action,
     )
     if ((out1 and out1.used_grounding) or (out2 and out2.used_grounding)) and "gemini_google_search" not in tools_executed:

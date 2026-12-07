@@ -186,7 +186,7 @@ def _check_generate_text(
         )
     t0 = time.monotonic()
     try:
-        res = brain.generate_text(_BASIC_TEXT_PROMPT, tier=tier, free_only=not include_paid)
+        res = brain.generate_text(_BASIC_TEXT_PROMPT, tier=tier, free_only=not include_paid, probe_mode=True)
         lat = res.latency_ms or int((time.monotonic() - t0) * 1000)
         cost = res.estimated_cost_usd if include_paid else 0.0
         ok = bool(res.text.strip()) and bool(res.model_used) and (include_paid or res.estimated_cost_usd == 0.0)
@@ -240,6 +240,7 @@ def _check_generate_structured(
             _BasicProbeSchema,
             tier=tier,
             free_only=not include_paid,
+            probe_mode=True,
         )
         lat = res.latency_ms or int((time.monotonic() - t0) * 1000)
         ok = isinstance(res.parsed, _BasicProbeSchema) and bool(res.parsed.status.strip()) and bool(res.model_used)
@@ -280,10 +281,11 @@ def _check_ask(
     t0 = time.monotonic()
     try:
         res = brain.ask(
-            f"Fasse in 1 Satz zusammen: {test_query}",
+            f"Nenne in max. 10 Wörtern das Hauptthema zu: {test_query}",
             tier=BrainTier.STANDARD,
             free_only=not include_paid,
             use_maps=False,
+            probe_mode=True,
         )
         lat = res.latency_ms or int((time.monotonic() - t0) * 1000)
         cost = res.estimated_cost_usd if include_paid else 0.0

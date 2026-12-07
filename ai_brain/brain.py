@@ -549,11 +549,12 @@ class AIWebsearchBrain:
     ) -> tuple[list[tuple[str, ProbeStatus]], list[tuple[str, ProbeStatus]]]:
         """Entfernt fehlertolerant nur dauerhaft defekte/abgeschaltete Einträge & HTTP-202-Blocker (schont Builtins & 429/5xx)."""
         bad = set(statuses)
-        removed_models = [
-            (m.id, m.last_status)
+        removed_model_records = [
+            (m.id, m.last_status, m.last_error)
             for m in self._repo.list_models()
             if _should_clean_model(m, bad, fault_tolerant=fault_tolerant) and self._repo.delete_model(m.id)
         ]
+        removed_models = [(mid, st) for mid, st, _ in removed_model_records]
         removed_tools = [
             (t.id, t.last_status)
             for t in self._repo.list_tools()
@@ -563,8 +564,12 @@ class AIWebsearchBrain:
             rem_m_ids = [mid for mid, _ in removed_models]
             rem_t_ids = [tid for tid, _ in removed_tools]
             model_reasons = {
-                mid: ("quota_limited" if st == ProbeStatus.QUOTA_LIMITED else "error")
-                for mid, st in removed_models
+                mid: (
+                    "quota_limited"
+                    if st == ProbeStatus.QUOTA_LIMITED
+                    else ("retired" if _is_permanent_retired_error(err) else "error")
+                )
+                for mid, st, err in removed_model_records
             }
             tool_reasons = {
                 tid: ("quota_limited" if st == ProbeStatus.QUOTA_LIMITED else "error")
@@ -1500,6 +1505,7 @@ class AIWebsearchBrain:
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
+        probe_mode: bool = False,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainGenerationResult:
         started = time.monotonic()
@@ -1516,6 +1522,7 @@ class AIWebsearchBrain:
                 tier=tier_enum,
                 system_instruction=system_instruction,
                 paid_allowed=eff_paid,
+                probe_mode=probe_mode,
                 on_action=on_action,
             )
         except Exception as exc:
@@ -1627,6 +1634,7 @@ class AIWebsearchBrain:
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
+        probe_mode: bool = False,
     ) -> BrainStructuredResult[ModelT]:
         """Erzeugt strukturiertes Pydantic-JSON inkl. direkter Token-, Thinking- & Kosten-Telemetrie."""
         started = time.monotonic()
@@ -1645,6 +1653,7 @@ class AIWebsearchBrain:
                 tier=tier_enum,
                 system_instruction=system_instruction,
                 paid_allowed=eff_paid,
+                probe_mode=probe_mode,
             )
         except Exception as exc:
             snap = pop_usage_snapshot()
@@ -2107,6 +2116,7 @@ class AIWebsearchBrain:
         use_maps: bool | None = None,
         latitude: float | None = None,
         longitude: float | None = None,
+        probe_mode: bool = False,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainGenerationResult:
         started = time.monotonic()
@@ -2127,6 +2137,7 @@ class AIWebsearchBrain:
                 use_maps=eff_maps,
                 latitude=latitude,
                 longitude=longitude,
+                probe_mode=probe_mode,
                 on_action=on_action,
             )
         except Exception as exc:

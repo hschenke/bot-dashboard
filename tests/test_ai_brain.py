@@ -5151,3 +5151,134 @@ def test_v036_paid_usage_daily_rollups_backfill_and_budget_protection(
     paid_bf = [r for r in rows_after_backfill if r.budget_kind == "paid" and r.caller_app == "Alert-Bot"]
     assert paid_bf and abs(paid_bf[0].estimated_cost_usd - 0.042) < 1e-6
     reopened.close()
+
+
+def test_retired_model_marked_retired_and_skipped_on_paid_retry(tmp_path: Path) -> None:
+    from ai_brain.discovery import _resolve_retry_model_ids
+
+    brain = AIWebsearchBrain.for_dashboard(
+        create_brain_repository(sqlite_path=tmp_path / "retired_prune.db"), BrainSecrets()
+    )
+    argon = brain.get_model("gemini-4-argon")
+    assert argon is not None
+    brain.repository.upsert_model(
+        argon.model_copy(
+            update={
+                "last_status": ProbeStatus.ERROR,
+                "paid_status": ProbeStatus.ERROR,
+                "last_error": "404 NOT_FOUND: model retired",
+            }
+        )
+    )
+    # Simuliere ein zweites Paid-Modell mit temporärem/normalem Fehler (nicht retired)
+    neon = brain.get_model("gemini-4-neon")
+    assert neon is not None
+    brain.repository.upsert_model(
+        neon.model_copy(
+            update={
+                "last_status": ProbeStatus.ERROR,
+                "paid_status": ProbeStatus.ERROR,
+                "last_error": "unexpected schema validation error",
+            }
+        )
+    )
+
+    removed_models, _ = brain.cleanup_unhealthy_items_with_status()
+    removed_ids = {mid for mid, _ in removed_models}
+    assert "gemini-4-argon" in removed_ids
+    assert brain.get_model("gemini-4-argon") is None
+
+    excluded_m_reasons, _ = brain.repository.list_excluded_reasons()
+    assert excluded_m_reasons.get("gemini-4-argon") == "retired"
+
+    excluded_models, _ = brain.repository.list_excluded_ids()
+    retry_ids = _resolve_retry_model_ids(
+        excluded_models,
+        excluded_m_reasons,
+        quota_recovered=True,
+        include_paid=True,
+    )
+    assert "gemini-4-argon" not in retry_ids
+    if "gemini-4-neon" in excluded_models:
+        assert excluded_m_reasons.get("gemini-4-neon") == "error"
+        assert "gemini-4-neon" in retry_ids
+    brain.close()
+
+
+def test_basic_check_hybrid_uses_low_cost_probe_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain.models import BrainCitation, BrainFetchedPage
+
+    llm_calls: list[dict[str, Any]] = []
+    scraped_urls: list[str] = []
+
+    class _ProbeModeClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+            self.models = SimpleNamespace(list=lambda: [])
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            llm_calls.append({"api_key": self.api_key, **kwargs})
+            text = '{"status": "ok", "ok": true}' if kwargs.get("response_format") else "OK"
+            return SimpleNamespace(
+                status="completed",
+                output_text=text,
+                steps=[],
+                usage=SimpleNamespace(
+                    total_input_tokens=400,
+                    total_output_tokens=20,
+                    total_thought_tokens=10,
+                ),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _ProbeModeClient)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_search_tool",
+        lambda tool, query, **_kw: [
+            BrainCitation(
+                title=f"Hit {i} ({tool.id})",
+                url=f"https://example.org/hit-{tool.id}-{i}",
+                snippet=f"Fakten zu {query}",
+                source_tool=tool.id,
+            )
+            for i in range(4)
+        ],
+    )
+
+    def _fake_extract(tool: Any, url: str, **_kw: object) -> BrainFetchedPage:
+        scraped_urls.append(url)
+        return BrainFetchedPage(
+            url=url,
+            title="Beispielseite",
+            text_content="Kompakter Inhalt " * 100,
+            extractor_used=tool.id,
+            latency_ms=25,
+        )
+
+    monkeypatch.setattr("ai_brain.execution.execute_extractor_tool", _fake_extract)
+
+    secrets = BrainSecrets(
+        gemini_free_api_key="AIzaSyBasicFreeKey",
+        gemini_paid_api_key="AIzaSyBasicPaidKey",
+    )
+    brain = AIWebsearchBrain.for_dashboard(
+        create_brain_repository(sqlite_path=tmp_path / "basic_probe_mode.db"), secrets
+    )
+    report = brain.run_basic_check(include_paid=True)
+    assert report.passed_count == 7
+    assert report.failed_count == 0
+    assert llm_calls
+
+    for call in llm_calls:
+        gen_cfg = call.get("generation_config") or {}
+        level = str(gen_cfg.get("thinking_level") or "")
+        assert level in {"", "minimal", "low"}
+        if "max_output_tokens" in gen_cfg:
+            assert int(gen_cfg["max_output_tokens"]) <= 1024
+        assert not call.get("tools")
+
+    ask_scrapes = [u for u in scraped_urls if "example.org/hit-" in u]
+    assert len(ask_scrapes) <= 1
+    brain.close()
