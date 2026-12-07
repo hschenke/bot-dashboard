@@ -124,6 +124,7 @@ def build_access_log_entry(
     status: str,
     tier: str = "",
     allow_paid: bool = False,
+    budget_mode: str = "",
     latency_ms: int = 0,
     model_used: str = "",
     tools_used: list[str] | tuple[str, ...] = (),
@@ -136,7 +137,11 @@ def build_access_log_entry(
     """Erstellt einen normalisierten, unveränderlichen Zugriffs-Log-Eintrag inkl. Token- & Kostenverbrauch."""
     now_iso = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     clean_tools = [str(t).strip() for t in tools_used if str(t).strip()][:8]
-    safe_cost = round(max(0.0, float(estimated_cost_usd)), 6) if allow_paid else 0.0
+    clean_mode = (budget_mode or "").strip().lower()
+    if clean_mode not in {"free", "hybrid", "paid"}:
+        clean_mode = "paid" if allow_paid else "free"
+    has_paid_spend = clean_mode in {"paid", "hybrid"} or allow_paid
+    safe_cost = round(max(0.0, float(estimated_cost_usd)), 6) if has_paid_spend else 0.0
     return BrainAccessLogEntry(
         id=f"{time.time_ns()}_{next(_LOG_ID_SEQ):06d}_{uuid.uuid4().hex[:6]}",
         created_at=now_iso,
@@ -144,7 +149,7 @@ def build_access_log_entry(
         environment=environment[:48] or "Local / CLI",
         action=action[:32] or "unknown",
         tier=tier[:16],
-        budget_mode="paid" if allow_paid else "free",
+        budget_mode=clean_mode,
         status="Success" if status == "Success" else "Failed",
         latency_ms=max(0, int(latency_ms)),
         model_used=model_used[:80],

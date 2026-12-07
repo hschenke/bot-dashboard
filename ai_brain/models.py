@@ -8,7 +8,7 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus, ToolCategory
+from ai_brain.enums import BrainTier, MediaKind, ModelProvider, ProbeStatus, ToolCategory
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
@@ -181,6 +181,54 @@ class BrainSecrets:
         free_key = self.resolve_model_key(model, allow_paid=False)
         return bool(paid_key != free_key)
 
+    def list_configured_paid_key_envs(self) -> list[str]:
+        """Liefert alle konfigurierten expliziten `*_PAID_API_KEY`-Umgebungsvariablen."""
+        known_paid = (
+            "GEMINI_PAID_API_KEY",
+            "GROQ_PAID_API_KEY",
+            "OPENROUTER_PAID_API_KEY",
+            "CEREBRAS_PAID_API_KEY",
+            "MISTRAL_PAID_API_KEY",
+        )
+        candidates: list[str] = list(known_paid)
+        for env in (*self.extra_keys.keys(), *os.environ.keys()):
+            clean = str(env or "").strip().upper()
+            if clean.endswith("_PAID_API_KEY") and clean not in candidates:
+                candidates.append(clean)
+        return [env for env in candidates if self.has_key(env)]
+
+    def has_any_paid_key(self) -> bool:
+        """Prüft, ob mindestens ein expliziter `*_PAID_API_KEY` konfiguriert ist."""
+        return bool(self.list_configured_paid_key_envs())
+
+    def resolve_paid_only_key_with_env(self, model: AIModelSpec) -> tuple[str, str]:
+        """Löst ausschließlich einen expliziten `*_PAID_API_KEY` für ein Modell auf (niemals Free/Legacy)."""
+        if not model.requires_api_key:
+            return "", ""
+        explicit_envs: list[str] = []
+        paid_env = (model.paid_api_key_env or "").strip().upper()
+        if paid_env.endswith("_PAID_API_KEY"):
+            explicit_envs.append(paid_env)
+        base_env = (model.api_key_env or "").strip().upper()
+        if base_env.endswith("_PAID_API_KEY") and base_env not in explicit_envs:
+            explicit_envs.append(base_env)
+        _, derived_paid = derive_tier_key_envs(model.api_key_env, model.paid_api_key_env)
+        for env in derived_paid:
+            if env.endswith("_PAID_API_KEY") and env not in explicit_envs:
+                explicit_envs.append(env)
+        for env in explicit_envs:
+            val = self.resolve_key(env)
+            if val:
+                return val, env
+        return "", (explicit_envs[0] if explicit_envs else (paid_env or base_env))
+
+    def has_paid_only_key(self, model: AIModelSpec) -> bool:
+        """Prüft, ob für ein Modell ein expliziter `*_PAID_API_KEY` vorliegt."""
+        if not model.requires_api_key:
+            return True
+        val, _ = self.resolve_paid_only_key_with_env(model)
+        return bool(val)
+
     def resolve_tool_key(self, tool: ToolSpec, *, allow_paid: bool = False) -> str:
         """Löst den API-Key eines Tools auf (inkl. Gemini Free-/Paid-Tier-Trennung)."""
         if not tool.requires_api_key:
@@ -335,6 +383,11 @@ class TierSequenceConfig(BaseModel):
     paid_search_tool_sequence: list[str] = Field(default_factory=list)
     paid_extractor_tool_sequence: list[str] = Field(default_factory=list)
     paid_model_sequence: list[str] = Field(default_factory=list)
+    slot1_model_sequence: list[str] = Field(default_factory=list)
+    slot2_model_sequence: list[str] = Field(default_factory=list)
+    merge_model_sequence: list[str] = Field(default_factory=list)
+    slot1_uses_paid: bool = False
+    slot2_uses_paid: bool = True
     max_search_tools: int = Field(default=3, ge=1, le=25)
     enable_page_scraping: bool = False
     max_pages_to_scrape: int = Field(default=0, ge=0, le=10)
@@ -459,6 +512,9 @@ class BrainGenerationResult(BaseModel):
     text: str
     tier: BrainTier
     model_used: str
+    models_used: list[str] = Field(default_factory=list)
+    merge_strategy: str = Field(default="single")
+    slot_results_count: int = Field(default=1, ge=0)
     citations: list[BrainCitation] = Field(default_factory=list)
     tools_executed: list[str] = Field(default_factory=list)
     pages_fetched: int = 0
@@ -480,6 +536,9 @@ class BrainStructuredResult(BaseModel, Generic[ModelT]):
 
     parsed: ModelT
     model_used: str
+    models_used: list[str] = Field(default_factory=list)
+    merge_strategy: str = Field(default="single")
+    slot_results_count: int = Field(default=1, ge=0)
     tier: BrainTier
     budget_mode: str = "free"
     thinking_level: str = ""
@@ -491,8 +550,64 @@ class BrainStructuredResult(BaseModel, Generic[ModelT]):
     warnings: list[str] = Field(default_factory=list)
 
 
-class BrainVideoResult(BrainStructuredResult[ModelT], Generic[ModelT]):
+class BrainMediaResult(BrainStructuredResult[ModelT], Generic[ModelT]):
+    """Strukturiertes Ergebnis einer multimodalen Medienanalyse (Video/Audio/Image) inkl. Telemetrie."""
+
+    media_kind: MediaKind = MediaKind.VIDEO
+
+
+class BrainVideoResult(BrainMediaResult[ModelT], Generic[ModelT]):
     """Strukturiertes Ergebnis einer multimodalen Videoanalyse inkl. direkter Telemetrie."""
+
+
+class PaidBudgetPolicy(BaseModel):
+    """Globale Paid-Steuerung und monatliches USD-Budgetlimit für das AI-Brain."""
+
+    model_config = ConfigDict(frozen=True)
+
+    paid_enabled: bool = True
+    monthly_limit_usd: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    warning_threshold_pct: int = Field(default=80, ge=10, le=100)
+    updated_at: str = ""
+
+
+class PaidUsageRow(BaseModel):
+    """Tagesbasierter Verbrauchs-Rollup nach App, Provider, Modell, Modus & Aktion."""
+
+    model_config = ConfigDict(frozen=True)
+
+    usage_date: str
+    caller_app: str
+    provider: str
+    model_id: str
+    tier: str = ""
+    action: str = ""
+    budget_kind: str = "paid"
+    call_count: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+
+class PaidUsageSummary(BaseModel):
+    """Konsolidierte Paid-Verbrauchsübersicht für das Bot-Dashboard."""
+
+    model_config = ConfigDict(frozen=True)
+
+    today_usd: float = 0.0
+    current_month_usd: float = 0.0
+    last_30d_usd: float = 0.0
+    total_usd: float = 0.0
+    total_paid_calls: int = 0
+    total_paid_input_tokens: int = 0
+    total_paid_output_tokens: int = 0
+    total_paid_thought_tokens: int = 0
+    budget_policy: PaidBudgetPolicy = Field(default_factory=PaidBudgetPolicy)
+    paid_keys_configured: list[str] = Field(default_factory=list)
+    is_paid_active: bool = False
+    paid_block_reason: str = ""
+    rows: list[PaidUsageRow] = Field(default_factory=list)
 
 
 class BrainConfigSnapshot(BaseModel):

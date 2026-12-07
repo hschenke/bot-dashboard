@@ -10,7 +10,14 @@ from ai_brain.connection import (
     is_brain_configured,
 )
 from ai_brain.discovery import DiscoverySummary, is_preview_or_experimental_model
-from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus, ToolCategory
+from ai_brain.enums import (
+    BrainTier,
+    MediaKind,
+    MediaModalityTask,
+    ModelProvider,
+    ProbeStatus,
+    ToolCategory,
+)
 from ai_brain.exceptions import (
     BrainAuthError,
     BrainError,
@@ -18,6 +25,16 @@ from ai_brain.exceptions import (
     BrainSSRFError,
     BrainStorageError,
     BrainValidationError,
+)
+from ai_brain.media import (
+    MEDIA_GENERATION_MODEL_HINTS,
+    BrainMediaGenerationResult,
+    MediaGenerationRequest,
+    MediaInput,
+    get_media_generator,
+    list_supported_generation_kinds,
+    preview_media_sequences,
+    register_media_generator,
 )
 from ai_brain.models import (
     AIModelSpec,
@@ -31,10 +48,14 @@ from ai_brain.models import (
     BrainConfigSnapshot,
     BrainFetchedPage,
     BrainGenerationResult,
+    BrainMediaResult,
     BrainSearchResult,
     BrainSecrets,
     BrainStructuredResult,
     BrainVideoResult,
+    PaidBudgetPolicy,
+    PaidUsageRow,
+    PaidUsageSummary,
     SecretStatusEntry,
     TierSequenceConfig,
     ToolSpec,
@@ -42,9 +63,13 @@ from ai_brain.models import (
     derive_tier_key_envs,
 )
 from ai_brain.pricing import (
+    DEEP_CHEAP_PAID_MIN_CAPABILITY,
     TYPICAL_QUERY_INPUT_TOKENS,
     TYPICAL_QUERY_OUTPUT_TOKENS,
     compute_cost_score,
+    compute_deep_best_paid_score,
+    compute_deep_cheap_paid_score,
+    compute_fast_paid_score,
     compute_latency_adjustment,
     compute_model_power_score,
     compute_paid_power_score,
@@ -54,6 +79,7 @@ from ai_brain.pricing import (
     estimate_blended_cost_per_1m,
     estimate_cost_per_query_cents,
     estimate_cost_per_query_usd,
+    estimate_dual_query_cost_usd,
     estimate_model_capability,
     format_cost_per_query,
     format_model_budget_label,
@@ -71,6 +97,7 @@ from ai_brain.storage import (
     ACCESS_LOG_RETENTION_DAYS,
     BrainDashboardState,
     BrainRepository,
+    compute_paid_spend_totals,
     create_brain_repository,
 )
 from ai_brain.thinking import (
@@ -82,7 +109,7 @@ from ai_brain.thinking import (
 from ai_brain.unblock import UnblockSummary
 from ai_brain.video import VIDEO_QUOTA_COOLDOWN_SECONDS, preview_video_sequences
 
-__version__ = "0.35.0"
+__version__ = "0.36.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -105,6 +132,8 @@ __all__ = [
     "BrainError",
     "BrainFetchedPage",
     "BrainGenerationResult",
+    "BrainMediaGenerationResult",
+    "BrainMediaResult",
     "BrainProviderError",
     "BrainRepository",
     "BrainSSRFError",
@@ -116,11 +145,20 @@ __all__ = [
     "BrainValidationError",
     "BrainVideoResult",
     "CONNECTION_KEY_ENV",
+    "DEEP_CHEAP_PAID_MIN_CAPABILITY",
     "DiscoverySummary",
     "FLEET_CLIENT_ID",
     "FleetAccessStatus",
     "AIWebsearchBrain",
+    "MEDIA_GENERATION_MODEL_HINTS",
+    "MediaGenerationRequest",
+    "MediaInput",
+    "MediaKind",
+    "MediaModalityTask",
     "ModelProvider",
+    "PaidBudgetPolicy",
+    "PaidUsageRow",
+    "PaidUsageSummary",
     "PipelineSummary",
     "ProbeStatus",
     "QuotaSnapshot",
@@ -136,9 +174,13 @@ __all__ = [
     "build_inference_generation_config",
     "build_probe_generation_config",
     "compute_cost_score",
+    "compute_deep_best_paid_score",
+    "compute_deep_cheap_paid_score",
+    "compute_fast_paid_score",
     "compute_latency_adjustment",
     "compute_model_power_score",
     "compute_paid_power_score",
+    "compute_paid_spend_totals",
     "compute_paid_value_score",
     "compute_value_score",
     "connect",
@@ -151,12 +193,14 @@ __all__ = [
     "estimate_blended_cost_per_1m",
     "estimate_cost_per_query_cents",
     "estimate_cost_per_query_usd",
+    "estimate_dual_query_cost_usd",
     "estimate_model_capability",
     "evaluate_model_quota",
     "evaluate_tool_quota",
     "format_cost_per_query",
     "format_model_budget_label",
     "format_quota_label",
+    "get_media_generator",
     "get_supported_thinking_levels",
     "infer_model_is_free",
     "is_brain_configured",
@@ -164,6 +208,9 @@ __all__ = [
     "is_geo_or_maps_query",
     "is_preview_or_experimental_model",
     "is_quota_limited_tool",
+    "list_supported_generation_kinds",
+    "preview_media_sequences",
     "preview_video_sequences",
+    "register_media_generator",
     "resolve_thinking_level",
 ]

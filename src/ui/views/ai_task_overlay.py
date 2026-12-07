@@ -229,7 +229,7 @@ def format_pipeline_feedback(summary: PipelineSummary) -> tuple[str, str]:
     if summary.basic_check is not None:
         bc = summary.basic_check
         exec_cnt = bc.passed_count + bc.failed_count
-        scope_txt = "Free+Paid" if bc.include_paid else "Free"
+        scope_txt = "Hybrid" if bc.include_paid else "Free"
         cost_txt = f" · ~${bc.total_cost_usd:.4f}" if (bc.include_paid and bc.total_cost_usd > 0.0) else ""
         skip_txt = f", {bc.skipped_count} übersprungen" if bc.skipped_count else ""
         lines.append(f"- **Basic Check ({scope_txt}): {bc.passed_count}/{exec_cnt} OK**{skip_txt}{cost_txt}")

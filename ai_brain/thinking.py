@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ai_brain.enums import BrainTier, ModelProvider
+from ai_brain.enums import BrainTier, MediaKind, ModelProvider
 from ai_brain.models import AIModelSpec
 
 # Verifizierte unterstützte thinking_level-Werte pro Gemini-Modellfamilie (Stand Nov/Dez 2026).
@@ -47,8 +47,10 @@ def resolve_thinking_level(
     allow_paid: bool = False,
     structured: bool = False,
     video: bool = False,
+    media_kind: MediaKind | None = None,
+    merge: bool = False,
 ) -> str | None:
-    """Bestimmt das optimale `thinking_level` je Modell, Tier und Free/Paid-Modus."""
+    """Bestimmt das optimale `thinking_level` je Modell, Tier, Merge-Pass und Medien-Modus."""
     if model.provider != ModelProvider.GOOGLE_GEMINI or model.is_deep_agent:
         return None
     supported = get_supported_thinking_levels(model.model_id)
@@ -56,8 +58,9 @@ def resolve_thinking_level(
         return None
     low_id = model.model_id.lower()
     is_carbon_or_argon = "carbon" in low_id or "argon" in low_id
+    is_media = bool(video or media_kind is not None)
 
-    if video and structured:
+    if merge or (is_media and structured):
         if tier == BrainTier.FAST:
             desired = "minimal"
         elif tier == BrainTier.STANDARD:
@@ -116,10 +119,18 @@ def build_inference_generation_config(
     allow_paid: bool = False,
     structured: bool = False,
     video: bool = False,
+    media_kind: MediaKind | None = None,
+    merge: bool = False,
 ) -> dict[str, Any] | None:
-    """Erstellt die optimale `generation_config` für produktive Text-/Ask-/Structured-Calls."""
+    """Erstellt die optimale `generation_config` für produktive Text-/Ask-/Merge-/Media-Calls."""
     level = resolve_thinking_level(
-        model, tier, allow_paid=allow_paid, structured=structured, video=video
+        model,
+        tier,
+        allow_paid=allow_paid,
+        structured=structured,
+        video=video,
+        media_kind=media_kind,
+        merge=merge,
     )
     return {"thinking_level": level} if level else None
 

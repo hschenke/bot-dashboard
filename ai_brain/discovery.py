@@ -443,23 +443,33 @@ def _probe_candidate_models(
     done = 0
 
     def _probe_one(m: AIModelSpec) -> tuple[AIModelSpec, Any]:
-        # Free-Modelle bleiben strikt auf Free-Key; Paid-Only nutzt Paid-Key nur wenn include_paid=True
-        use_paid = bool(include_paid and not m.is_free)
-        return bench.probe_model(m, usage_state=usage_state, include_paid=use_paid)
+        # Discover schützt vor unnötigen Paid-Probes; Paid-Only-Modelle werden im anschließenden Benchmark geprüft.
+        if not m.is_free:
+            return m, None
+        return bench.probe_model(m, usage_state=usage_state, include_paid=False)
 
     if parallel_items:
         with ThreadPoolExecutor(max_workers=4) as pool:
             for probed, entry in pool.map(_probe_one, parallel_items):
                 done += 1
+                if entry is None:
+                    results.append((probed, ProbeStatus.UNTESTED))
+                    continue
                 if on_progress:
                     on_progress(0.55 + 0.40 * (done / total), f"Prüfe neues Modell ({done}/{total}): `{probed.id}`...")
                 results.append((probed, entry.status))
     for spec in paced_items:
         done += 1
+        if not spec.is_free:
+            results.append((spec, ProbeStatus.UNTESTED))
+            continue
         if on_progress:
             on_progress(0.55 + 0.40 * (done / total), f"Prüfe neues Gemini-Modell ({done}/{total}): `{spec.id}`...")
         probed, entry = _probe_one(spec)
-        results.append((probed, entry.status))
+        if entry is None:
+            results.append((probed, ProbeStatus.UNTESTED))
+        else:
+            results.append((probed, entry.status))
     return results
 
 
@@ -477,7 +487,7 @@ def _recheck_unhealthy_existing(
         m
         for m in repo.list_models(enabled_only=True)
         if m.last_status in {ProbeStatus.QUOTA_LIMITED, ProbeStatus.ERROR}
-        and ((m.is_free and secrets.has_model_key(m, allow_paid=False)) or (include_paid and not m.is_free and secrets.has_model_key(m, allow_paid=True)))
+        and (m.is_free and secrets.has_model_key(m, allow_paid=False))
         and not is_preview_or_experimental_model(m.model_id, m.name)
     ]
     recovered: list[str] = []

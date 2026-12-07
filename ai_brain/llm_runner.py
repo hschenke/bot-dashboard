@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from google import genai
@@ -188,6 +189,47 @@ def reset_usage_accumulator() -> None:
     _USAGE_LOCAL.out_tokens = 0
     _USAGE_LOCAL.thought_tokens = 0
     _USAGE_LOCAL.cost_usd = 0.0
+    _USAGE_LOCAL.events = []
+
+
+@dataclass(frozen=True)
+class UsageEvent:
+    """Einzelner abgerechneter oder kostenfreier Modell-Aufruf für die Verbrauchs-Telemetrie."""
+
+    provider: str
+    model_id: str
+    is_paid: bool
+    input_tokens: int
+    output_tokens: int
+    thought_tokens: int
+    cost_usd: float
+
+
+@dataclass(frozen=True)
+class UsageSnapshot:
+    """Thread-lokaler Gesamtsnapshot inkl. Einzel-Events für parallele Worker-Merges."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    cost_usd: float = 0.0
+    events: tuple[UsageEvent, ...] = ()
+
+
+def infer_usage_provider(model: AIModelSpec) -> str:
+    """Leitet einen kompakten Provider-Namen für Verbrauchs-Rollups ab."""
+    if model.provider in {ModelProvider.GOOGLE_GEMINI, ModelProvider.GEMINI_DEEP_AGENT}:
+        return "gemini"
+    slug = f"{model.id} {model.base_url} {model.api_key_env} {model.paid_api_key_env}".lower()
+    if "openrouter" in slug or model.id.lower().startswith("or/"):
+        return "openrouter"
+    if "groq" in slug:
+        return "groq"
+    if "cerebras" in slug:
+        return "cerebras"
+    if "mistral" in slug:
+        return "mistral"
+    return "openai_compat"
 
 
 def record_llm_usage(
@@ -198,17 +240,33 @@ def record_llm_usage(
     allow_paid: bool,
     thought_tokens: int = 0,
 ) -> None:
-    """Akkumuliert Token-Verbrauch und geschätzte USD-Kosten für den aktuellen Thread."""
+    """Akkumuliert Token-Verbrauch, USD-Kosten und Einzel-Event für den aktuellen Thread."""
     in_t = max(0, int(input_tokens))
     out_t = max(0, int(output_tokens))
     thought_t = max(0, int(thought_tokens))
     _USAGE_LOCAL.in_tokens = int(getattr(_USAGE_LOCAL, "in_tokens", 0)) + in_t
     _USAGE_LOCAL.out_tokens = int(getattr(_USAGE_LOCAL, "out_tokens", 0)) + out_t
     _USAGE_LOCAL.thought_tokens = int(getattr(_USAGE_LOCAL, "thought_tokens", 0)) + thought_t
+    call_cost = 0.0
     if allow_paid:
         in_rate, out_rate = resolve_model_token_costs(model)
-        cost = (in_t * in_rate + out_t * out_rate) / 1_000_000.0
-        _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + max(0.0, cost)
+        call_cost = max(0.0, (in_t * in_rate + out_t * out_rate) / 1_000_000.0)
+        _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + call_cost
+    events = getattr(_USAGE_LOCAL, "events", None)
+    if not isinstance(events, list):
+        events = []
+        _USAGE_LOCAL.events = events
+    events.append(
+        UsageEvent(
+            provider=infer_usage_provider(model),
+            model_id=model.id,
+            is_paid=bool(allow_paid),
+            input_tokens=in_t,
+            output_tokens=out_t,
+            thought_tokens=thought_t,
+            cost_usd=round(call_cost, 6) if allow_paid else 0.0,
+        )
+    )
 
 
 def record_tool_usage_cost(cost_usd: float) -> None:
@@ -225,6 +283,39 @@ def merge_accumulated_usage(in_tokens: int, out_tokens: int, cost_usd: float) ->
         _USAGE_LOCAL.out_tokens = int(getattr(_USAGE_LOCAL, "out_tokens", 0)) + int(out_tokens)
     if cost_usd > 0.0:
         _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + float(cost_usd)
+
+
+def peek_usage_snapshot() -> UsageSnapshot:
+    """Liest den vollständigen Thread-Snapshot inkl. Einzel-Events ohne Zurücksetzen."""
+    raw_events = getattr(_USAGE_LOCAL, "events", None)
+    events = tuple(raw_events) if isinstance(raw_events, list) else ()
+    return UsageSnapshot(
+        input_tokens=int(getattr(_USAGE_LOCAL, "in_tokens", 0)),
+        output_tokens=int(getattr(_USAGE_LOCAL, "out_tokens", 0)),
+        thought_tokens=int(getattr(_USAGE_LOCAL, "thought_tokens", 0)),
+        cost_usd=round(float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)), 6),
+        events=events,
+    )
+
+
+def pop_usage_snapshot() -> UsageSnapshot:
+    """Liest und leert den vollständigen Thread-Snapshot inkl. Einzel-Events."""
+    snap = peek_usage_snapshot()
+    reset_usage_accumulator()
+    return snap
+
+
+def merge_usage_snapshot(snap: UsageSnapshot) -> None:
+    """Übernimmt einen Worker-Snapshot (Tokens, Kosten & Events) verlustfrei in den Aufrufer-Thread."""
+    merge_accumulated_usage(snap.input_tokens, snap.output_tokens, snap.cost_usd)
+    if snap.thought_tokens > 0:
+        _USAGE_LOCAL.thought_tokens = int(getattr(_USAGE_LOCAL, "thought_tokens", 0)) + int(snap.thought_tokens)
+    if snap.events:
+        events = getattr(_USAGE_LOCAL, "events", None)
+        if not isinstance(events, list):
+            events = []
+            _USAGE_LOCAL.events = events
+        events.extend(snap.events)
 
 
 def peek_accumulated_usage() -> tuple[int, int, float]:
@@ -362,11 +453,15 @@ class UnifiedLLMRunner:
         *,
         model: AIModelSpec | None = None,
         allow_paid: bool = False,
+        strict_paid_key: bool = False,
     ) -> genai.Client:
         if self._genai_client is not None:
             return self._genai_client
         if model is not None:
-            key, missing_env = self._secrets.resolve_model_key_with_env(model, allow_paid=allow_paid)
+            if allow_paid and strict_paid_key:
+                key, missing_env = self._secrets.resolve_paid_only_key_with_env(model)
+            else:
+                key, missing_env = self._secrets.resolve_model_key_with_env(model, allow_paid=allow_paid)
         else:
             key, missing_env = self._secrets.resolve_gemini_key(allow_paid=allow_paid)
         if not key:
@@ -444,6 +539,7 @@ class UnifiedLLMRunner:
         timeout_seconds: float = 40.0,
         tools: list[dict[str, Any]] | None = None,
         allow_paid: bool = False,
+        strict_paid_key: bool = False,
         generation_config: dict[str, Any] | None = None,
         max_attempts: int = 3,
         on_poll_tick: Callable[[], None] | None = None,
@@ -459,7 +555,12 @@ class UnifiedLLMRunner:
             def _invoke_oai() -> tuple[str, list[BrainCitation]]:
                 return (
                     self._call_openai_compat(
-                        model, prompt, system_instruction, timeout_seconds=timeout_seconds, allow_paid=effective_paid
+                        model,
+                        prompt,
+                        system_instruction,
+                        timeout_seconds=timeout_seconds,
+                        allow_paid=effective_paid,
+                        strict_paid_key=strict_paid_key,
                     ),
                     [],
                 )
@@ -477,10 +578,16 @@ class UnifiedLLMRunner:
                 prompt,
                 timeout_seconds=max(timeout_seconds, 120.0),
                 allow_paid=effective_paid,
+                strict_paid_key=strict_paid_key,
                 on_poll_tick=on_poll_tick,
                 cancel_check=cancel_check,
             )
-        client = self._get_genai_client(timeout_seconds=timeout_seconds, model=model, allow_paid=effective_paid)
+        client = self._get_genai_client(
+            timeout_seconds=timeout_seconds,
+            model=model,
+            allow_paid=effective_paid,
+            strict_paid_key=strict_paid_key,
+        )
         kwargs: dict[str, Any] = {"model": model.model_id, "input": prompt, "timeout": timeout_seconds}
         if system_instruction:
             kwargs["system_instruction"] = system_instruction
@@ -539,6 +646,7 @@ class UnifiedLLMRunner:
         system_instruction: str = "",
         timeout_seconds: float = 40.0,
         allow_paid: bool = False,
+        strict_paid_key: bool = False,
         generation_config: dict[str, Any] | None = None,
         max_attempts: int = 3,
     ) -> ModelT:
@@ -552,20 +660,37 @@ class UnifiedLLMRunner:
             def _invoke_oai_struct() -> ModelT:
                 try:
                     raw = self._call_openai_compat(
-                        model, prompt, sys_txt, timeout_seconds=timeout_seconds, json_mode=True, allow_paid=effective_paid
+                        model,
+                        prompt,
+                        sys_txt,
+                        timeout_seconds=timeout_seconds,
+                        json_mode=True,
+                        allow_paid=effective_paid,
+                        strict_paid_key=strict_paid_key,
                     )
                 except BrainProviderError as exc:
                     if "http 400" not in str(exc).lower():
                         raise
                     raw = self._call_openai_compat(
-                        model, prompt, sys_txt, timeout_seconds=timeout_seconds, json_mode=False, allow_paid=effective_paid
+                        model,
+                        prompt,
+                        sys_txt,
+                        timeout_seconds=timeout_seconds,
+                        json_mode=False,
+                        allow_paid=effective_paid,
+                        strict_paid_key=strict_paid_key,
                     )
                 return schema_cls.model_validate_json(extract_json_object(raw))
 
             return self._run_with_transient_retry(_invoke_oai_struct, paid=effective_paid, max_attempts=eff_attempts)
         self._limiter_for(paid=effective_paid).acquire()
 
-        client = self._get_genai_client(timeout_seconds=timeout_seconds, model=model, allow_paid=effective_paid)
+        client = self._get_genai_client(
+            timeout_seconds=timeout_seconds,
+            model=model,
+            allow_paid=effective_paid,
+            strict_paid_key=strict_paid_key,
+        )
         kwargs: dict[str, Any] = {
             "model": model.model_id,
             "input": prompt,
@@ -610,9 +735,15 @@ class UnifiedLLMRunner:
         *,
         model: AIModelSpec | None = None,
         allow_paid: bool = False,
+        strict_paid_key: bool = False,
     ) -> genai.Client:
         """Liefert einen tier-getrennten `google.genai.Client` (mit Caching pro API-Key)."""
-        return self._get_genai_client(timeout_seconds=timeout_seconds, model=model, allow_paid=allow_paid)
+        return self._get_genai_client(
+            timeout_seconds=timeout_seconds,
+            model=model,
+            allow_paid=allow_paid,
+            strict_paid_key=strict_paid_key,
+        )
 
     def run_gemini_input(
         self,
@@ -623,6 +754,7 @@ class UnifiedLLMRunner:
         response_format: dict[str, Any] | None = None,
         timeout_seconds: float = 120.0,
         allow_paid: bool = False,
+        strict_paid_key: bool = False,
         generation_config: dict[str, Any] | None = None,
         max_attempts: int = 3,
         fallback_prompt_text: str = "",
@@ -632,7 +764,10 @@ class UnifiedLLMRunner:
         eff_attempts = max(1, int(max_attempts))
         self._limiter_for(paid=effective_paid).acquire()
         client = self._get_genai_client(
-            timeout_seconds=timeout_seconds, model=model, allow_paid=effective_paid
+            timeout_seconds=timeout_seconds,
+            model=model,
+            allow_paid=effective_paid,
+            strict_paid_key=strict_paid_key,
         )
         kwargs: dict[str, Any] = {
             "model": model.model_id,
@@ -679,10 +814,16 @@ class UnifiedLLMRunner:
         *,
         timeout_seconds: float = 600.0,
         allow_paid: bool = True,
+        strict_paid_key: bool = False,
         on_poll_tick: Callable[[], None] | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> tuple[str, list[BrainCitation]]:
-        client = self._get_genai_client(timeout_seconds=40.0, model=model, allow_paid=allow_paid)
+        client = self._get_genai_client(
+            timeout_seconds=40.0,
+            model=model,
+            allow_paid=allow_paid,
+            strict_paid_key=strict_paid_key,
+        )
         started = client.interactions.create(agent=model.model_id, input=prompt, background=True, timeout=30.0)
         run_id = str(getattr(started, "id", "") or "")
         deadline = time.monotonic() + timeout_seconds
@@ -722,13 +863,17 @@ class UnifiedLLMRunner:
         timeout_seconds: float = 35.0,
         json_mode: bool = False,
         allow_paid: bool = False,
+        strict_paid_key: bool = False,
     ) -> str:
         base = (model.base_url or _OPENAI_BASE_PRESETS.get(model.api_key_env.upper(), "")).rstrip("/")
         if not base:
             raise BrainProviderError(f"Keine base_url für OpenAI-Compat-Modell '{model.id}' definiert.")
         headers = {**API_HEADERS, "Content-Type": "application/json"}
         if model.requires_api_key:
-            key, missing_env = self._secrets.resolve_model_key_with_env(model, allow_paid=allow_paid)
+            if allow_paid and strict_paid_key:
+                key, missing_env = self._secrets.resolve_paid_only_key_with_env(model)
+            else:
+                key, missing_env = self._secrets.resolve_model_key_with_env(model, allow_paid=allow_paid)
             if not key:
                 raise BrainProviderError(f"API-Key '{missing_env or model.api_key_env}' fehlt.")
             headers["Authorization"] = f"Bearer {key}"

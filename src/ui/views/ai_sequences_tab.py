@@ -1,4 +1,4 @@
-"""AI-Brain Tab 1 (Sequencing): Automatische Free ($0) vs Paid Best-P/L Sequenzen mit aufklappbaren Details."""
+"""AI-Brain Tab 1 (Sequencing): Hybride Free+Paid Dual-Merge Sequenzen & Multimodale Ketten."""
 
 from __future__ import annotations
 
@@ -10,11 +10,13 @@ from ai_brain import (
     AIModelSpec,
     AIWebsearchBrain,
     BrainTier,
+    MediaKind,
     ProbeStatus,
     TierSequenceConfig,
     ToolSpec,
+    estimate_dual_query_cost_usd,
     format_cost_per_query,
-    preview_video_sequences,
+    preview_media_sequences,
     resolve_thinking_level,
 )
 
@@ -28,9 +30,24 @@ _STATUS_BADGES: dict[ProbeStatus, str] = {
 }
 
 _TIER_TITLES: dict[BrainTier, tuple[str, str]] = {
-    BrainTier.FAST: ("⚡ Fast", "Ultra-schnell für Alerts, Checks & Routing"),
-    BrainTier.STANDARD: ("⚖️ Standard", "Multi-Source-Suche, Scraping & analytische Synthese"),
-    BrainTier.DEEP: ("🔬 Deep", "Maximale Tiefe: Multi-Round-Recherche, Volltext & Frontier-Reasoning"),
+    BrainTier.FAST: (
+        "⚡ Fast",
+        "Parallel: Schnellstes Free + Schnellstes/Günstigstes Paid → Smart-Merge (Fallback: Free)",
+    ),
+    BrainTier.STANDARD: (
+        "⚖️ Standard",
+        "Parallel: Bestes Free + Bestes P/L Paid → Smart-Merge (Multi-Source-Suche & Scrape)",
+    ),
+    BrainTier.DEEP: (
+        "🔬 Deep",
+        "Parallel: Günstigstes starkes Paid + Bestes Frontier Paid → Smart-Merge (Fallback: 2x Top-Free)",
+    ),
+}
+
+_SLOT_TITLES: dict[BrainTier, tuple[str, str]] = {
+    BrainTier.FAST: ("🌱 Slot 1 · Schnellstes Free ($0)", "💰 Slot 2 · Schnellstes/Günstigstes Paid"),
+    BrainTier.STANDARD: ("🌱 Slot 1 · Bestes Free ($0)", "💰 Slot 2 · Bestes P/L Paid"),
+    BrainTier.DEEP: ("💰 Slot 1 · Günstigstes starkes Paid", "💰 Slot 2 · Bestes Paid"),
 }
 
 
@@ -62,7 +79,9 @@ def _render_pills_html(
     visible = [_pill(idx, item) for idx, item in enumerate(items[:max_items])]
     if len(items) > max_items:
         hidden = items[max_items:]
-        extra_pills = "".join(_pill(idx, item, show_cost=True) for idx, item in enumerate(hidden, start=max_items))
+        extra_pills = "".join(
+            _pill(idx, item, show_cost=True) for idx, item in enumerate(hidden, start=max_items)
+        )
         visible.append(
             '<details class="ai-seq-more">'
             f'<summary class="ai-seq-pill ai-seq-pill--more" title="Alle weiteren Fallback-Modelle anzeigen">+{len(hidden)} ▾</summary>'
@@ -97,6 +116,8 @@ def _thinking_hint(
     allow_paid: bool,
     structured: bool = False,
     video: bool = False,
+    media_kind: MediaKind | None = None,
+    merge: bool = False,
 ) -> str:
     spec = models_map.get(model_id)
     if spec is None:
@@ -105,11 +126,41 @@ def _thinking_hint(
     if allow_paid:
         parts.append(f"{format_cost_per_query(spec)}/Abfrage")
     lvl = resolve_thinking_level(
-        spec, tier, allow_paid=allow_paid, structured=structured, video=video
+        spec,
+        tier,
+        allow_paid=allow_paid,
+        structured=structured,
+        video=video,
+        media_kind=media_kind,
+        merge=merge,
     )
     if lvl:
         parts.append(f"thinking: {lvl}")
     return " · ".join(parts)
+
+
+def _render_slot_box(
+    title: str,
+    model_ids: list[str],
+    *,
+    uses_paid: bool,
+    hint: str,
+    models_map: dict[str, AIModelSpec],
+) -> str:
+    box_cls = "ai-seq-box ai-seq-box--paid" if uses_paid else "ai-seq-box"
+    pill_cls = "ai-seq-pill--paid" if uses_paid else "ai-seq-pill--primary"
+    pills = _render_pills_html(
+        model_ids,
+        primary_cls=pill_cls,
+        models_map=models_map,
+        allow_paid=uses_paid,
+    )
+    return (
+        f'<div class="{box_cls}">'
+        f'<div class="ai-seq-head"><span>{html.escape(title)}</span><span>{html.escape(hint)}</span></div>'
+        f'<div class="ai-seq-pills">{pills}</div>'
+        "</div>"
+    )
 
 
 def _render_sequence_card(
@@ -122,99 +173,164 @@ def _render_sequence_card(
     title, subtitle = _TIER_TITLES[seq.tier]
     s_ids = [t for t in seq.search_tool_sequence if valid_tool_ids is None or t in valid_tool_ids]
     e_ids = [t for t in seq.extractor_tool_sequence if valid_tool_ids is None or t in valid_tool_ids]
-    m_ids = [m for m in seq.model_sequence if valid_model_ids is None or m in valid_model_ids]
-    ps_ids = [t for t in (seq.paid_search_tool_sequence or seq.search_tool_sequence) if valid_tool_ids is None or t in valid_tool_ids]
-    pe_ids = [t for t in (seq.paid_extractor_tool_sequence or seq.extractor_tool_sequence) if valid_tool_ids is None or t in valid_tool_ids]
-    pm_ids = [m for m in (seq.paid_model_sequence or seq.model_sequence) if valid_model_ids is None or m in valid_model_ids]
+    s1_raw = seq.slot1_model_sequence or seq.model_sequence
+    s2_raw = seq.slot2_model_sequence or seq.paid_model_sequence or seq.model_sequence
+    mg_raw = seq.merge_model_sequence or s2_raw or s1_raw
+    s1_ids = [m for m in s1_raw if valid_model_ids is None or m in valid_model_ids]
+    s2_ids = [m for m in s2_raw if valid_model_ids is None or m in valid_model_ids]
+    mg_ids = [m for m in mg_raw if valid_model_ids is None or m in valid_model_ids]
 
-    free_top = m_ids[0] if m_ids else "Heuristik"
-    paid_top = pm_ids[0] if pm_ids else free_top
-    paid_spec = models_map.get(paid_top)
-    paid_cost_tag = f" ({format_cost_per_query(paid_spec)}/Abfrage)" if paid_spec is not None else ""
-    header_preview = (
-        f"{free_top} → 💰 {paid_top}{paid_cost_tag}"
-        if paid_top != free_top
-        else f"{free_top} / 💰{paid_cost_tag}"
+    s1_top = s1_ids[0] if s1_ids else "Heuristik"
+    s2_top = s2_ids[0] if s2_ids else s1_top
+    mg_top = mg_ids[0] if mg_ids else s2_top
+
+    s1_spec = models_map.get(s1_top)
+    s2_spec = models_map.get(s2_top)
+    mg_spec = models_map.get(mg_top)
+    merge_uses_paid = seq.tier == BrainTier.DEEP or (mg_spec is not None and not mg_spec.is_free)
+    est_cost = estimate_dual_query_cost_usd(
+        s1_spec,
+        s2_spec,
+        mg_spec,
+        slot1_paid=seq.slot1_uses_paid,
+        slot2_paid=seq.slot2_uses_paid,
+        merger_paid=merge_uses_paid,
     )
+    header_preview = f"{s1_top} + {s2_top} → 🔀 {mg_top} (~${est_cost:.4f})"
 
     with st.expander(f"{title} · {header_preview}", expanded=False):
         st.caption(subtitle)
-        free_think = _thinking_hint(free_top, models_map, seq.tier, allow_paid=False)
-        paid_think = _thinking_hint(paid_top, models_map, seq.tier, allow_paid=True)
-        paid_extra = " · Multi-Round + Grounding" if seq.tier == BrainTier.DEEP else (" · +Grounding" if seq.tier == BrainTier.STANDARD else "")
+        s1_label, s2_label = _SLOT_TITLES[seq.tier]
+        s1_hint = _thinking_hint(s1_top, models_map, seq.tier, allow_paid=seq.slot1_uses_paid)
+        s2_hint = _thinking_hint(s2_top, models_map, seq.tier, allow_paid=seq.slot2_uses_paid)
+        slot1_box = _render_slot_box(
+            s1_label, s1_ids, uses_paid=seq.slot1_uses_paid, hint=s1_hint, models_map=models_map
+        )
+        slot2_box = _render_slot_box(
+            s2_label, s2_ids, uses_paid=seq.slot2_uses_paid, hint=s2_hint, models_map=models_map
+        )
+        st.markdown(f'<div class="ai-seq-grid">{slot1_box}{slot2_box}</div>', unsafe_allow_html=True)
 
-        free_box = (
-            '<div class="ai-seq-box">'
-            f'<div class="ai-seq-head"><span>🌱 Free ($0)</span><span>{html.escape(free_think)}</span></div>'
-            f'<div class="ai-seq-pills">{_render_pills_html(m_ids, primary_cls="ai-seq-pill--primary", models_map=models_map, allow_paid=False)}</div>'
-            f'<div class="ai-seq-meta"><b>Suche ({seq.max_search_tools}):</b> {_render_inline_tool_chain(s_ids, max_visible=5)}<br/>'
-            f'<b>Scrape ({seq.max_pages_to_scrape if seq.enable_page_scraping else 0}p):</b> {_render_inline_tool_chain(e_ids, max_visible=3)}</div>'
+        mg_hint = _thinking_hint(mg_top, models_map, seq.tier, allow_paid=merge_uses_paid, merge=True)
+        mg_hint_txt = f" ({html.escape(mg_hint)})" if mg_hint else ""
+        free_fallback_note = (
+            "Ohne Paid-Key: 2x Top-Free + Merge ($0)"
+            if seq.tier == BrainTier.DEEP
+            else "Ohne Paid-Key: nur Slot 1 ($0)"
+        )
+        scrape_pages = seq.max_pages_to_scrape if seq.enable_page_scraping else 0
+        merge_bar = (
+            '<div class="ai-seq-merge-bar">'
+            f"<b>🔀 Merge:</b> {html.escape(mg_top)}{mg_hint_txt} · "
+            f"<span>{html.escape(free_fallback_note)}</span><br/>"
+            f"<b>🔧 Tools (Free-First):</b> Suche ({seq.max_search_tools}): "
+            f"{_render_inline_tool_chain(s_ids, max_visible=4)} · "
+            f"Scrape ({scrape_pages}p): {_render_inline_tool_chain(e_ids, max_visible=3)}"
             "</div>"
         )
-        paid_pages = (seq.max_pages_to_scrape + (1 if seq.tier != BrainTier.FAST else 0)) if seq.enable_page_scraping else 0
-        paid_box = (
-            '<div class="ai-seq-box ai-seq-box--paid">'
-            f'<div class="ai-seq-head"><span>💰 Paid Best-P/L</span><span>{html.escape(paid_think)}</span></div>'
-            f'<div class="ai-seq-pills">{_render_pills_html(pm_ids, primary_cls="ai-seq-pill--paid", models_map=models_map, allow_paid=True)}</div>'
-            f'<div class="ai-seq-meta"><b>Suche ({seq.max_search_tools}):</b> {_render_inline_tool_chain(ps_ids, max_visible=5)}<br/>'
-            f'<b>Scrape ({paid_pages}p{html.escape(paid_extra)}):</b> {_render_inline_tool_chain(pe_ids, max_visible=3)}</div>'
-            "</div>"
-        )
-        st.markdown(f'<div class="ai-seq-grid">{free_box}{paid_box}</div>', unsafe_allow_html=True)
+        st.markdown(merge_bar, unsafe_allow_html=True)
         if seq.optimization_rationale:
             st.caption(seq.optimization_rationale)
 
 
-def _render_video_sequence_expander(
+def _render_media_expander(
+    *,
+    icon: str,
+    label: str,
+    caption: str,
+    media_kind: MediaKind,
     models: list[AIModelSpec],
     sequences: dict[BrainTier, TierSequenceConfig],
     models_map: dict[str, AIModelSpec],
 ) -> None:
-    """Rendert die dedizierte Video-Sequencing-Übersicht (Free/Paid-Priorität, Cooldown & Thinking)."""
-    video_seqs = preview_video_sequences(models, sequences)
-    std_free = [m.id for m in video_seqs[BrainTier.STANDARD][0]]
-    deep_paid = [m.id for m in video_seqs[BrainTier.DEEP][1]]
-    free_top = std_free[0] if std_free else "–"
-    paid_top = deep_paid[0] if deep_paid else free_top
-    header_preview = (
-        f"{free_top} → 💰 {paid_top} (Deep)"
-        if paid_top != free_top
-        else f"{free_top}"
-    )
-    cooldown_min = int(VIDEO_QUOTA_COOLDOWN_SECONDS // 60)
+    media_seqs = preview_media_sequences(models, sequences, media_kind=media_kind)
+    std_s1 = [m.id for m in media_seqs[BrainTier.STANDARD][0]]
+    deep_s2 = [m.id for m in media_seqs[BrainTier.DEEP][1]]
+    s1_top = std_s1[0] if std_s1 else "–"
+    s2_top = deep_s2[0] if deep_s2 else s1_top
+    header_preview = f"{s1_top} + 💰 {s2_top} (Deep)" if s2_top != s1_top else s1_top
 
-    with st.expander(f"🎬 Video · {header_preview}", expanded=False):
-        st.caption(
-            f"Multimodale Videoanalyse (Gemini Files API) · {cooldown_min}-Min 429-Cooldown · schlankes Video-Thinking."
-        )
+    with st.expander(f"{icon} {label} · {header_preview}", expanded=False):
+        st.caption(caption)
         for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
-            free_specs, paid_specs = video_seqs[tier]
-            free_ids = [m.id for m in free_specs]
-            paid_ids = [m.id for m in paid_specs]
-            tier_label = _TIER_TITLES[tier][0]
-            free_hint = (
-                _thinking_hint(free_ids[0], models_map, tier, allow_paid=False, structured=True, video=True)
-                if free_ids
+            s1_specs, s2_specs = media_seqs[tier]
+            s1_ids = [m.id for m in s1_specs]
+            s2_ids = [m.id for m in s2_specs]
+            s1_paid = tier == BrainTier.DEEP
+            s2_paid = True
+
+            if tier == BrainTier.FAST:
+                t1_lbl, t2_lbl = "⚡ Fast · 🌱 Free ($0)", "⚡ Fast · 💰 Paid-Fallback"
+            elif tier == BrainTier.STANDARD:
+                t1_lbl, t2_lbl = "⚖️ Standard · 🌱 Slot 1 Free", "⚖️ Standard · 💰 Slot 2 Paid"
+            else:
+                t1_lbl, t2_lbl = "🔬 Deep · 💰 Slot 1 Günstiges Paid", "🔬 Deep · 💰 Slot 2 Bestes Paid"
+
+            s1_hint = (
+                _thinking_hint(
+                    s1_ids[0], models_map, tier, allow_paid=s1_paid, structured=True, media_kind=media_kind
+                )
+                if s1_ids
                 else ""
             )
-            paid_hint = (
-                _thinking_hint(paid_ids[0], models_map, tier, allow_paid=True, structured=True, video=True)
-                if paid_ids
+            s2_hint = (
+                _thinking_hint(
+                    s2_ids[0], models_map, tier, allow_paid=s2_paid, structured=True, media_kind=media_kind
+                )
+                if s2_ids
                 else ""
             )
-            free_box = (
-                '<div class="ai-seq-box">'
-                f'<div class="ai-seq-head"><span>{html.escape(tier_label)} · 🌱 Free ($0)</span><span>{html.escape(free_hint)}</span></div>'
-                f'<div class="ai-seq-pills">{_render_pills_html(free_ids, primary_cls="ai-seq-pill--primary", models_map=models_map, allow_paid=False)}</div>'
-                "</div>"
+            b1 = _render_slot_box(
+                t1_lbl, s1_ids, uses_paid=s1_paid, hint=s1_hint, models_map=models_map
             )
-            paid_box = (
-                '<div class="ai-seq-box ai-seq-box--paid">'
-                f'<div class="ai-seq-head"><span>{html.escape(tier_label)} · 💰 Paid Best-P/L</span><span>{html.escape(paid_hint)}</span></div>'
-                f'<div class="ai-seq-pills">{_render_pills_html(paid_ids, primary_cls="ai-seq-pill--paid", models_map=models_map, allow_paid=True)}</div>'
-                "</div>"
+            b2 = _render_slot_box(
+                t2_lbl, s2_ids, uses_paid=s2_paid, hint=s2_hint, models_map=models_map
             )
-            st.markdown(f'<div class="ai-seq-grid">{free_box}{paid_box}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="ai-seq-grid">{b1}{b2}</div>', unsafe_allow_html=True)
+
+
+def _render_media_sequence_expanders(
+    models: list[AIModelSpec],
+    sequences: dict[BrainTier, TierSequenceConfig],
+    models_map: dict[str, AIModelSpec],
+) -> None:
+    cooldown_min = int(VIDEO_QUOTA_COOLDOWN_SECONDS // 60)
+    _render_media_expander(
+        icon="🎬",
+        label="Video",
+        caption=(
+            f"Gemini Files API · {cooldown_min}-Min 429-Cooldown · "
+            "⚡ Fast: Single Free → Paid-Fallback · ⚖️ Standard & 🔬 Deep: Parallel Dual + Text/JSON-Merge."
+        ),
+        media_kind=MediaKind.VIDEO,
+        models=models,
+        sequences=sequences,
+        models_map=models_map,
+    )
+    _render_media_expander(
+        icon="🎙️",
+        label="Audio",
+        caption=(
+            "Inline Base64 ≤ 20 MiB / Files API > 20 MiB · ⚡ Fast: Single Free → Paid-Fallback · "
+            "⚖️ Standard & 🔬 Deep: Parallel Dual + Text/JSON-Merge · Generierungs-Schnittstelle vorbereitet."
+        ),
+        media_kind=MediaKind.AUDIO,
+        models=models,
+        sequences=sequences,
+        models_map=models_map,
+    )
+    _render_media_expander(
+        icon="🖼️",
+        label="Image",
+        caption=(
+            "Inline Base64 ≤ 20 MiB / Files API > 20 MiB · ⚡ Fast: Single Free → Paid-Fallback · "
+            "⚖️ Standard & 🔬 Deep: Parallel Dual + Text/JSON-Merge · Generierungs-Schnittstelle vorbereitet."
+        ),
+        media_kind=MediaKind.IMAGE,
+        models=models,
+        sequences=sequences,
+        models_map=models_map,
+    )
 
 
 def render_sequences_tab(
@@ -225,7 +341,7 @@ def render_sequences_tab(
     tools: list[ToolSpec] | None = None,
     sequences: dict[BrainTier, TierSequenceConfig] | None = None,
 ) -> None:
-    """Rendert automatisch optimierte Fast/Standard/Deep-Sequenzen mit aufklappbaren Fallback-Ketten."""
+    """Rendert automatisch optimierte hybride Fast/Standard/Deep-Sequenzen & Multimodale Ketten."""
     _ = is_admin
     seqs = sequences if sequences is not None else brain.list_sequences()
     resolved_models = models if models is not None else brain.list_models()
@@ -242,4 +358,4 @@ def render_sequences_tab(
             valid_model_ids=valid_m_ids,
             valid_tool_ids=valid_t_ids,
         )
-    _render_video_sequence_expander(resolved_models, seqs, models_map)
+    _render_media_sequence_expanders(resolved_models, seqs, models_map)

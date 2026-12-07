@@ -16,14 +16,20 @@ from ai_brain.exceptions import BrainProviderError, BrainSSRFError
 from ai_brain.llm_runner import (
     UnifiedLLMRunner,
     is_quota_error,
-    is_transient_llm_error,
     merge_accumulated_usage,
-    peek_accumulated_thought_tokens,
-    peek_accumulated_usage,
+    peek_usage_snapshot,
     pop_accumulated_usage,
     pop_last_grounding_counts,
     record_tool_usage_cost,
     reset_usage_accumulator,
+)
+from ai_brain.merger import (
+    SlotOutcome,
+    compute_budget_mode,
+    merge_citations,
+    merge_structured_outcomes,
+    merge_text_outcomes,
+    run_parallel_slots,
 )
 from ai_brain.models import (
     AIModelSpec,
@@ -36,7 +42,7 @@ from ai_brain.models import (
     TierSequenceConfig,
     ToolSpec,
 )
-from ai_brain.optimizer import compute_tool_quality
+from ai_brain.optimizer import _demote_duplicate_model, compute_tool_quality
 from ai_brain.quotas import (
     evaluate_model_quota,
     evaluate_tool_quota,
@@ -45,7 +51,7 @@ from ai_brain.quotas import (
     select_grounding_model,
 )
 from ai_brain.storage import BrainRepository
-from ai_brain.thinking import build_inference_generation_config, resolve_thinking_level
+from ai_brain.thinking import build_inference_generation_config
 from ai_brain.tools.registry import (
     execute_extractor_tool,
     execute_search_tool,
@@ -536,6 +542,9 @@ def _build_heuristic_answer(
         text=text,
         tier=tier,
         model_used="heuristic-extractive",
+        models_used=["heuristic-extractive"],
+        merge_strategy="heuristic",
+        slot_results_count=0,
         citations=citations,
         tools_executed=tools_executed,
         pages_fetched=len(pages),
@@ -566,121 +575,335 @@ def _can_try_free_first(
     return secrets.has_model_key(model, allow_paid=False)
 
 
-def _run_text_free_first(
-    runner: UnifiedLLMRunner,
-    secrets: BrainSecrets,
-    model: AIModelSpec,
-    prompt: str,
+def _filter_slot_candidates(
+    by_id: dict[str, AIModelSpec],
+    seq_ids: list[str],
     *,
+    tier: BrainTier,
+    for_paid: bool,
+    paid_allowed: bool,
+    secrets: BrainSecrets,
+    usage_state: dict[str, Any] | None,
+    require_structured: bool,
+) -> list[AIModelSpec]:
+    def _eligible(m: AIModelSpec) -> bool:
+        if tier != BrainTier.DEEP and m.is_deep_agent:
+            return False
+        if require_structured and not m.supports_structured_output:
+            return False
+        if for_paid:
+            return paid_allowed and secrets.has_paid_only_key(m)
+        return (
+            m.is_free
+            and evaluate_model_quota(m, usage_state).is_free_available
+            and secrets.has_model_key(m, allow_paid=False)
+        )
+
+    ordered = [by_id[mid] for mid in seq_ids if mid in by_id and _eligible(by_id[mid])]
+    seen = {m.id for m in ordered}
+    trailing = sorted(
+        (m for m in by_id.values() if m.id not in seen and _eligible(m)),
+        key=lambda m: (_health_sort_rank(m.last_status), m.quality_score),
+        reverse=True,
+    )
+    ordered.extend(trailing)
+    return ordered
+
+
+def _build_merge_candidates(
+    by_id: dict[str, AIModelSpec],
+    seq: TierSequenceConfig,
+    *,
+    tier: BrainTier,
+    paid_allowed: bool,
+    secrets: BrainSecrets,
+    usage_state: dict[str, Any] | None,
+    require_structured: bool,
+) -> list[tuple[AIModelSpec, bool]]:
+    merge_ids = list(
+        seq.merge_model_sequence
+        or ([*seq.slot2_model_sequence, *seq.slot1_model_sequence] if paid_allowed else seq.model_sequence)
+    )
+    ordered_ids: list[str] = []
+    for mid in merge_ids:
+        if mid in by_id and mid not in ordered_ids:
+            ordered_ids.append(mid)
+    for m in sorted(by_id.values(), key=lambda x: (_health_sort_rank(x.last_status), x.quality_score), reverse=True):
+        if m.id not in ordered_ids:
+            ordered_ids.append(m.id)
+
+    free_cands: list[tuple[AIModelSpec, bool]] = []
+    paid_cands: list[tuple[AIModelSpec, bool]] = []
+    for mid in ordered_ids:
+        m = by_id[mid]
+        if m.is_deep_agent or (require_structured and not m.supports_structured_output):
+            continue
+        can_free = (
+            m.is_free
+            and evaluate_model_quota(m, usage_state).is_free_available
+            and secrets.has_model_key(m, allow_paid=False)
+        )
+        can_paid = paid_allowed and secrets.has_paid_only_key(m)
+        if can_free:
+            free_cands.append((m, False))
+        if can_paid:
+            paid_cands.append((m, True))
+
+    if tier == BrainTier.FAST:
+        return [*free_cands, *paid_cands]
+    if tier == BrainTier.STANDARD:
+        combined: list[tuple[AIModelSpec, bool]] = []
+        if free_cands:
+            combined.append(free_cands[0])
+        combined.extend(paid_cands)
+        combined.extend(free_cands[1:])
+        return combined
+    return [*paid_cands, *free_cands] if paid_allowed else free_cands
+
+
+def resolve_tier_slot_plans(
+    repo: BrainRepository,
+    secrets: BrainSecrets,
+    tier: BrainTier,
+    *,
+    paid_allowed: bool,
+    require_structured: bool = False,
+    usage_state: dict[str, Any] | None = None,
+) -> tuple[list[AIModelSpec], bool, list[AIModelSpec], bool, list[tuple[AIModelSpec, bool]]]:
+    """Löst `(slot1_models, slot1_paid, slot2_models, slot2_paid, merge_candidates)` für den Modus auf."""
+    enabled = repo.list_models(enabled_only=True)
+    by_id = {m.id: m for m in enabled}
+    seq = repo.get_sequence(tier)
+
+    free_pool = _filter_slot_candidates(
+        by_id,
+        seq.model_sequence,
+        tier=tier,
+        for_paid=False,
+        paid_allowed=paid_allowed,
+        secrets=secrets,
+        usage_state=usage_state,
+        require_structured=require_structured,
+    )
+    merge_cands = _build_merge_candidates(
+        by_id,
+        seq,
+        tier=tier,
+        paid_allowed=paid_allowed,
+        secrets=secrets,
+        usage_state=usage_state,
+        require_structured=require_structured,
+    )
+
+    if tier in {BrainTier.FAST, BrainTier.STANDARD}:
+        slot1_ids = seq.slot1_model_sequence or seq.model_sequence
+        slot1 = _filter_slot_candidates(
+            by_id,
+            slot1_ids,
+            tier=tier,
+            for_paid=False,
+            paid_allowed=paid_allowed,
+            secrets=secrets,
+            usage_state=usage_state,
+            require_structured=require_structured,
+        )
+        slot2: list[AIModelSpec] = []
+        slot2_paid = False
+        if paid_allowed:
+            slot2_ids = seq.slot2_model_sequence or seq.paid_model_sequence
+            slot2_raw = _filter_slot_candidates(
+                by_id,
+                slot2_ids,
+                tier=tier,
+                for_paid=True,
+                paid_allowed=True,
+                secrets=secrets,
+                usage_state=usage_state,
+                require_structured=require_structured,
+            )
+            slot2 = _demote_duplicate_model(slot2_raw, slot1[0] if slot1 else None)
+            slot2_paid = bool(slot2)
+        if not slot1 and slot2:
+            return slot2, True, [], False, merge_cands
+        return slot1, False, slot2, slot2_paid, merge_cands
+
+    if paid_allowed:
+        s1_ids = seq.slot1_model_sequence or seq.paid_model_sequence
+        s2_ids = seq.slot2_model_sequence or seq.paid_model_sequence
+        slot1_paid_list = _filter_slot_candidates(
+            by_id,
+            s1_ids,
+            tier=tier,
+            for_paid=True,
+            paid_allowed=True,
+            secrets=secrets,
+            usage_state=usage_state,
+            require_structured=require_structured,
+        )
+        slot2_paid_raw = _filter_slot_candidates(
+            by_id,
+            s2_ids,
+            tier=tier,
+            for_paid=True,
+            paid_allowed=True,
+            secrets=secrets,
+            usage_state=usage_state,
+            require_structured=require_structured,
+        )
+        if slot1_paid_list:
+            slot2_paid_list = _demote_duplicate_model(slot2_paid_raw, slot1_paid_list[0])
+            if not slot2_paid_list or (
+                len(slot2_paid_list) == 1
+                and slot2_paid_list[0].id == slot1_paid_list[0].id
+                and free_pool
+            ):
+                alt_free = _demote_duplicate_model(free_pool, slot1_paid_list[0])
+                if alt_free and alt_free[0].id != slot1_paid_list[0].id:
+                    return slot1_paid_list, True, alt_free, False, merge_cands
+            if len(slot2_paid_list) == 1 and slot2_paid_list[0].id == slot1_paid_list[0].id:
+                slot2_paid_list = []
+            return slot1_paid_list, True, slot2_paid_list, True, merge_cands
+
+    # Deep Free-Fallback: 2 verschiedene Top-Free-Modelle parallel mergen ($0 Ensemble)
+    if len(free_pool) >= 2:
+        slot2_free = _demote_duplicate_model(list(free_pool), free_pool[0])
+        if slot2_free and slot2_free[0].id != free_pool[0].id:
+            return free_pool, False, slot2_free, False, merge_cands
+    return free_pool, False, [], False, merge_cands
+
+
+def _execute_text_slot_chain(
+    repo: BrainRepository,
+    runner: UnifiedLLMRunner,
+    candidates: list[AIModelSpec],
+    *,
+    slot_name: str,
+    use_paid: bool,
+    prompt: str,
+    tier: BrainTier,
     system_instruction: str,
     timeout_seconds: float,
-    tools: list[dict[str, Any]] | None,
-    allow_paid: bool,
-    generation_config: dict[str, Any] | None,
-    usage_state: dict[str, Any] | None,
+    tools_fn: Callable[[AIModelSpec], list[dict[str, Any]] | None] | None = None,
     on_action: Callable[[str], None] | None = None,
-) -> tuple[str, list[BrainCitation], bool]:
-    """Probiert bei Free/Paid-Modellen immer zuerst Free ($0) und schwenkt nur bei 503/429 auf Paid."""
-    if not _can_try_free_first(
-        model,
-        secrets,
-        allow_paid=allow_paid,
-        usage_state=usage_state,
-        has_paid_only_tools=bool(tools),
-    ):
-        used_paid = bool(allow_paid or not model.is_free)
-        text, citations = runner.run_text(
-            model,
-            prompt,
-            system_instruction=system_instruction,
-            timeout_seconds=timeout_seconds,
-            tools=tools,
-            allow_paid=used_paid,
-            generation_config=generation_config,
-        )
-        return text, citations, used_paid
-    has_paid_fallback = secrets.has_distinct_paid_key(model)
-    try:
-        text, citations = runner.run_text(
-            model,
-            prompt,
-            system_instruction=system_instruction,
-            timeout_seconds=timeout_seconds,
-            tools=tools,
-            allow_paid=False,
-            generation_config=generation_config,
-            max_attempts=1 if has_paid_fallback else 3,
-        )
-        return text, citations, False
-    except Exception as exc:
-        if not has_paid_fallback or not (is_quota_error(exc) or is_transient_llm_error(exc)):
-            raise
+) -> SlotOutcome:
+    warnings: list[str] = []
+    for model in candidates:
+        if model.is_deep_agent and tier != BrainTier.DEEP:
+            continue
+        gen_cfg = build_inference_generation_config(model, tier, allow_paid=use_paid)
+        thinking = str((gen_cfg or {}).get("thinking_level") or "")
+        synth_tools = tools_fn(model) if tools_fn is not None else None
         if on_action:
-            on_action(f"💰 Free-Tier ausgelastet — wechsle auf Paid-Key für {model.name}...")
-        text, citations = runner.run_text(
-            model,
-            prompt,
-            system_instruction=system_instruction,
-            timeout_seconds=timeout_seconds,
-            tools=tools,
-            allow_paid=True,
-            generation_config=generation_config,
-        )
-        return text, citations, True
+            t_lbl = f" · thinking={thinking}" if thinking else ""
+            b_lbl = "Paid" if use_paid else "Free"
+            on_action(f"🤖 {slot_name} ({b_lbl}) via {model.name}{t_lbl}...")
+        t_start = time.monotonic()
+        try:
+            try:
+                text, citations = runner.run_text(
+                    model,
+                    prompt,
+                    system_instruction=system_instruction,
+                    timeout_seconds=timeout_seconds,
+                    tools=synth_tools,
+                    allow_paid=use_paid,
+                    strict_paid_key=use_paid,
+                    generation_config=gen_cfg,
+                )
+            except Exception as exc:
+                if synth_tools and not is_quota_error(exc):
+                    text, citations = runner.run_text(
+                        model,
+                        prompt,
+                        system_instruction=system_instruction,
+                        timeout_seconds=timeout_seconds,
+                        tools=None,
+                        allow_paid=use_paid,
+                        strict_paid_key=use_paid,
+                        generation_config=gen_cfg,
+                    )
+                    synth_tools = None
+                else:
+                    raise
+            if synth_tools:
+                g_counts = pop_last_grounding_counts()
+                g_used = int(g_counts.get("google_search", 0))
+                if g_used > 0:
+                    record_quota_usage(repo, tool_counts={"gemini_google_search": g_used})
+                    gs_spec = repo.get_tool("gemini_google_search")
+                    if (
+                        use_paid
+                        and gs_spec is not None
+                        and gs_spec.paid_cost_per_1k > 0
+                        and not evaluate_tool_quota(gs_spec, repo.load_usage_quotas()).is_free_available
+                    ):
+                        record_tool_usage_cost((gs_spec.paid_cost_per_1k * g_used) / 1000.0)
+            if model.free_quota_limit > 0:
+                record_quota_usage(repo, model_counts={model.id: 1})
+            return SlotOutcome(
+                slot_name=slot_name,
+                value=text,
+                model_id=model.id,
+                model_name=model.name,
+                used_paid=use_paid,
+                citations=tuple(citations),
+                thinking_level=thinking,
+                latency_ms=int((time.monotonic() - t_start) * 1000),
+                warnings=tuple(warnings),
+                used_grounding=bool(synth_tools),
+            )
+        except Exception as exc:  # noqa: BLE001
+            kind = "Quota 429" if is_quota_error(exc) else "Fehler"
+            warnings.append(f"{model.id}: {kind} ({str(exc)[:120]})")
+    raise BrainProviderError(f"{slot_name} fehlgeschlagen: {'; '.join(warnings)}")
 
 
-def _run_structured_free_first(
+def _execute_structured_slot_chain(
+    repo: BrainRepository,
     runner: UnifiedLLMRunner,
-    secrets: BrainSecrets,
-    model: AIModelSpec,
+    candidates: list[AIModelSpec],
+    *,
+    slot_name: str,
+    use_paid: bool,
     prompt: str,
     schema_cls: type[ModelT],
-    *,
+    tier: BrainTier,
     system_instruction: str,
     timeout_seconds: float,
-    allow_paid: bool,
-    generation_config: dict[str, Any] | None,
-    usage_state: dict[str, Any] | None,
-) -> tuple[ModelT, bool]:
-    """Probiert Structured Output bei Free/Paid-Modellen erst über Free ($0), bei 503/429 über Paid."""
-    if not _can_try_free_first(model, secrets, allow_paid=allow_paid, usage_state=usage_state):
-        used_paid = bool(allow_paid or not model.is_free)
-        parsed = runner.run_structured(
-            model,
-            prompt,
-            schema_cls,
-            system_instruction=system_instruction,
-            timeout_seconds=timeout_seconds,
-            allow_paid=used_paid,
-            generation_config=generation_config,
-        )
-        return parsed, used_paid
-    has_paid_fallback = secrets.has_distinct_paid_key(model)
-    try:
-        parsed = runner.run_structured(
-            model,
-            prompt,
-            schema_cls,
-            system_instruction=system_instruction,
-            timeout_seconds=timeout_seconds,
-            allow_paid=False,
-            generation_config=generation_config,
-            max_attempts=1 if has_paid_fallback else 3,
-        )
-        return parsed, False
-    except Exception as exc:
-        if not has_paid_fallback or not (is_quota_error(exc) or is_transient_llm_error(exc)):
-            raise
-        parsed = runner.run_structured(
-            model,
-            prompt,
-            schema_cls,
-            system_instruction=system_instruction,
-            timeout_seconds=timeout_seconds,
-            allow_paid=True,
-            generation_config=generation_config,
-        )
-        return parsed, True
+) -> SlotOutcome:
+    warnings: list[str] = []
+    for model in candidates:
+        if not model.supports_structured_output:
+            continue
+        gen_cfg = build_inference_generation_config(model, tier, allow_paid=use_paid, structured=True)
+        thinking = str((gen_cfg or {}).get("thinking_level") or "")
+        t_start = time.monotonic()
+        try:
+            parsed = runner.run_structured(
+                model,
+                prompt,
+                schema_cls,
+                system_instruction=system_instruction,
+                timeout_seconds=timeout_seconds,
+                allow_paid=use_paid,
+                strict_paid_key=use_paid,
+                generation_config=gen_cfg,
+            )
+            if model.free_quota_limit > 0:
+                record_quota_usage(repo, model_counts={model.id: 1})
+            return SlotOutcome(
+                slot_name=slot_name,
+                value=parsed,
+                model_id=model.id,
+                model_name=model.name,
+                used_paid=use_paid,
+                thinking_level=thinking,
+                latency_ms=int((time.monotonic() - t_start) * 1000),
+                warnings=tuple(warnings),
+            )
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"{model.id}: {str(exc)[:120]}")
+    raise BrainProviderError(f"{slot_name} fehlgeschlagen: {'; '.join(warnings)}")
 
 
 def execute_tiered_text(
@@ -692,56 +915,77 @@ def execute_tiered_text(
     tier: BrainTier = BrainTier.FAST,
     system_instruction: str = "",
     allow_paid: bool = False,
+    paid_allowed: bool | None = None,
     on_action: Callable[[str], None] | None = None,
 ) -> BrainGenerationResult:
     t0 = time.monotonic()
+    eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
     usage_state = repo.load_usage_quotas()
-    timeout_s = _resolve_timeout_seconds(tier, allow_paid=allow_paid)
-    warnings: list[str] = []
-    for model in _ordered_models(repo, tier, allow_paid=allow_paid, usage_state=usage_state):
-        if model.is_deep_agent or not secrets.has_model_key(model, allow_paid=allow_paid):
-            continue
-        gen_cfg = build_inference_generation_config(model, tier, allow_paid=allow_paid)
-        thinking = str((gen_cfg or {}).get("thinking_level") or "")
-        if on_action:
-            t_lbl = f" · thinking={thinking}" if thinking else ""
-            on_action(f"🤖 AI-Synthese via {model.name}{t_lbl}...")
-        try:
-            text, citations, used_paid = _run_text_free_first(
-                runner,
-                secrets,
-                model,
-                prompt,
-                system_instruction=system_instruction,
-                timeout_seconds=timeout_s,
-                tools=None,
-                allow_paid=allow_paid,
-                generation_config=gen_cfg,
-                usage_state=usage_state,
-                on_action=on_action,
-            )
-            if model.free_quota_limit > 0:
-                record_quota_usage(repo, model_counts={model.id: 1})
-            in_tok, out_tok, est_cost = peek_accumulated_usage()
-            thought_tok = peek_accumulated_thought_tokens()
-            return BrainGenerationResult(
-                text=text,
-                tier=tier,
-                model_used=model.id,
-                citations=citations,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                thinking_level=thinking,
-                budget_mode="paid" if used_paid else "free",
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                thought_tokens=thought_tok,
-                estimated_cost_usd=est_cost if used_paid else 0.0,
-                warnings=warnings,
-            )
-        except Exception as exc:
-            kind = "Quota 429" if is_quota_error(exc) else "Fehler"
-            warnings.append(f"{model.id}: {kind} ({str(exc)[:120]})")
-    raise BrainProviderError(f"Alle Modelle für Tier '{tier.value}' fehlgeschlagen: {'; '.join(warnings)}")
+    slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
+        repo, secrets, tier, paid_allowed=eff_paid, require_structured=False, usage_state=usage_state
+    )
+    if not slot1_cands and not slot2_cands:
+        raise BrainProviderError(f"Alle Modelle für Tier '{tier.value}' fehlgeschlagen: Kein Modell mit API-Key.")
+
+    timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
+    s1_fn = lambda: _execute_text_slot_chain(  # noqa: E731
+        repo,
+        runner,
+        slot1_cands,
+        slot_name="Slot 1",
+        use_paid=slot1_paid,
+        prompt=prompt,
+        tier=tier,
+        system_instruction=system_instruction,
+        timeout_seconds=timeout_s,
+        on_action=on_action,
+    )
+    s2_fn = (
+        lambda: _execute_text_slot_chain(  # noqa: E731
+            repo,
+            runner,
+            slot2_cands,
+            slot_name="Slot 2",
+            use_paid=slot2_paid,
+            prompt=prompt,
+            tier=tier,
+            system_instruction=system_instruction,
+            timeout_seconds=timeout_s,
+            on_action=on_action,
+        )
+    ) if slot2_cands else None
+
+    out1, out2, prior_warnings = run_parallel_slots(s1_fn, s2_fn)
+    merged = merge_text_outcomes(
+        out1,
+        out2,
+        original_prompt=prompt,
+        runner=runner,
+        tier=tier,
+        merge_candidates=merge_cands,
+        system_instruction=system_instruction,
+        timeout_seconds=timeout_s,
+        prior_warnings=prior_warnings,
+        on_action=on_action,
+    )
+    snap = peek_usage_snapshot()
+    return BrainGenerationResult(
+        text=merged.text,
+        tier=tier,
+        model_used=merged.model_used,
+        models_used=merged.models_used,
+        merge_strategy=merged.merge_strategy,
+        slot_results_count=merged.slot_results_count,
+        citations=merged.citations,
+        latency_ms=int((time.monotonic() - t0) * 1000),
+        thinking_level=merged.thinking_level,
+        budget_mode=compute_budget_mode(snap.events, snap.cost_usd),
+        input_tokens=snap.input_tokens,
+        output_tokens=snap.output_tokens,
+        thought_tokens=snap.thought_tokens,
+        estimated_cost_usd=snap.cost_usd,
+        warnings=merged.warnings,
+    )
 
 
 def execute_tiered_structured_with_details(
@@ -754,49 +998,75 @@ def execute_tiered_structured_with_details(
     tier: BrainTier = BrainTier.FAST,
     system_instruction: str = "",
     allow_paid: bool = False,
+    paid_allowed: bool | None = None,
 ) -> BrainStructuredResult[ModelT]:
     t0 = time.monotonic()
+    eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
     usage_state = repo.load_usage_quotas()
-    timeout_s = _resolve_timeout_seconds(tier, allow_paid=allow_paid)
-    warnings: list[str] = []
-    for model in _ordered_models(repo, tier, allow_paid=allow_paid, usage_state=usage_state):
-        if not model.supports_structured_output or not secrets.has_model_key(model, allow_paid=allow_paid):
-            continue
-        gen_cfg = build_inference_generation_config(model, tier, allow_paid=allow_paid, structured=True)
-        thinking = str((gen_cfg or {}).get("thinking_level") or "")
-        try:
-            parsed, used_paid = _run_structured_free_first(
-                runner,
-                secrets,
-                model,
-                prompt,
-                schema_cls,
-                system_instruction=system_instruction,
-                timeout_seconds=timeout_s,
-                allow_paid=allow_paid,
-                generation_config=gen_cfg,
-                usage_state=usage_state,
-            )
-            if model.free_quota_limit > 0:
-                record_quota_usage(repo, model_counts={model.id: 1})
-            in_tok, out_tok, est_cost = peek_accumulated_usage()
-            thought_tok = peek_accumulated_thought_tokens()
-            return BrainStructuredResult(
-                parsed=parsed,
-                model_used=model.id,
-                tier=tier,
-                budget_mode="paid" if used_paid else "free",
-                thinking_level=thinking,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                thought_tokens=thought_tok,
-                estimated_cost_usd=est_cost if used_paid else 0.0,
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                warnings=warnings,
-            )
-        except Exception as exc:
-            warnings.append(f"{model.id}: {str(exc)[:120]}")
-    raise BrainProviderError(f"Structured Output fehlgeschlagen: {'; '.join(warnings)}")
+    slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
+        repo, secrets, tier, paid_allowed=eff_paid, require_structured=True, usage_state=usage_state
+    )
+    if not slot1_cands and not slot2_cands:
+        raise BrainProviderError("Structured Output fehlgeschlagen: Kein geeignetes Modell mit API-Key.")
+
+    timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
+    s1_fn = lambda: _execute_structured_slot_chain(  # noqa: E731
+        repo,
+        runner,
+        slot1_cands,
+        slot_name="Slot 1",
+        use_paid=slot1_paid,
+        prompt=prompt,
+        schema_cls=schema_cls,
+        tier=tier,
+        system_instruction=system_instruction,
+        timeout_seconds=timeout_s,
+    )
+    s2_fn = (
+        lambda: _execute_structured_slot_chain(  # noqa: E731
+            repo,
+            runner,
+            slot2_cands,
+            slot_name="Slot 2",
+            use_paid=slot2_paid,
+            prompt=prompt,
+            schema_cls=schema_cls,
+            tier=tier,
+            system_instruction=system_instruction,
+            timeout_seconds=timeout_s,
+        )
+    ) if slot2_cands else None
+
+    out1, out2, prior_warnings = run_parallel_slots(s1_fn, s2_fn)
+    merged = merge_structured_outcomes(
+        out1,
+        out2,
+        original_prompt=prompt,
+        schema_cls=schema_cls,
+        runner=runner,
+        tier=tier,
+        merge_candidates=merge_cands,
+        system_instruction=system_instruction,
+        timeout_seconds=timeout_s,
+        prior_warnings=prior_warnings,
+    )
+    snap = peek_usage_snapshot()
+    return BrainStructuredResult(
+        parsed=merged.parsed,
+        model_used=merged.model_used,
+        models_used=merged.models_used,
+        merge_strategy=merged.merge_strategy,
+        slot_results_count=merged.slot_results_count,
+        tier=tier,
+        budget_mode=compute_budget_mode(snap.events, snap.cost_usd),
+        thinking_level=merged.thinking_level,
+        input_tokens=snap.input_tokens,
+        output_tokens=snap.output_tokens,
+        thought_tokens=snap.thought_tokens,
+        estimated_cost_usd=snap.cost_usd,
+        latency_ms=int((time.monotonic() - t0) * 1000),
+        warnings=merged.warnings,
+    )
 
 
 def execute_tiered_structured(
@@ -809,6 +1079,7 @@ def execute_tiered_structured(
     tier: BrainTier = BrainTier.FAST,
     system_instruction: str = "",
     allow_paid: bool = False,
+    paid_allowed: bool | None = None,
 ) -> tuple[ModelT, str]:
     res = execute_tiered_structured_with_details(
         repo,
@@ -819,6 +1090,7 @@ def execute_tiered_structured(
         tier=tier,
         system_instruction=system_instruction,
         allow_paid=allow_paid,
+        paid_allowed=paid_allowed,
     )
     return res.parsed, res.model_used
 
@@ -836,13 +1108,14 @@ def _run_paid_followup_research(
     longitude: float | None,
     on_action: Callable[[str], None] | None = None,
 ) -> tuple[list[BrainCitation], list[str]]:
-    """Plant und führt im Paid-Deep-Modus gezielte Follow-up-Suchen für fehlende Fakten/Zahlen aus."""
+    """Plant und führt im Deep-Modus gezielte Follow-up-Suchen für fehlende Fakten/Zahlen aus."""
     usage_state = repo.load_usage_quotas()
-    planner_candidates = _ordered_models(repo, BrainTier.FAST, allow_paid=True, usage_state=usage_state)
-    planner = next(
-        (m for m in planner_candidates if m.supports_structured_output and secrets.has_model_key(m, allow_paid=True)),
-        None,
-    )
+    planner_candidates = [
+        m
+        for m in _ordered_models(repo, BrainTier.FAST, allow_paid=True, usage_state=usage_state)
+        if m.supports_structured_output and secrets.has_paid_only_key(m)
+    ]
+    planner = planner_candidates[0] if planner_candidates else None
     if planner is None:
         return [], []
 
@@ -860,6 +1133,7 @@ def _run_paid_followup_research(
             system_instruction="Liefere 0–2 prägnante Web-Suchanfragen als JSON.",
             timeout_seconds=12.0,
             allow_paid=True,
+            strict_paid_key=True,
             generation_config=build_inference_generation_config(planner, BrainTier.FAST, allow_paid=True, structured=True),
         )
     except Exception:  # noqa: BLE001
@@ -883,7 +1157,7 @@ def _run_paid_followup_research(
                 language=language,
                 max_results=5,
                 runner=runner,
-                allow_paid=True,
+                allow_paid=False,
                 use_maps=use_maps,
                 latitude=latitude,
                 longitude=longitude,
@@ -945,15 +1219,17 @@ def execute_tiered_ask(
     language: str = "de",
     system_instruction: str = "",
     allow_paid: bool = False,
+    paid_allowed: bool | None = None,
     use_maps: bool | None = None,
     latitude: float | None = None,
     longitude: float | None = None,
     on_action: Callable[[str], None] | None = None,
 ) -> BrainGenerationResult:
-    """Vollständige Brain-Anfrage: Parallele Suche -> Follow-up (Paid Deep) -> Paralleles Scraping -> Frontier-Synthese."""
+    """Vollständige Brain-Anfrage: 1x Suche & Scraping -> parallele Dual-Synthese -> Smart-Merge."""
     t0 = time.monotonic()
+    eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
     seq = repo.get_sequence(tier)
-    max_hits = (16 if allow_paid else 12) if tier == BrainTier.DEEP else ((10 if allow_paid else 8) if tier == BrainTier.STANDARD else 5)
+    max_hits = (16 if eff_paid else 12) if tier == BrainTier.DEEP else ((10 if eff_paid else 8) if tier == BrainTier.STANDARD else 5)
     search_res = execute_tiered_search(
         repo,
         secrets,
@@ -962,7 +1238,7 @@ def execute_tiered_ask(
         language=language,
         max_results=max_hits,
         runner=runner,
-        allow_paid=allow_paid,
+        allow_paid=False,
         use_maps=use_maps,
         latitude=latitude,
         longitude=longitude,
@@ -972,7 +1248,7 @@ def execute_tiered_ask(
     combined_citations = list(search_res.citations)
     tools_executed = list(search_res.tools_executed)
 
-    if allow_paid and tier == BrainTier.DEEP and seq.max_followup_rounds >= 1 and combined_citations:
+    if eff_paid and tier == BrainTier.DEEP and seq.max_followup_rounds >= 1 and combined_citations:
         extra_cites, extra_tools = _run_paid_followup_research(
             repo,
             secrets,
@@ -992,135 +1268,138 @@ def execute_tiered_ask(
 
     pages: list[BrainFetchedPage] = []
     if seq.enable_page_scraping and seq.max_pages_to_scrape > 0 and combined_citations:
-        target_pages = seq.max_pages_to_scrape + (1 if allow_paid and tier in {BrainTier.STANDARD, BrainTier.DEEP} else 0)
+        target_pages = seq.max_pages_to_scrape + (1 if eff_paid and tier in {BrainTier.STANDARD, BrainTier.DEEP} else 0)
         urls_to_fetch = [c.url for c in combined_citations[: min(8, target_pages)]]
-        pages = _fetch_pages_parallel(repo, secrets, urls_to_fetch, allow_paid=allow_paid, on_action=on_action)
+        pages = _fetch_pages_parallel(repo, secrets, urls_to_fetch, allow_paid=False, on_action=on_action)
 
-    max_cite_lines = 16 if (allow_paid and tier == BrainTier.DEEP) else 12
-    page_char_budget = 4500 if (allow_paid and tier == BrainTier.DEEP) else (3200 if allow_paid else 2200)
+    max_cite_lines = 16 if (eff_paid and tier == BrainTier.DEEP) else 12
+    page_char_budget = 4500 if (eff_paid and tier == BrainTier.DEEP) else (3200 if eff_paid else 2200)
     sources_block = "\n".join(
         f"{i}. [{c.title}]({c.url}) ({c.source_tool}): {c.snippet}"
         for i, c in enumerate(combined_citations[:max_cite_lines], start=1)
     )
     pages_block = "\n\n".join(f"### Quelle: {p.title} ({p.url})\n{p.text_content[:page_char_budget]}" for p in pages)
-    mode_tag = "PAID FRONTIER" if allow_paid else "FREE"
+    mode_tag = "HYBRID" if eff_paid else "FREE"
     full_prompt = (
         f"Anfrage ({tier.value.upper()} · {mode_tag}):\n{query}\n\n"
         f"Gefundene Quellen:\n{sources_block or 'Keine externen Suchtreffer.'}"
         + (f"\n\nExtrahierte Seiteninhalte:\n{pages_block}" if pages_block else "")
     )
-    sys_msg = system_instruction or _build_default_system_instruction(tier, allow_paid=allow_paid)
-    timeout_s = _resolve_timeout_seconds(tier, allow_paid=allow_paid)
+    sys_msg = system_instruction or _build_default_system_instruction(tier, allow_paid=eff_paid)
+    timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
 
     usage_state = repo.load_usage_quotas()
-    warnings: list[str] = [f"{k}: {v}" for k, v in search_res.tool_errors.items()]
-    for model in _ordered_models(repo, tier, allow_paid=allow_paid, usage_state=usage_state):
-        if not secrets.has_model_key(model, allow_paid=allow_paid):
-            continue
-        if model.is_deep_agent and tier != BrainTier.DEEP:
-            continue
-        gen_cfg = build_inference_generation_config(model, tier, allow_paid=allow_paid)
-        thinking = resolve_thinking_level(model, tier, allow_paid=allow_paid) or ""
-        attach_search = _should_attach_synthesis_grounding(
-            repo, model, tier, allow_paid=allow_paid, citations=combined_citations, usage_state=usage_state
+    slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
+        repo, secrets, tier, paid_allowed=eff_paid, require_structured=False, usage_state=usage_state
+    )
+    search_warnings = [f"{k}: {v}" for k, v in search_res.tool_errors.items()]
+
+    def _tools_for_slot(use_paid_slot: bool) -> Callable[[AIModelSpec], list[dict[str, Any]] | None]:
+        def _resolve(model: AIModelSpec) -> list[dict[str, Any]] | None:
+            if _should_attach_synthesis_grounding(
+                repo, model, tier, allow_paid=use_paid_slot, citations=combined_citations, usage_state=usage_state
+            ):
+                return [{"type": "google_search"}]
+            return None
+
+        return _resolve
+
+    if not slot1_cands and not slot2_cands:
+        snap = peek_usage_snapshot()
+        return _build_heuristic_answer(
+            query,
+            tier,
+            combined_citations,
+            pages,
+            search_warnings,
+            int((time.monotonic() - t0) * 1000),
+            tools_executed,
+            input_tokens=snap.input_tokens,
+            output_tokens=snap.output_tokens,
+            thought_tokens=snap.thought_tokens,
+            estimated_cost_usd=snap.cost_usd,
         )
-        synth_tools = [{"type": "google_search"}] if attach_search else None
-        if on_action:
-            t_lbl = f" · thinking={thinking}" if thinking else ""
-            g_lbl = " + Google Search" if attach_search else ""
-            on_action(f"🤖 Synthese via {model.name}{t_lbl}{g_lbl}...")
-        try:
-            try:
-                text, extra_cites, used_paid = _run_text_free_first(
-                    runner,
-                    secrets,
-                    model,
-                    full_prompt,
-                    system_instruction=sys_msg,
-                    timeout_seconds=timeout_s,
-                    tools=synth_tools,
-                    allow_paid=allow_paid,
-                    generation_config=gen_cfg,
-                    usage_state=usage_state,
-                    on_action=on_action,
-                )
-            except Exception as exc:
-                if synth_tools and not is_quota_error(exc):
-                    text, extra_cites, used_paid = _run_text_free_first(
-                        runner,
-                        secrets,
-                        model,
-                        full_prompt,
-                        system_instruction=sys_msg,
-                        timeout_seconds=timeout_s,
-                        tools=None,
-                        allow_paid=allow_paid,
-                        generation_config=gen_cfg,
-                        usage_state=usage_state,
-                        on_action=on_action,
-                    )
-                    synth_tools = None
-                else:
-                    raise
 
-            if synth_tools:
-                g_counts = pop_last_grounding_counts()
-                g_used = int(g_counts.get("google_search", 0))
-                if g_used > 0:
-                    record_quota_usage(repo, tool_counts={"gemini_google_search": g_used})
-                    gs_spec = repo.get_tool("gemini_google_search")
-                    if (
-                        allow_paid
-                        and gs_spec is not None
-                        and gs_spec.paid_cost_per_1k > 0
-                        and not evaluate_tool_quota(gs_spec, usage_state).is_free_available
-                    ):
-                        record_tool_usage_cost((gs_spec.paid_cost_per_1k * g_used) / 1000.0)
-                if "gemini_google_search" not in tools_executed:
-                    tools_executed.append("gemini_google_search")
+    s1_fn = lambda: _execute_text_slot_chain(  # noqa: E731
+        repo,
+        runner,
+        slot1_cands,
+        slot_name="Slot 1",
+        use_paid=slot1_paid,
+        prompt=full_prompt,
+        tier=tier,
+        system_instruction=sys_msg,
+        timeout_seconds=timeout_s,
+        tools_fn=_tools_for_slot(slot1_paid),
+        on_action=on_action,
+    )
+    s2_fn = (
+        lambda: _execute_text_slot_chain(  # noqa: E731
+            repo,
+            runner,
+            slot2_cands,
+            slot_name="Slot 2",
+            use_paid=slot2_paid,
+            prompt=full_prompt,
+            tier=tier,
+            system_instruction=sys_msg,
+            timeout_seconds=timeout_s,
+            tools_fn=_tools_for_slot(slot2_paid),
+            on_action=on_action,
+        )
+    ) if slot2_cands else None
 
-            if model.free_quota_limit > 0:
-                record_quota_usage(repo, model_counts={model.id: 1})
-            all_cites = list(combined_citations)
-            seen = {c.url for c in all_cites}
-            for ec in extra_cites:
-                if ec.url not in seen:
-                    all_cites.append(ec)
-                    seen.add(ec.url)
-            in_tok, out_tok, est_cost = peek_accumulated_usage()
-            thought_tok = peek_accumulated_thought_tokens()
-            eff_cost = est_cost if allow_paid else 0.0
-            return BrainGenerationResult(
-                text=text,
-                tier=tier,
-                model_used=model.id,
-                citations=all_cites,
-                tools_executed=tools_executed,
-                pages_fetched=len(pages),
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                thinking_level=thinking,
-                budget_mode="paid" if (used_paid or eff_cost > 0.0) else "free",
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                thought_tokens=thought_tok,
-                estimated_cost_usd=eff_cost,
-                warnings=warnings,
-            )
-        except Exception as exc:
-            warnings.append(f"{model.id}: {str(exc)[:140]}")
+    out1, out2, slot_warnings = run_parallel_slots(s1_fn, s2_fn)
+    all_warnings = [*search_warnings, *slot_warnings]
+    if out1 is None and out2 is None:
+        snap = peek_usage_snapshot()
+        return _build_heuristic_answer(
+            query,
+            tier,
+            combined_citations,
+            pages,
+            all_warnings,
+            int((time.monotonic() - t0) * 1000),
+            tools_executed,
+            input_tokens=snap.input_tokens,
+            output_tokens=snap.output_tokens,
+            thought_tokens=snap.thought_tokens,
+            estimated_cost_usd=snap.cost_usd,
+        )
 
-    in_tok, out_tok, est_cost = peek_accumulated_usage()
-    thought_tok = peek_accumulated_thought_tokens()
-    return _build_heuristic_answer(
-        query,
-        tier,
-        combined_citations,
-        pages,
-        warnings,
-        int((time.monotonic() - t0) * 1000),
-        tools_executed,
-        input_tokens=in_tok,
-        output_tokens=out_tok,
-        thought_tokens=thought_tok,
-        estimated_cost_usd=est_cost if allow_paid else 0.0,
+    merged = merge_text_outcomes(
+        out1,
+        out2,
+        original_prompt=full_prompt,
+        runner=runner,
+        tier=tier,
+        merge_candidates=merge_cands,
+        system_instruction=sys_msg,
+        timeout_seconds=timeout_s,
+        preserve_citations=True,
+        prior_warnings=all_warnings,
+        on_action=on_action,
+    )
+    if ((out1 and out1.used_grounding) or (out2 and out2.used_grounding)) and "gemini_google_search" not in tools_executed:
+        tools_executed.append("gemini_google_search")
+    all_cites = merge_citations(combined_citations, merged.citations)
+    snap = peek_usage_snapshot()
+    return BrainGenerationResult(
+        text=merged.text,
+        tier=tier,
+        model_used=merged.model_used,
+        models_used=merged.models_used,
+        merge_strategy=merged.merge_strategy,
+        slot_results_count=merged.slot_results_count,
+        citations=all_cites,
+        tools_executed=tools_executed,
+        pages_fetched=len(pages),
+        latency_ms=int((time.monotonic() - t0) * 1000),
+        thinking_level=merged.thinking_level,
+        budget_mode=compute_budget_mode(snap.events, snap.cost_usd),
+        input_tokens=snap.input_tokens,
+        output_tokens=snap.output_tokens,
+        thought_tokens=snap.thought_tokens,
+        estimated_cost_usd=snap.cost_usd,
+        warnings=merged.warnings,
     )

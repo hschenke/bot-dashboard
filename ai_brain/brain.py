@@ -26,7 +26,7 @@ from ai_brain.basic_check import run_basic_function_check
 from ai_brain.benchmark import BrainBenchmarkRunner
 from ai_brain.connection import encode_connection_key, resolve_connection_config
 from ai_brain.discovery import DiscoverySummary, auto_sync_catalog
-from ai_brain.enums import BrainTier, ProbeStatus, ToolCategory
+from ai_brain.enums import BrainTier, MediaKind, ProbeStatus, ToolCategory
 from ai_brain.exceptions import BrainAuthError, BrainValidationError
 from ai_brain.execution import (
     execute_tiered_ask,
@@ -36,7 +36,20 @@ from ai_brain.execution import (
     execute_tiered_structured_with_details,
     execute_tiered_text,
 )
-from ai_brain.llm_runner import UnifiedLLMRunner, pop_accumulated_usage, reset_usage_accumulator
+from ai_brain.llm_runner import (
+    UnifiedLLMRunner,
+    UsageSnapshot,
+    pop_accumulated_usage,
+    pop_usage_snapshot,
+    reset_usage_accumulator,
+)
+from ai_brain.media import (
+    DEFAULT_AUDIO_MIME_TYPE,
+    DEFAULT_IMAGE_MIME_TYPE,
+    execute_tiered_media_structured_with_details,
+    execute_tiered_media_text,
+    preview_media_sequences,
+)
 from ai_brain.models import (
     AIModelSpec,
     AppBrainPolicy,
@@ -47,10 +60,14 @@ from ai_brain.models import (
     BrainConfigSnapshot,
     BrainFetchedPage,
     BrainGenerationResult,
+    BrainMediaResult,
     BrainSearchResult,
     BrainSecrets,
     BrainStructuredResult,
     BrainVideoResult,
+    PaidBudgetPolicy,
+    PaidUsageRow,
+    PaidUsageSummary,
     SecretStatusEntry,
     TierSequenceConfig,
     ToolSpec,
@@ -60,7 +77,12 @@ from ai_brain.optimizer import DEFAULT_TEST_QUERY, DEFAULT_TEST_URL, optimize_ti
 from ai_brain.rate_limiter import LlmRateLimiter, get_global_rate_limiter
 from ai_brain.secrets_vault import encrypt_secret_value, validate_secret_env_name
 from ai_brain.security import validate_safe_external_url
-from ai_brain.storage import ACCESS_LOG_RETENTION_DAYS, BrainRepository, create_brain_repository
+from ai_brain.storage import (
+    ACCESS_LOG_RETENTION_DAYS,
+    BrainRepository,
+    compute_paid_spend_totals,
+    create_brain_repository,
+)
 from ai_brain.telemetry import (
     build_access_log_entry,
     detect_caller_app,
@@ -407,6 +429,9 @@ class AIWebsearchBrain:
             new_ps = [tid for tid in seq.paid_search_tool_sequence if tid not in drop_t]
             new_pe = [tid for tid in seq.paid_extractor_tool_sequence if tid not in drop_t]
             new_pm = [mid for mid in seq.paid_model_sequence if mid not in drop_m]
+            new_s1 = [mid for mid in seq.slot1_model_sequence if mid not in drop_m]
+            new_s2 = [mid for mid in seq.slot2_model_sequence if mid not in drop_m]
+            new_mg = [mid for mid in seq.merge_model_sequence if mid not in drop_m]
             new_use_deep = seq.tier == BrainTier.DEEP and any(mid in deep_ids for mid in new_m)
             new_paid_deep = seq.tier == BrainTier.DEEP and any(mid in deep_ids for mid in new_pm)
             rationale_stale = any(
@@ -419,6 +444,9 @@ class AIWebsearchBrain:
                 or new_ps != seq.paid_search_tool_sequence
                 or new_pe != seq.paid_extractor_tool_sequence
                 or new_pm != seq.paid_model_sequence
+                or new_s1 != seq.slot1_model_sequence
+                or new_s2 != seq.slot2_model_sequence
+                or new_mg != seq.merge_model_sequence
                 or new_use_deep != seq.use_deep_agent
                 or new_paid_deep != seq.paid_use_deep_agent
                 or rationale_stale
@@ -427,7 +455,16 @@ class AIWebsearchBrain:
                     seq.optimization_rationale
                     if seq.manual_override and not rationale_stale
                     else _format_rationale(
-                        seq.tier, new_s, new_m, all_tools, all_models, usage_state, paid_model_ids=new_pm
+                        seq.tier,
+                        new_s,
+                        new_m,
+                        all_tools,
+                        all_models,
+                        usage_state,
+                        paid_model_ids=new_pm,
+                        slot1_ids=new_s1,
+                        slot2_ids=new_s2,
+                        merge_ids=new_mg,
                     )
                 )
                 self._repo.upsert_sequence(
@@ -439,6 +476,9 @@ class AIWebsearchBrain:
                             "paid_search_tool_sequence": new_ps,
                             "paid_extractor_tool_sequence": new_pe,
                             "paid_model_sequence": new_pm,
+                            "slot1_model_sequence": new_s1,
+                            "slot2_model_sequence": new_s2,
+                            "merge_model_sequence": new_mg,
                             "use_deep_agent": new_use_deep,
                             "paid_use_deep_agent": new_paid_deep,
                             "optimization_rationale": new_rationale,
@@ -978,10 +1018,11 @@ class AIWebsearchBrain:
         manifest_url: str = "",
         *,
         verify_discovered: bool = True,
-        include_paid: bool = False,
+        include_paid: bool | None = None,
         include_quota_tools: bool = False,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> DiscoverySummary:
+        eff_paid = self._resolve_paid_availability()[0] if include_paid is None else bool(include_paid)
         return auto_sync_catalog(
             self._repo,
             self._secrets,
@@ -989,7 +1030,7 @@ class AIWebsearchBrain:
             manifest_url=manifest_url,
             runner=self._runner,
             verify_discovered=verify_discovered,
-            include_paid=include_paid,
+            include_paid=eff_paid,
             include_quota_tools=include_quota_tools,
             on_progress=on_progress,
         )
@@ -1000,16 +1041,17 @@ class AIWebsearchBrain:
         test_query: str = DEFAULT_TEST_QUERY,
         test_url: str = DEFAULT_TEST_URL,
         force_overwrite_sequences: bool = False,
-        include_paid: bool = False,
+        include_paid: bool | None = None,
         include_quota_tools: bool = False,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> BenchmarkReport:
+        eff_paid = self._resolve_paid_availability()[0] if include_paid is None else bool(include_paid)
         runner = BrainBenchmarkRunner(self._repo, self._secrets, self._runner)
         return runner.run_benchmark(
             test_query=test_query,
             test_url=test_url,
             force_overwrite_sequences=force_overwrite_sequences,
-            include_paid=include_paid,
+            include_paid=eff_paid,
             include_quota_tools=include_quota_tools,
             on_progress=on_progress,
         )
@@ -1017,16 +1059,17 @@ class AIWebsearchBrain:
     def run_basic_check(
         self,
         *,
-        include_paid: bool = False,
+        include_paid: bool | None = None,
         test_query: str = DEFAULT_TEST_QUERY,
         test_url: str = DEFAULT_TEST_URL,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> BasicCheckReport:
-        """Prüft alle Brain-Funktionen (Search, Fetch, Text, Structured, Ask) für Free & optional Paid Best-P/L."""
+        """Prüft alle Brain-Funktionen (Search, Fetch, Text, Structured, Ask) für Free & optional Paid."""
         self._refresh_runtime_secrets()
+        eff_paid = self._resolve_paid_availability()[0] if include_paid is None else bool(include_paid)
         return run_basic_function_check(
             self,
-            include_paid=include_paid,
+            include_paid=eff_paid,
             test_query=test_query,
             test_url=test_url,
             on_progress=on_progress,
@@ -1043,11 +1086,13 @@ class AIWebsearchBrain:
         run_unblock: bool = True,
         run_prune: bool = True,
         run_basic_check: bool = True,
-        include_paid: bool = False,
+        include_paid: bool | None = None,
         include_quota_tools: bool = False,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> PipelineSummary:
         """Führt den kombinierten AI-Brain-Ablauf aus (Discover → Benchmark → Unblock → Prune → Basic Check)."""
+        self._refresh_runtime_secrets()
+        eff_paid = self._resolve_paid_availability()[0] if include_paid is None else bool(include_paid)
         steps: list[tuple[str, float]] = [
             (name, weight)
             for name, enabled, weight in (
@@ -1090,7 +1135,7 @@ class AIWebsearchBrain:
                 cb(0.05, "Prüfe Quota-Recovery & neue Modelle/Tools...")
                 discovery = self.auto_sync(
                     verify_discovered=True,
-                    include_paid=include_paid,
+                    include_paid=eff_paid,
                     include_quota_tools=include_quota_tools,
                     on_progress=cb,
                 )
@@ -1100,7 +1145,7 @@ class AIWebsearchBrain:
                 cb = _slice_cb(cursor, span, f"{step_idx}/{total_steps} Benchmark")
                 cb(0.05, "Teste aktive Modelle & Tools live...")
                 benchmark = self.run_benchmark(
-                    include_paid=include_paid,
+                    include_paid=eff_paid,
                     include_quota_tools=include_quota_tools,
                     on_progress=cb,
                 )
@@ -1117,10 +1162,10 @@ class AIWebsearchBrain:
                 cb(1.0, "Bereinigung & Sequenz-Optimierung abgeschlossen.")
                 executed.append("prune")
             elif step_name == "basic_check":
-                mode_lbl = "Free + Paid Best-P/L" if include_paid else "Free $0"
+                mode_lbl = "Hybrid Free+Paid" if eff_paid else "Free $0"
                 cb = _slice_cb(cursor, span, f"{step_idx}/{total_steps} Basic Check")
                 cb(0.05, f"Prüfe alle Kernfunktionen ({mode_lbl})...")
-                basic_check = self.run_basic_check(include_paid=include_paid, on_progress=cb)
+                basic_check = self.run_basic_check(include_paid=eff_paid, on_progress=cb)
                 for failed_item in basic_check.items:
                     if not failed_item.passed:
                         warnings.append(f"Basic Check {failed_item.label}: {failed_item.details}")
@@ -1143,7 +1188,90 @@ class AIWebsearchBrain:
     def get_latest_benchmark(self) -> BenchmarkReport | None:
         return self._repo.get_latest_benchmark()
 
-    # --- Zugriffs-Logs (Wann, Wer, Wo, Wie, Budget, Verbrauch & Erfolg; auto-90T) ---
+    # --- Paid-Budget, Verbrauchs-Rollups & Zugriffs-Logs ---
+    def get_paid_budget_policy(self) -> PaidBudgetPolicy:
+        """Liefert die globale Paid-Steuerung und das monatliche USD-Budgetlimit."""
+        return self._repo.get_paid_budget_policy()
+
+    def set_paid_budget_policy(self, policy: PaidBudgetPolicy) -> PaidBudgetPolicy:
+        """Aktualisiert die globale Paid-Steuerung & Budgetgrenze (nur Dashboard-Admin)."""
+        self._require_admin()
+        saved = self._repo.save_paid_budget_policy(policy)
+        state_lbl = "aktiv" if saved.paid_enabled else "pausiert"
+        lim_lbl = f"${saved.monthly_limit_usd:.2f}/Mo" if saved.monthly_limit_usd > 0 else "unbegrenzt"
+        self._record_access(
+            action="budget_policy_update",
+            status="Success",
+            allow_paid=False,
+            summary=f"Paid {state_lbl} · Limit {lim_lbl} · Warnung {saved.warning_threshold_pct}%",
+        )
+        return saved
+
+    def _resolve_paid_availability(self, *, free_only: bool = False) -> tuple[bool, str]:
+        """Prüft, ob Paid-Slots genutzt werden dürfen (Keys + globaler Schalter + Monatslimit)."""
+        if free_only:
+            return False, "Nur-Free-Modus aktiv (`free_only=True`)."
+        paid_keys = self._secrets.list_configured_paid_key_envs()
+        if not paid_keys:
+            return False, "Kein expliziter Paid-API-Key (`*_PAID_API_KEY`) konfiguriert."
+        policy = self._repo.get_paid_budget_policy()
+        if not policy.paid_enabled:
+            return False, "Paid-Modelle sind im Dashboard global pausiert."
+        if policy.monthly_limit_usd > 0.0:
+            _, month_usd, _, _ = self._repo.get_paid_spend_totals()
+            if month_usd >= policy.monthly_limit_usd:
+                return False, f"Monats-Limit (${policy.monthly_limit_usd:.2f}) erreicht."
+        return True, ""
+
+    def get_paid_usage_summary(
+        self,
+        *,
+        usage_daily: list[PaidUsageRow] | None = None,
+        policy: PaidBudgetPolicy | None = None,
+    ) -> PaidUsageSummary:
+        """Liefert die konsolidierte Paid-Verbrauchsübersicht für das Dashboard."""
+        rows = usage_daily if usage_daily is not None else self._repo.list_usage_daily(limit=2000)
+        pol = policy if policy is not None else self._repo.get_paid_budget_policy()
+        paid_rows = [r for r in rows if r.budget_kind == "paid"]
+        today_usd, month_usd, last_30d_usd, total_usd = compute_paid_spend_totals(paid_rows)
+        paid_keys = self._secrets.list_configured_paid_key_envs()
+        if not paid_keys:
+            is_active, reason = False, "Kein Paid-API-Key (`*_PAID_API_KEY`) konfiguriert."
+        elif not pol.paid_enabled:
+            is_active, reason = False, "Paid-Modelle global pausiert."
+        elif pol.monthly_limit_usd > 0.0 and month_usd >= pol.monthly_limit_usd:
+            is_active, reason = False, f"Monats-Limit (${pol.monthly_limit_usd:.2f}) erreicht."
+        else:
+            is_active, reason = True, ""
+        return PaidUsageSummary(
+            today_usd=today_usd,
+            current_month_usd=month_usd,
+            last_30d_usd=last_30d_usd,
+            total_usd=total_usd,
+            total_paid_calls=sum(r.call_count for r in paid_rows),
+            total_paid_input_tokens=sum(r.input_tokens for r in paid_rows),
+            total_paid_output_tokens=sum(r.output_tokens for r in paid_rows),
+            total_paid_thought_tokens=sum(r.thought_tokens for r in paid_rows),
+            budget_policy=pol,
+            paid_keys_configured=paid_keys,
+            is_paid_active=is_active,
+            paid_block_reason=reason,
+            rows=paid_rows,
+        )
+
+    def _record_usage_from_snapshot(self, *, action: str, tier: str, snap: UsageSnapshot) -> None:
+        if not snap.events:
+            return
+        try:
+            self._repo.record_usage_events(
+                caller_app=self._caller_app,
+                tier=tier,
+                action=action,
+                events=snap.events,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Usage-Rollup übersprungen: %s", exc)
+
     def _record_access(
         self,
         *,
@@ -1151,6 +1279,7 @@ class AIWebsearchBrain:
         status: str,
         tier: str = "",
         allow_paid: bool = False,
+        budget_mode: str = "",
         latency_ms: int = 0,
         model_used: str = "",
         tools_used: list[str] | tuple[str, ...] = (),
@@ -1168,6 +1297,7 @@ class AIWebsearchBrain:
                 status=status,
                 tier=tier,
                 allow_paid=allow_paid,
+                budget_mode=budget_mode,
                 latency_ms=latency_ms,
                 model_used=model_used,
                 tools_used=tools_used,
@@ -1230,11 +1360,13 @@ class AIWebsearchBrain:
     def _resolve_call_policy(
         self,
         tier: BrainTier | str,
-        allow_paid: bool | None,
+        allow_paid: bool | None = None,
         *,
         for_search: bool = False,
         use_maps: bool | None = None,
+        free_only: bool = False,
     ) -> tuple[BrainTier, bool, bool | None]:
+        _ = allow_paid  # Deprecated: Free+Paid-Hybridsteuerung erfolgt nun automatisch je Modus & Vault-Keys.
         raw_tier = tier.strip().lower() if isinstance(tier, str) else tier
         use_policy = raw_tier == "auto"
         policy = self.get_app_policy() if use_policy else None
@@ -1243,9 +1375,7 @@ class AIWebsearchBrain:
             if policy is not None
             else (raw_tier if isinstance(raw_tier, BrainTier) else BrainTier(raw_tier))
         )
-        resolved_paid = (
-            bool(policy.allow_paid) if (allow_paid is None and policy is not None) else bool(allow_paid)
-        )
+        resolved_paid = False if for_search else self._resolve_paid_availability(free_only=free_only)[0]
         resolved_maps = (
             policy.resolved_use_maps if (use_maps is None and policy is not None) else use_maps
         )
@@ -1260,6 +1390,7 @@ class AIWebsearchBrain:
         language: str = "de",
         max_results: int = 8,
         allow_paid: bool | None = None,
+        free_only: bool = False,
         use_maps: bool | None = None,
         latitude: float | None = None,
         longitude: float | None = None,
@@ -1267,7 +1398,7 @@ class AIWebsearchBrain:
     ) -> BrainSearchResult:
         started = time.monotonic()
         tier_enum, eff_paid, eff_maps = self._resolve_call_policy(
-            tier, allow_paid, for_search=True, use_maps=use_maps
+            tier, allow_paid, for_search=True, use_maps=use_maps, free_only=free_only
         )
         reset_usage_accumulator()
         try:
@@ -1279,27 +1410,29 @@ class AIWebsearchBrain:
                 language=language,
                 max_results=max_results,
                 runner=self._runner,
-                allow_paid=eff_paid,
+                allow_paid=False,
                 use_maps=eff_maps,
                 latitude=latitude,
                 longitude=longitude,
                 on_action=on_action,
             )
         except Exception as exc:
-            in_tok, out_tok, est_cost = pop_accumulated_usage()
+            snap = pop_usage_snapshot()
+            self._record_usage_from_snapshot(action="search", tier=tier_enum.value, snap=snap)
             self._record_access(
                 action="search",
                 status="Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                estimated_cost_usd=est_cost,
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                estimated_cost_usd=snap.cost_usd,
                 summary=f"{query[:60]} · {exc}",
             )
             raise
-        in_tok, out_tok, est_cost = pop_accumulated_usage()
+        snap = pop_usage_snapshot()
+        self._record_usage_from_snapshot(action="search", tier=res.tier.value, snap=snap)
         self._record_access(
             action="search",
             status="Success",
@@ -1308,29 +1441,35 @@ class AIWebsearchBrain:
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             tools_used=res.tools_executed,
             result_count=len(res.citations),
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            estimated_cost_usd=est_cost,
+            input_tokens=snap.input_tokens,
+            output_tokens=snap.output_tokens,
+            estimated_cost_usd=snap.cost_usd,
             summary=f"{len(res.citations)} Treffer · {query[:90]}",
         )
         return res
 
-    def fetch_page(self, url: str, *, allow_paid: bool | None = None) -> BrainFetchedPage:
+    def fetch_page(
+        self,
+        url: str,
+        *,
+        allow_paid: bool | None = None,
+        free_only: bool = False,
+    ) -> BrainFetchedPage:
+        _ = (allow_paid, free_only)
         started = time.monotonic()
-        eff_paid = bool(allow_paid)
         clean_url = (url or "").strip()
         if not clean_url:
             raise BrainValidationError("URL für fetch_page darf nicht leer sein.")
         safe_target = sanitize_url_for_log(clean_url)
         reset_usage_accumulator()
         try:
-            res = execute_tiered_fetch_page(self._repo, self._secrets, clean_url, allow_paid=eff_paid)
+            res = execute_tiered_fetch_page(self._repo, self._secrets, clean_url, allow_paid=False)
         except Exception as exc:
             in_tok, out_tok, est_cost = pop_accumulated_usage()
             self._record_access(
                 action="fetch_page",
                 status="Failed",
-                allow_paid=eff_paid,
+                allow_paid=False,
                 latency_ms=int((time.monotonic() - started) * 1000),
                 input_tokens=in_tok,
                 output_tokens=out_tok,
@@ -1342,7 +1481,7 @@ class AIWebsearchBrain:
         self._record_access(
             action="fetch_page",
             status="Success",
-            allow_paid=eff_paid,
+            allow_paid=False,
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             tools_used=[res.extractor_used] if res.extractor_used else [],
             result_count=len(res.text_content),
@@ -1360,10 +1499,13 @@ class AIWebsearchBrain:
         tier: BrainTier | str = BrainTier.FAST,
         system_instruction: str = "",
         allow_paid: bool | None = None,
+        free_only: bool = False,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainGenerationResult:
         started = time.monotonic()
-        tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
+        tier_enum, eff_paid, _ = self._resolve_call_policy(
+            tier, allow_paid, for_search=False, free_only=free_only
+        )
         reset_usage_accumulator()
         try:
             res = execute_tiered_text(
@@ -1373,35 +1515,39 @@ class AIWebsearchBrain:
                 prompt,
                 tier=tier_enum,
                 system_instruction=system_instruction,
-                allow_paid=eff_paid,
+                paid_allowed=eff_paid,
                 on_action=on_action,
             )
         except Exception as exc:
-            in_tok, out_tok, est_cost = pop_accumulated_usage()
+            snap = pop_usage_snapshot()
+            self._record_usage_from_snapshot(action="generate_text", tier=tier_enum.value, snap=snap)
             self._record_access(
                 action="generate_text",
                 status="Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                estimated_cost_usd=est_cost,
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                estimated_cost_usd=snap.cost_usd,
                 summary=f"Prompt ({len(prompt)} Zeichen) · {exc}",
             )
             raise
-        in_tok, out_tok, est_cost = pop_accumulated_usage()
+        snap = pop_usage_snapshot()
+        self._record_usage_from_snapshot(action="generate_text", tier=res.tier.value, snap=snap)
+        used_paid = res.budget_mode in {"paid", "hybrid"} or res.estimated_cost_usd > 0.0
         self._record_access(
             action="generate_text",
             status="Success",
             tier=res.tier.value,
-            allow_paid=eff_paid,
+            allow_paid=used_paid,
+            budget_mode=res.budget_mode,
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             model_used=res.model_used,
             result_count=len(res.text),
-            input_tokens=res.input_tokens or in_tok,
-            output_tokens=res.output_tokens or out_tok,
-            estimated_cost_usd=res.estimated_cost_usd or est_cost,
+            input_tokens=res.input_tokens or snap.input_tokens,
+            output_tokens=res.output_tokens or snap.output_tokens,
+            estimated_cost_usd=res.estimated_cost_usd or snap.cost_usd,
             summary=f"Antwort ({len(res.text)} Zeichen)",
         )
         return res
@@ -1414,9 +1560,12 @@ class AIWebsearchBrain:
         tier: BrainTier | str = BrainTier.FAST,
         system_instruction: str = "",
         allow_paid: bool | None = None,
+        free_only: bool = False,
     ) -> tuple[ModelT, str]:
         started = time.monotonic()
-        tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
+        tier_enum, eff_paid, _ = self._resolve_call_policy(
+            tier, allow_paid, for_search=False, free_only=free_only
+        )
         schema_name = getattr(schema_cls, "__name__", "Schema")
         reset_usage_accumulator()
         try:
@@ -1428,34 +1577,43 @@ class AIWebsearchBrain:
                 schema_cls,
                 tier=tier_enum,
                 system_instruction=system_instruction,
-                allow_paid=eff_paid,
+                paid_allowed=eff_paid,
             )
         except Exception as exc:
-            in_tok, out_tok, est_cost = pop_accumulated_usage()
+            snap = pop_usage_snapshot()
+            self._record_usage_from_snapshot(action="generate_structured", tier=tier_enum.value, snap=snap)
             self._record_access(
                 action="generate_structured",
                 status="Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                estimated_cost_usd=est_cost,
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                estimated_cost_usd=snap.cost_usd,
                 summary=f"Schema: {schema_name} · {exc}",
             )
             raise
-        in_tok, out_tok, est_cost = pop_accumulated_usage()
+        snap = pop_usage_snapshot()
+        self._record_usage_from_snapshot(action="generate_structured", tier=tier_enum.value, snap=snap)
+        has_paid = snap.cost_usd > 0.0 or any(ev.is_paid for ev in snap.events)
+        b_mode = (
+            "hybrid"
+            if (has_paid and any(not ev.is_paid for ev in snap.events))
+            else ("paid" if has_paid else "free")
+        )
         self._record_access(
             action="generate_structured",
             status="Success",
             tier=tier_enum.value,
-            allow_paid=eff_paid,
+            allow_paid=has_paid,
+            budget_mode=b_mode,
             latency_ms=int((time.monotonic() - started) * 1000),
             model_used=model_used,
             result_count=1,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            estimated_cost_usd=est_cost,
+            input_tokens=snap.input_tokens,
+            output_tokens=snap.output_tokens,
+            estimated_cost_usd=snap.cost_usd,
             summary=f"Schema: {schema_name}",
         )
         return obj, model_used
@@ -1468,10 +1626,13 @@ class AIWebsearchBrain:
         tier: BrainTier | str = BrainTier.FAST,
         system_instruction: str = "",
         allow_paid: bool | None = None,
+        free_only: bool = False,
     ) -> BrainStructuredResult[ModelT]:
         """Erzeugt strukturiertes Pydantic-JSON inkl. direkter Token-, Thinking- & Kosten-Telemetrie."""
         started = time.monotonic()
-        tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
+        tier_enum, eff_paid, _ = self._resolve_call_policy(
+            tier, allow_paid, for_search=False, free_only=free_only
+        )
         schema_name = getattr(schema_cls, "__name__", "Schema")
         reset_usage_accumulator()
         try:
@@ -1483,36 +1644,217 @@ class AIWebsearchBrain:
                 schema_cls,
                 tier=tier_enum,
                 system_instruction=system_instruction,
-                allow_paid=eff_paid,
+                paid_allowed=eff_paid,
             )
         except Exception as exc:
-            in_tok, out_tok, est_cost = pop_accumulated_usage()
+            snap = pop_usage_snapshot()
+            self._record_usage_from_snapshot(action="generate_structured", tier=tier_enum.value, snap=snap)
             self._record_access(
                 action="generate_structured",
                 status="Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                estimated_cost_usd=est_cost,
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                estimated_cost_usd=snap.cost_usd,
                 summary=f"Schema: {schema_name} · {exc}",
             )
             raise
-        in_tok, out_tok, est_cost = pop_accumulated_usage()
-        used_paid = res.budget_mode == "paid"
+        snap = pop_usage_snapshot()
+        self._record_usage_from_snapshot(action="generate_structured", tier=res.tier.value, snap=snap)
+        used_paid = res.budget_mode in {"paid", "hybrid"} or res.estimated_cost_usd > 0.0
         self._record_access(
             action="generate_structured",
             status="Success",
             tier=res.tier.value,
             allow_paid=used_paid,
+            budget_mode=res.budget_mode,
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             model_used=res.model_used,
             result_count=1,
-            input_tokens=res.input_tokens or in_tok,
-            output_tokens=res.output_tokens or out_tok,
-            estimated_cost_usd=res.estimated_cost_usd if used_paid else 0.0,
+            input_tokens=res.input_tokens or snap.input_tokens,
+            output_tokens=res.output_tokens or snap.output_tokens,
+            estimated_cost_usd=res.estimated_cost_usd or snap.cost_usd,
             summary=f"Schema: {schema_name}",
+        )
+        return res
+
+    def analyze_media_structured_with_details(
+        self,
+        source: str | Path | bytes,
+        prompt: str,
+        schema_cls: type[ModelT],
+        *,
+        media_kind: MediaKind,
+        mime_type: str = "",
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        allow_paid: bool | None = None,
+        free_only: bool = False,
+        on_action: Callable[[str], None] | None = None,
+    ) -> BrainMediaResult[ModelT]:
+        """Analysiert Video/Audio/Bild multimodal via Gemini und liefert Schema + direkte Telemetrie."""
+        started = time.monotonic()
+        tier_enum, eff_paid, _ = self._resolve_call_policy(
+            tier, allow_paid, for_search=False, free_only=free_only
+        )
+        schema_name = getattr(schema_cls, "__name__", "Schema")
+        file_label = (
+            f"{media_kind.value}_bytes"
+            if isinstance(source, (bytes, bytearray))
+            else (Path(source).name[:40] or media_kind.value)
+        )
+        action_name = f"analyze_{media_kind.value}_structured"
+        reset_usage_accumulator()
+        try:
+            if media_kind == MediaKind.VIDEO and isinstance(source, (str, Path)):
+                res: BrainMediaResult[ModelT] = execute_tiered_video_structured_with_details(
+                    self._repo,
+                    self._secrets,
+                    self._runner,
+                    source,
+                    prompt,
+                    schema_cls,
+                    mime_type=mime_type or DEFAULT_VIDEO_MIME_TYPE,
+                    tier=tier_enum,
+                    system_instruction=system_instruction,
+                    paid_allowed=eff_paid,
+                    on_action=on_action,
+                )
+            else:
+                res = execute_tiered_media_structured_with_details(
+                    self._repo,
+                    self._secrets,
+                    self._runner,
+                    source,
+                    prompt,
+                    schema_cls,
+                    media_kind=media_kind,
+                    mime_type=mime_type,
+                    tier=tier_enum,
+                    system_instruction=system_instruction,
+                    paid_allowed=eff_paid,
+                    on_action=on_action,
+                )
+        except Exception as exc:
+            snap = pop_usage_snapshot()
+            self._record_usage_from_snapshot(action=action_name, tier=tier_enum.value, snap=snap)
+            self._record_access(
+                action=action_name,
+                status="Failed",
+                tier=tier_enum.value,
+                allow_paid=eff_paid,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                estimated_cost_usd=snap.cost_usd,
+                summary=f"{file_label} ({schema_name}) · {exc}",
+            )
+            raise
+        snap = pop_usage_snapshot()
+        self._record_usage_from_snapshot(action=action_name, tier=res.tier.value, snap=snap)
+        used_paid = res.budget_mode in {"paid", "hybrid"} or res.estimated_cost_usd > 0.0
+        self._record_access(
+            action=action_name,
+            status="Success",
+            tier=res.tier.value,
+            allow_paid=used_paid,
+            budget_mode=res.budget_mode,
+            latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
+            model_used=res.model_used,
+            result_count=1,
+            input_tokens=res.input_tokens or snap.input_tokens,
+            output_tokens=res.output_tokens or snap.output_tokens,
+            estimated_cost_usd=res.estimated_cost_usd or snap.cost_usd,
+            summary=f"{file_label} · Schema: {schema_name}",
+        )
+        return res
+
+    def analyze_media_text(
+        self,
+        source: str | Path | bytes,
+        prompt: str,
+        *,
+        media_kind: MediaKind,
+        mime_type: str = "",
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        allow_paid: bool | None = None,
+        free_only: bool = False,
+        on_action: Callable[[str], None] | None = None,
+    ) -> BrainGenerationResult:
+        """Analysiert Video/Audio/Bild multimodal via Gemini und liefert freien Text."""
+        started = time.monotonic()
+        tier_enum, eff_paid, _ = self._resolve_call_policy(
+            tier, allow_paid, for_search=False, free_only=free_only
+        )
+        file_label = (
+            f"{media_kind.value}_bytes"
+            if isinstance(source, (bytes, bytearray))
+            else (Path(source).name[:40] or media_kind.value)
+        )
+        action_name = f"analyze_{media_kind.value}_text"
+        reset_usage_accumulator()
+        try:
+            if media_kind == MediaKind.VIDEO and isinstance(source, (str, Path)):
+                res = execute_tiered_video_text(
+                    self._repo,
+                    self._secrets,
+                    self._runner,
+                    source,
+                    prompt,
+                    mime_type=mime_type or DEFAULT_VIDEO_MIME_TYPE,
+                    tier=tier_enum,
+                    system_instruction=system_instruction,
+                    paid_allowed=eff_paid,
+                    on_action=on_action,
+                )
+            else:
+                res = execute_tiered_media_text(
+                    self._repo,
+                    self._secrets,
+                    self._runner,
+                    source,
+                    prompt,
+                    media_kind=media_kind,
+                    mime_type=mime_type,
+                    tier=tier_enum,
+                    system_instruction=system_instruction,
+                    paid_allowed=eff_paid,
+                    on_action=on_action,
+                )
+        except Exception as exc:
+            snap = pop_usage_snapshot()
+            self._record_usage_from_snapshot(action=action_name, tier=tier_enum.value, snap=snap)
+            self._record_access(
+                action=action_name,
+                status="Failed",
+                tier=tier_enum.value,
+                allow_paid=eff_paid,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                estimated_cost_usd=snap.cost_usd,
+                summary=f"{file_label} · {exc}",
+            )
+            raise
+        snap = pop_usage_snapshot()
+        self._record_usage_from_snapshot(action=action_name, tier=res.tier.value, snap=snap)
+        used_paid = res.budget_mode in {"paid", "hybrid"} or res.estimated_cost_usd > 0.0
+        self._record_access(
+            action=action_name,
+            status="Success",
+            tier=res.tier.value,
+            allow_paid=used_paid,
+            budget_mode=res.budget_mode,
+            latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
+            model_used=res.model_used,
+            result_count=len(res.text),
+            input_tokens=res.input_tokens or snap.input_tokens,
+            output_tokens=res.output_tokens or snap.output_tokens,
+            estimated_cost_usd=res.estimated_cost_usd or snap.cost_usd,
+            summary=f"{file_label} ({len(res.text)} Zeichen)",
         )
         return res
 
@@ -1526,58 +1868,23 @@ class AIWebsearchBrain:
         tier: BrainTier | str = BrainTier.FAST,
         system_instruction: str = "",
         allow_paid: bool | None = None,
+        free_only: bool = False,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainVideoResult[ModelT]:
         """Analysiert eine Videodatei multimodal via Gemini und liefert Schema + direkte Telemetrie."""
-        started = time.monotonic()
-        tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
-        schema_name = getattr(schema_cls, "__name__", "Schema")
-        file_label = Path(video_path).name[:40] or "video"
-        reset_usage_accumulator()
-        try:
-            res = execute_tiered_video_structured_with_details(
-                self._repo,
-                self._secrets,
-                self._runner,
-                video_path,
-                prompt,
-                schema_cls,
-                mime_type=mime_type,
-                tier=tier_enum,
-                system_instruction=system_instruction,
-                allow_paid=eff_paid,
-                on_action=on_action,
-            )
-        except Exception as exc:
-            in_tok, out_tok, est_cost = pop_accumulated_usage()
-            self._record_access(
-                action="analyze_video_structured",
-                status="Failed",
-                tier=tier_enum.value,
-                allow_paid=eff_paid,
-                latency_ms=int((time.monotonic() - started) * 1000),
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                estimated_cost_usd=est_cost,
-                summary=f"{file_label} ({schema_name}) · {exc}",
-            )
-            raise
-        in_tok, out_tok, est_cost = pop_accumulated_usage()
-        used_paid = res.budget_mode == "paid"
-        self._record_access(
-            action="analyze_video_structured",
-            status="Success",
-            tier=res.tier.value,
-            allow_paid=used_paid,
-            latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
-            model_used=res.model_used,
-            result_count=1,
-            input_tokens=res.input_tokens or in_tok,
-            output_tokens=res.output_tokens or out_tok,
-            estimated_cost_usd=res.estimated_cost_usd if used_paid else 0.0,
-            summary=f"{file_label} · Schema: {schema_name}",
+        res = self.analyze_media_structured_with_details(
+            video_path,
+            prompt,
+            schema_cls,
+            media_kind=MediaKind.VIDEO,
+            mime_type=mime_type,
+            tier=tier,
+            system_instruction=system_instruction,
+            allow_paid=allow_paid,
+            free_only=free_only,
+            on_action=on_action,
         )
-        return res
+        return res if isinstance(res, BrainVideoResult) else BrainVideoResult(**res.model_dump())
 
     def analyze_video_structured(
         self,
@@ -1589,6 +1896,7 @@ class AIWebsearchBrain:
         tier: BrainTier | str = BrainTier.FAST,
         system_instruction: str = "",
         allow_paid: bool | None = None,
+        free_only: bool = False,
         on_action: Callable[[str], None] | None = None,
     ) -> tuple[ModelT, str]:
         """Analysiert eine Videodatei multimodal über Gemini und liefert ein Pydantic-Schema."""
@@ -1600,6 +1908,7 @@ class AIWebsearchBrain:
             tier=tier,
             system_instruction=system_instruction,
             allow_paid=allow_paid,
+            free_only=free_only,
             on_action=on_action,
         )
         return res.parsed, res.model_used
@@ -1613,55 +1922,178 @@ class AIWebsearchBrain:
         tier: BrainTier | str = BrainTier.FAST,
         system_instruction: str = "",
         allow_paid: bool | None = None,
+        free_only: bool = False,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainGenerationResult:
         """Analysiert eine Videodatei multimodal über Gemini und liefert freien Text."""
-        started = time.monotonic()
-        tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
-        file_label = Path(video_path).name[:40] or "video"
-        reset_usage_accumulator()
-        try:
-            res = execute_tiered_video_text(
-                self._repo,
-                self._secrets,
-                self._runner,
-                video_path,
-                prompt,
-                mime_type=mime_type,
-                tier=tier_enum,
-                system_instruction=system_instruction,
-                allow_paid=eff_paid,
-                on_action=on_action,
-            )
-        except Exception as exc:
-            in_tok, out_tok, est_cost = pop_accumulated_usage()
-            self._record_access(
-                action="analyze_video_text",
-                status="Failed",
-                tier=tier_enum.value,
-                allow_paid=eff_paid,
-                latency_ms=int((time.monotonic() - started) * 1000),
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                estimated_cost_usd=est_cost,
-                summary=f"{file_label} · {exc}",
-            )
-            raise
-        in_tok, out_tok, est_cost = pop_accumulated_usage()
-        self._record_access(
-            action="analyze_video_text",
-            status="Success",
-            tier=res.tier.value,
-            allow_paid=eff_paid,
-            latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
-            model_used=res.model_used,
-            result_count=len(res.text),
-            input_tokens=res.input_tokens or in_tok,
-            output_tokens=res.output_tokens or out_tok,
-            estimated_cost_usd=res.estimated_cost_usd or est_cost,
-            summary=f"{file_label} ({len(res.text)} Zeichen)",
+        return self.analyze_media_text(
+            video_path,
+            prompt,
+            media_kind=MediaKind.VIDEO,
+            mime_type=mime_type,
+            tier=tier,
+            system_instruction=system_instruction,
+            allow_paid=allow_paid,
+            free_only=free_only,
+            on_action=on_action,
         )
-        return res
+
+    def analyze_audio_structured_with_details(
+        self,
+        source: str | Path | bytes,
+        prompt: str,
+        schema_cls: type[ModelT],
+        *,
+        mime_type: str = "",
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        free_only: bool = False,
+        on_action: Callable[[str], None] | None = None,
+    ) -> BrainMediaResult[ModelT]:
+        """Analysiert Audio (Pfad oder Bytes) multimodal via Gemini inkl. Telemetrie."""
+        return self.analyze_media_structured_with_details(
+            source,
+            prompt,
+            schema_cls,
+            media_kind=MediaKind.AUDIO,
+            mime_type=mime_type or DEFAULT_AUDIO_MIME_TYPE if isinstance(source, (bytes, bytearray)) else mime_type,
+            tier=tier,
+            system_instruction=system_instruction,
+            free_only=free_only,
+            on_action=on_action,
+        )
+
+    def analyze_audio_structured(
+        self,
+        source: str | Path | bytes,
+        prompt: str,
+        schema_cls: type[ModelT],
+        *,
+        mime_type: str = "",
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        free_only: bool = False,
+        on_action: Callable[[str], None] | None = None,
+    ) -> tuple[ModelT, str]:
+        """Analysiert Audio multimodal und liefert `(parsed, model_used)`."""
+        res = self.analyze_audio_structured_with_details(
+            source,
+            prompt,
+            schema_cls,
+            mime_type=mime_type,
+            tier=tier,
+            system_instruction=system_instruction,
+            free_only=free_only,
+            on_action=on_action,
+        )
+        return res.parsed, res.model_used
+
+    def analyze_audio_text(
+        self,
+        source: str | Path | bytes,
+        prompt: str,
+        *,
+        mime_type: str = "",
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        free_only: bool = False,
+        on_action: Callable[[str], None] | None = None,
+    ) -> BrainGenerationResult:
+        """Analysiert Audio (Pfad oder Bytes) multimodal und liefert freien Text."""
+        return self.analyze_media_text(
+            source,
+            prompt,
+            media_kind=MediaKind.AUDIO,
+            mime_type=mime_type or DEFAULT_AUDIO_MIME_TYPE if isinstance(source, (bytes, bytearray)) else mime_type,
+            tier=tier,
+            system_instruction=system_instruction,
+            free_only=free_only,
+            on_action=on_action,
+        )
+
+    def analyze_image_structured_with_details(
+        self,
+        source: str | Path | bytes,
+        prompt: str,
+        schema_cls: type[ModelT],
+        *,
+        mime_type: str = "",
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        free_only: bool = False,
+        on_action: Callable[[str], None] | None = None,
+    ) -> BrainMediaResult[ModelT]:
+        """Analysiert ein Bild (Pfad oder Bytes) multimodal via Gemini inkl. Telemetrie."""
+        return self.analyze_media_structured_with_details(
+            source,
+            prompt,
+            schema_cls,
+            media_kind=MediaKind.IMAGE,
+            mime_type=mime_type or DEFAULT_IMAGE_MIME_TYPE if isinstance(source, (bytes, bytearray)) else mime_type,
+            tier=tier,
+            system_instruction=system_instruction,
+            free_only=free_only,
+            on_action=on_action,
+        )
+
+    def analyze_image_structured(
+        self,
+        source: str | Path | bytes,
+        prompt: str,
+        schema_cls: type[ModelT],
+        *,
+        mime_type: str = "",
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        free_only: bool = False,
+        on_action: Callable[[str], None] | None = None,
+    ) -> tuple[ModelT, str]:
+        """Analysiert ein Bild multimodal und liefert `(parsed, model_used)`."""
+        res = self.analyze_image_structured_with_details(
+            source,
+            prompt,
+            schema_cls,
+            mime_type=mime_type,
+            tier=tier,
+            system_instruction=system_instruction,
+            free_only=free_only,
+            on_action=on_action,
+        )
+        return res.parsed, res.model_used
+
+    def analyze_image_text(
+        self,
+        source: str | Path | bytes,
+        prompt: str,
+        *,
+        mime_type: str = "",
+        tier: BrainTier | str = BrainTier.FAST,
+        system_instruction: str = "",
+        free_only: bool = False,
+        on_action: Callable[[str], None] | None = None,
+    ) -> BrainGenerationResult:
+        """Analysiert ein Bild (Pfad oder Bytes) multimodal und liefert freien Text."""
+        return self.analyze_media_text(
+            source,
+            prompt,
+            media_kind=MediaKind.IMAGE,
+            mime_type=mime_type or DEFAULT_IMAGE_MIME_TYPE if isinstance(source, (bytes, bytearray)) else mime_type,
+            tier=tier,
+            system_instruction=system_instruction,
+            free_only=free_only,
+            on_action=on_action,
+        )
+
+    def preview_media_sequences(
+        self,
+        media_kind: MediaKind = MediaKind.VIDEO,
+    ) -> dict[BrainTier, tuple[list[AIModelSpec], list[AIModelSpec]]]:
+        """Liefert die aktuelle Slot-1- & Slot-2-Medienmodellreihenfolge je Tier."""
+        return preview_media_sequences(
+            self._repo.list_models(),
+            self._repo.list_sequences(),
+            media_kind=media_kind,
+        )
 
     def ask(
         self,
@@ -1671,6 +2103,7 @@ class AIWebsearchBrain:
         language: str = "de",
         system_instruction: str = "",
         allow_paid: bool | None = None,
+        free_only: bool = False,
         use_maps: bool | None = None,
         latitude: float | None = None,
         longitude: float | None = None,
@@ -1678,7 +2111,7 @@ class AIWebsearchBrain:
     ) -> BrainGenerationResult:
         started = time.monotonic()
         tier_enum, eff_paid, eff_maps = self._resolve_call_policy(
-            tier, allow_paid, for_search=False, use_maps=use_maps
+            tier, allow_paid, for_search=False, use_maps=use_maps, free_only=free_only
         )
         reset_usage_accumulator()
         try:
@@ -1690,39 +2123,43 @@ class AIWebsearchBrain:
                 tier=tier_enum,
                 language=language,
                 system_instruction=system_instruction,
-                allow_paid=eff_paid,
+                paid_allowed=eff_paid,
                 use_maps=eff_maps,
                 latitude=latitude,
                 longitude=longitude,
                 on_action=on_action,
             )
         except Exception as exc:
-            in_tok, out_tok, est_cost = pop_accumulated_usage()
+            snap = pop_usage_snapshot()
+            self._record_usage_from_snapshot(action="ask", tier=tier_enum.value, snap=snap)
             self._record_access(
                 action="ask",
                 status="Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                estimated_cost_usd=est_cost,
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                estimated_cost_usd=snap.cost_usd,
                 summary=f"{query[:60]} · {exc}",
             )
             raise
-        in_tok, out_tok, est_cost = pop_accumulated_usage()
+        snap = pop_usage_snapshot()
+        self._record_usage_from_snapshot(action="ask", tier=res.tier.value, snap=snap)
+        used_paid = res.budget_mode in {"paid", "hybrid"} or res.estimated_cost_usd > 0.0
         self._record_access(
             action="ask",
             status="Success",
             tier=res.tier.value,
-            allow_paid=eff_paid,
+            allow_paid=used_paid,
+            budget_mode=res.budget_mode,
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             model_used=res.model_used,
             tools_used=res.tools_executed,
             result_count=len(res.citations),
-            input_tokens=res.input_tokens or in_tok,
-            output_tokens=res.output_tokens or out_tok,
-            estimated_cost_usd=res.estimated_cost_usd or est_cost,
+            input_tokens=res.input_tokens or snap.input_tokens,
+            output_tokens=res.output_tokens or snap.output_tokens,
+            estimated_cost_usd=res.estimated_cost_usd or snap.cost_usd,
             summary=f"{len(res.citations)} Quellen · {query[:85]}",
         )
         return res

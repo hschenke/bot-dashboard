@@ -9,6 +9,7 @@ from ai_brain.capability import (
     compute_capability_adjustment,
     estimate_model_capability,
     is_deliberate_reasoning_model,
+    is_fast_class_model,
     is_frontier_fast_model,
     is_small_capacity_model,
 )
@@ -64,12 +65,17 @@ _PAID_ONLY_MARKERS = ("deep-research", "argon", "carbon", "neon", "ultra")
 # Realistische Referenzgröße pro typischer Bot-Abfrage (3.000 Input + 1.000 Output Tokens = 4k Tokens).
 TYPICAL_QUERY_INPUT_TOKENS = 3000
 TYPICAL_QUERY_OUTPUT_TOKENS = 1000
+DEEP_CHEAP_PAID_MIN_CAPABILITY = 82.0
 
 __all__ = [
+    "DEEP_CHEAP_PAID_MIN_CAPABILITY",
     "TYPICAL_QUERY_INPUT_TOKENS",
     "TYPICAL_QUERY_OUTPUT_TOKENS",
     "compute_capability_adjustment",
     "compute_cost_score",
+    "compute_deep_best_paid_score",
+    "compute_deep_cheap_paid_score",
+    "compute_fast_paid_score",
     "compute_latency_adjustment",
     "compute_model_power_score",
     "compute_paid_power_score",
@@ -78,6 +84,7 @@ __all__ = [
     "estimate_blended_cost_per_1m",
     "estimate_cost_per_query_cents",
     "estimate_cost_per_query_usd",
+    "estimate_dual_query_cost_usd",
     "estimate_model_capability",
     "format_cost_per_query",
     "format_model_budget_label",
@@ -284,6 +291,63 @@ def compute_paid_value_score(model: AIModelSpec, tier: BrainTier) -> float:
 def compute_paid_power_score(model: AIModelSpec, tier: BrainTier) -> float:
     """Abwärtskompatibler Alias für `compute_paid_value_score` (Preis-Leistungs-optimierte Paid-Bewertung)."""
     return compute_paid_value_score(model, tier)
+
+
+def compute_fast_paid_score(model: AIModelSpec) -> float:
+    """Bewertet Paid-Modelle für Fast Slot 2 (maximal schnell & günstig, ohne träge Flagships/Minis)."""
+    cap = estimate_model_capability(model)
+    cost = max(0.0, estimate_blended_cost_per_1m(model))
+    paid_lat = model.paid_latency_ms or effective_model_latency_ms(model)
+    lat_adj = compute_latency_adjustment(paid_lat, reference_ms=1000, weight=4.0, max_bonus=4.0, max_penalty=8.0)
+    cost_pen = 10.0 * math.log2(1.0 + cost / 0.6)
+    delib_pen = 20.0 if is_deliberate_reasoning_model(model) else 0.0
+    small_pen = 12.0 if is_small_capacity_model(model) else 0.0
+    fast_bonus = 5.0 if is_fast_class_model(model) else 0.0
+    cap_util = min(cap, 88.0) * 0.65
+    return round(max(10.0, min(99.5, cap_util + fast_bonus + lat_adj - cost_pen - delib_pen - small_pen)), 1)
+
+
+def compute_deep_cheap_paid_score(model: AIModelSpec) -> float:
+    """Bewertet Paid-Modelle für Deep Slot 1 (günstigstes starkes Analyse-Modell ab Capability >= 82)."""
+    cap = estimate_model_capability(model)
+    cost = max(0.0, estimate_blended_cost_per_1m(model))
+    paid_lat = model.paid_latency_ms or effective_model_latency_ms(model)
+    lat_adj = compute_latency_adjustment(paid_lat, reference_ms=2500, weight=1.2, max_bonus=1.2, max_penalty=3.0)
+    strong_bonus = 35.0 if cap >= DEEP_CHEAP_PAID_MIN_CAPABILITY else 0.0
+    fast_pen = 12.0 if is_fast_class_model(model) else 0.0
+    delib_pen = 4.0 if is_deliberate_reasoning_model(model) else 0.0
+    cost_pen = 9.0 * math.log2(1.0 + cost / 0.8)
+    cap_util = min(cap, 93.0) * 0.45
+    return round(max(10.0, min(99.5, strong_bonus + cap_util + lat_adj - cost_pen - fast_pen - delib_pen)), 1)
+
+
+def compute_deep_best_paid_score(model: AIModelSpec) -> float:
+    """Bewertet Paid-Modelle für Deep Slot 2 (maximale Frontier-Qualität vor mildem Latenz-Tiebreaker)."""
+    cap = estimate_model_capability(model)
+    paid_lat = model.paid_latency_ms or effective_model_latency_ms(model)
+    lat_adj = compute_latency_adjustment(paid_lat, reference_ms=3500, weight=0.8, max_bonus=0.8, max_penalty=2.0)
+    small_pen = 15.0 if is_small_capacity_model(model) else 0.0
+    return round(max(10.0, min(99.5, cap + lat_adj - small_pen)), 1)
+
+
+def estimate_dual_query_cost_usd(
+    slot1: AIModelSpec | None,
+    slot2: AIModelSpec | None,
+    merger: AIModelSpec | None,
+    *,
+    slot1_paid: bool,
+    slot2_paid: bool,
+    merger_paid: bool,
+) -> float:
+    """Schätzt realistische USD-Gesamtkosten pro Dual-Slot+Merge-Abfrage."""
+    total = 0.0
+    if slot1 is not None and slot1_paid:
+        total += estimate_cost_per_query_usd(slot1)
+    if slot2 is not None and slot2_paid:
+        total += estimate_cost_per_query_usd(slot2)
+    if merger is not None and merger_paid:
+        total += 0.5 * estimate_cost_per_query_usd(merger)
+    return round(total, 6)
 
 
 def format_model_budget_label(model: AIModelSpec) -> str:

@@ -18,6 +18,7 @@ _STATUS_BADGES: dict[str, str] = {
 }
 _BUDGET_BADGES: dict[str, str] = {
     "free": "🌱 Free",
+    "hybrid": "⚡ Hybrid",
     "paid": "💰 Paid",
 }
 
@@ -53,7 +54,7 @@ def _format_usd_compact(cost_usd: float) -> str:
 
 def _format_usage_col(entry: BrainAccessLogEntry) -> str:
     total_tok = entry.input_tokens + entry.output_tokens
-    if entry.budget_mode != "paid":
+    if entry.budget_mode not in {"paid", "hybrid"} and entry.estimated_cost_usd <= 0.0:
         return f"$0 · {_format_tokens_compact(total_tok)}" if total_tok > 0 else "$0"
     parts: list[str] = []
     if entry.estimated_cost_usd > 0.0:
@@ -78,7 +79,11 @@ def _format_compact_ts(iso_str: str) -> str:
 def _render_log_kpis(logs: list[BrainAccessLogEntry]) -> None:
     total = len(logs)
     ok_count = sum(1 for row in logs if row.status == "Success")
-    paid_logs = [row for row in logs if row.budget_mode == "paid"]
+    paid_logs = [
+        row
+        for row in logs
+        if row.budget_mode in {"paid", "hybrid"} or row.estimated_cost_usd > 0.0
+    ]
     paid_count = len(paid_logs)
     paid_usd = sum(row.estimated_cost_usd for row in paid_logs)
     rate_txt = f"{round((ok_count / total) * 100)}%" if total else "–"

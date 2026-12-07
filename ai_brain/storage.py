@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,12 +14,15 @@ from ai_brain.catalog import build_default_models, build_default_sequences, buil
 from ai_brain.db_executors import BrainSqlExecutor, SqliteBrainExecutor, TursoBrainExecutor
 from ai_brain.enums import BrainTier
 from ai_brain.exceptions import BrainStorageError
+from ai_brain.llm_runner import UsageEvent
 from ai_brain.models import (
     AIModelSpec,
     AppBrainPolicy,
     BasicCheckReport,
     BenchmarkReport,
     BrainAccessLogEntry,
+    PaidBudgetPolicy,
+    PaidUsageRow,
     TierSequenceConfig,
     ToolSpec,
     default_app_policy,
@@ -32,6 +36,7 @@ ACCESS_LOG_RETENTION_DAYS: int = 90
 MAX_ACCESS_LOG_ENTRIES: int = 5000
 APP_POLICIES_META_KEY: str = "app_policies"
 LATEST_BASIC_CHECK_META_KEY: str = "latest_basic_check_v1"
+PAID_BUDGET_POLICY_META_KEY: str = "paid_budget_policy_v1"
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,8 @@ class BrainDashboardState:
     fleet_client: dict[str, Any] | None = None
     access_logs: list[BrainAccessLogEntry] = field(default_factory=list)
     latest_basic_check: BasicCheckReport | None = None
+    usage_daily: list[PaidUsageRow] = field(default_factory=list)
+    paid_budget_policy: PaidBudgetPolicy = field(default_factory=PaidBudgetPolicy)
 
 
 _SCHEMA_SQL: tuple[str, ...] = (
@@ -126,6 +133,28 @@ _SCHEMA_SQL: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_brain_access_logs_created_at
     ON brain_access_logs (created_at DESC)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS brain_usage_daily (
+        usage_date TEXT NOT NULL,
+        caller_app TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        tier TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL DEFAULT '',
+        budget_kind TEXT NOT NULL DEFAULT 'paid',
+        call_count INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        thought_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (usage_date, caller_app, provider, model_id, tier, action, budget_kind)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_brain_usage_daily_date
+    ON brain_usage_daily (usage_date DESC)
+    """,
 )
 
 _ACCESS_LOG_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -156,6 +185,67 @@ def _row_to_access_log(row: dict[str, Any]) -> BrainAccessLogEntry:
         estimated_cost_usd=round(float(row.get("estimated_cost_usd") or 0.0), 6),
         summary=str(row.get("summary") or ""),
     )
+
+
+def _row_to_usage_daily(row: dict[str, Any]) -> PaidUsageRow:
+    return PaidUsageRow(
+        usage_date=str(row.get("usage_date") or ""),
+        caller_app=str(row.get("caller_app") or ""),
+        provider=str(row.get("provider") or ""),
+        model_id=str(row.get("model_id") or ""),
+        tier=str(row.get("tier") or ""),
+        action=str(row.get("action") or ""),
+        budget_kind=str(row.get("budget_kind") or "paid"),
+        call_count=int(row.get("call_count") or 0),
+        input_tokens=int(row.get("input_tokens") or 0),
+        output_tokens=int(row.get("output_tokens") or 0),
+        thought_tokens=int(row.get("thought_tokens") or 0),
+        estimated_cost_usd=round(float(row.get("estimated_cost_usd") or 0.0), 6),
+    )
+
+
+def compute_paid_spend_totals(
+    rows: Sequence[PaidUsageRow],
+    *,
+    now: datetime.datetime | None = None,
+) -> tuple[float, float, float, float]:
+    """Berechnet `(today_usd, month_usd, last_30d_usd, total_usd)` aus Paid-Rollup-Zeilen."""
+    ts = now or datetime.datetime.now(datetime.UTC)
+    today_key = ts.strftime("%Y-%m-%d")
+    month_prefix = ts.strftime("%Y-%m")
+    cutoff_30d = (ts - datetime.timedelta(days=29)).strftime("%Y-%m-%d")
+    today_usd = 0.0
+    month_usd = 0.0
+    last_30d_usd = 0.0
+    total_usd = 0.0
+    for row in rows:
+        if row.budget_kind != "paid":
+            continue
+        cost = max(0.0, float(row.estimated_cost_usd or 0.0))
+        total_usd += cost
+        if row.usage_date == today_key:
+            today_usd += cost
+        if row.usage_date.startswith(month_prefix):
+            month_usd += cost
+        if row.usage_date >= cutoff_30d:
+            last_30d_usd += cost
+    return (
+        round(today_usd, 6),
+        round(month_usd, 6),
+        round(last_30d_usd, 6),
+        round(total_usd, 6),
+    )
+
+
+def _infer_provider_from_model_slug(model_id: str) -> str:
+    low = (model_id or "").strip().lower()
+    if low.startswith("or/"):
+        return "openrouter"
+    if low.startswith("groq/"):
+        return "groq"
+    if "gemini" in low or "gemma" in low or "deep-research" in low:
+        return "gemini"
+    return "openai_compat"
 
 
 def _utc_now_iso() -> str:
@@ -242,8 +332,10 @@ class BrainRepository:
         if self.get_meta("seeded_v1") == "1":
             if self.get_meta("catalog_v2_healed") != "1" or self.get_meta("catalog_v3_resilient") != "1":
                 self._reconcile_catalog_v2()
-            elif self.get_meta("paid_value_v1") != "1":
+            elif self.get_meta("paid_value_v1") != "1" or self.get_meta("hybrid_dual_v1") != "1":
                 self._refresh_auto_sequences_for_paid_value()
+            if self.get_meta("usage_daily_backfilled_v1") != "1":
+                self._backfill_usage_daily_from_logs()
             self.prune_expired_access_logs()
             return
         now = _utc_now_iso()
@@ -272,10 +364,12 @@ class BrainRepository:
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("catalog_v2_healed", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("catalog_v3_resilient", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("paid_value_v1", "1")))
+        stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("hybrid_dual_v1", "1")))
+        stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("usage_daily_backfilled_v1", "1")))
         self._executor.execute_batch(stmts)
 
     def _refresh_auto_sequences_for_paid_value(self) -> None:
-        """Aktualisiert einmalig nicht-manuelle Sequenzen auf das kostenbewusste Paid-P/L-Ranking."""
+        """Aktualisiert einmalig nicht-manuelle Sequenzen auf Dual-Slot- & Merge-Sequenzen."""
         from ai_brain.optimizer import optimize_tier_sequences
 
         refreshed = optimize_tier_sequences(
@@ -289,6 +383,64 @@ class BrainRepository:
             if not seq.manual_override:
                 self.upsert_sequence(seq)
         self.set_meta("paid_value_v1", "1")
+        self.set_meta("hybrid_dual_v1", "1")
+
+    def _backfill_usage_daily_from_logs(self) -> None:
+        """Überträgt bestehende Paid-Log-Einträge einmalig in `brain_usage_daily`."""
+        try:
+            res = self._executor.execute(
+                "SELECT created_at, caller_app, action, tier, model_used, "
+                "input_tokens, output_tokens, estimated_cost_usd "
+                "FROM brain_access_logs WHERE estimated_cost_usd > 0"
+            )
+        except BrainStorageError:
+            self.set_meta("usage_daily_backfilled_v1", "1")
+            return
+        models_map = {m.id: m for m in self.list_models()}
+        now_iso = _utc_now_iso()
+        grouped: dict[tuple[str, str, str, str, str, str, str], list[float | int]] = {}
+        for r in res.rows:
+            c_at = str(r.get("created_at") or "")
+            u_date = c_at[:10] if len(c_at) >= 10 else now_iso[:10]
+            app = str(r.get("caller_app") or "Fleet-App")[:40]
+            action = str(r.get("action") or "unknown")[:32]
+            tier = str(r.get("tier") or "")[:16]
+            raw_model = str(r.get("model_used") or "").split("+", 1)[0].strip()[:80] or "unknown"
+            spec = models_map.get(raw_model)
+            prov = (
+                "openrouter"
+                if (spec and "openrouter" in f"{spec.id} {spec.base_url}".lower())
+                else (_infer_provider_from_model_slug(raw_model) if spec is None else ("gemini" if spec.provider.value != "openai_compatible" else _infer_provider_from_model_slug(raw_model)))
+            )
+            key = (u_date, app, prov, raw_model, tier, action, "paid")
+            cur = grouped.setdefault(key, [0, 0, 0, 0.0])
+            cur[0] = int(cur[0]) + 1
+            cur[1] = int(cur[1]) + max(0, int(r.get("input_tokens") or 0))
+            cur[2] = int(cur[2]) + max(0, int(r.get("output_tokens") or 0))
+            cur[3] = float(cur[3]) + max(0.0, float(r.get("estimated_cost_usd") or 0.0))
+
+        stmts = [
+            (
+                """
+                INSERT INTO brain_usage_daily (
+                    usage_date, caller_app, provider, model_id, tier, action, budget_kind,
+                    call_count, input_tokens, output_tokens, thought_tokens, estimated_cost_usd, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                ON CONFLICT(usage_date, caller_app, provider, model_id, tier, action, budget_kind)
+                DO UPDATE SET
+                    call_count = brain_usage_daily.call_count + excluded.call_count,
+                    input_tokens = brain_usage_daily.input_tokens + excluded.input_tokens,
+                    output_tokens = brain_usage_daily.output_tokens + excluded.output_tokens,
+                    estimated_cost_usd = brain_usage_daily.estimated_cost_usd + excluded.estimated_cost_usd,
+                    updated_at = excluded.updated_at
+                """,
+                (*key, int(vals[0]), int(vals[1]), int(vals[2]), round(float(vals[3]), 6), now_iso),
+            )
+            for key, vals in grouped.items()
+        ]
+        if stmts:
+            self._executor.execute_batch(stmts)
+        self.set_meta("usage_daily_backfilled_v1", "1")
 
     def _reconcile_catalog_v2(self) -> None:
         """Einmalige Heilung bestehender DBs: ergänzt Gemini 4/3/Gemma 4 Builtins & heilt alte Probe-Fehler."""
@@ -344,6 +496,7 @@ class BrainRepository:
         self.set_meta("catalog_v2_healed", "1")
         self.set_meta("catalog_v3_resilient", "1")
         self.set_meta("paid_value_v1", "1")
+        self.set_meta("hybrid_dual_v1", "1")
 
     def list_excluded_ids(self) -> tuple[set[str], set[str]]:
         """Liefert persistent ausgeschlossene (gelöschte/defekte) Modell- und Tool-IDs."""
@@ -831,6 +984,136 @@ class BrainRepository:
             self._init_schema()
             return 0
 
+    def get_paid_budget_policy(self) -> PaidBudgetPolicy:
+        """Lädt die globale Paid-Steuerung & monatliche Budgetgrenze aus `brain_meta`."""
+        raw = self.get_meta(PAID_BUDGET_POLICY_META_KEY, "")
+        if not raw:
+            return PaidBudgetPolicy()
+        try:
+            return PaidBudgetPolicy.model_validate_json(raw)
+        except Exception:  # noqa: BLE001
+            return PaidBudgetPolicy()
+
+    def save_paid_budget_policy(self, policy: PaidBudgetPolicy) -> PaidBudgetPolicy:
+        """Speichert die globale Paid-Steuerung & monatliche Budgetgrenze dauerhaft."""
+        updated = policy.model_copy(update={"updated_at": _utc_now_iso()})
+        self.set_meta(PAID_BUDGET_POLICY_META_KEY, updated.model_dump_json())
+        return updated
+
+    def record_usage_events(
+        self,
+        *,
+        caller_app: str,
+        tier: str,
+        action: str,
+        events: Sequence[UsageEvent],
+        now: datetime.datetime | None = None,
+    ) -> None:
+        """Aggregiert Einzel-Events tagesaktuell und atomar in `brain_usage_daily`."""
+        if not events:
+            return
+        ts = now or datetime.datetime.now(datetime.UTC)
+        usage_date = ts.strftime("%Y-%m-%d")
+        now_iso = ts.isoformat(timespec="seconds")
+        clean_app = (caller_app or "Fleet-App").strip()[:40] or "Fleet-App"
+        clean_tier = (tier or "").strip()[:16]
+        clean_action = (action or "unknown").strip()[:32] or "unknown"
+
+        grouped: dict[tuple[str, str, str, str, str, str, str], list[int | float]] = {}
+        for ev in events:
+            b_kind = "paid" if ev.is_paid else "free"
+            key = (
+                usage_date,
+                clean_app,
+                (ev.provider or "unknown")[:32],
+                (ev.model_id or "unknown")[:80],
+                clean_tier,
+                clean_action,
+                b_kind,
+            )
+            bucket = grouped.setdefault(key, [0, 0, 0, 0, 0.0])
+            bucket[0] = int(bucket[0]) + 1
+            bucket[1] = int(bucket[1]) + max(0, int(ev.input_tokens))
+            bucket[2] = int(bucket[2]) + max(0, int(ev.output_tokens))
+            bucket[3] = int(bucket[3]) + max(0, int(ev.thought_tokens))
+            bucket[4] = float(bucket[4]) + (max(0.0, float(ev.cost_usd)) if ev.is_paid else 0.0)
+
+        sql = """
+            INSERT INTO brain_usage_daily (
+                usage_date, caller_app, provider, model_id, tier, action, budget_kind,
+                call_count, input_tokens, output_tokens, thought_tokens, estimated_cost_usd, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(usage_date, caller_app, provider, model_id, tier, action, budget_kind)
+            DO UPDATE SET
+                call_count = brain_usage_daily.call_count + excluded.call_count,
+                input_tokens = brain_usage_daily.input_tokens + excluded.input_tokens,
+                output_tokens = brain_usage_daily.output_tokens + excluded.output_tokens,
+                thought_tokens = brain_usage_daily.thought_tokens + excluded.thought_tokens,
+                estimated_cost_usd = brain_usage_daily.estimated_cost_usd + excluded.estimated_cost_usd,
+                updated_at = excluded.updated_at
+        """
+        stmts = [
+            (
+                sql,
+                (
+                    *key,
+                    int(vals[0]),
+                    int(vals[1]),
+                    int(vals[2]),
+                    int(vals[3]),
+                    round(float(vals[4]), 6),
+                    now_iso,
+                ),
+            )
+            for key, vals in grouped.items()
+        ]
+        try:
+            self._executor.execute_batch(stmts)
+        except BrainStorageError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+            self._init_schema()
+            self._executor.execute_batch(stmts)
+
+    def list_usage_daily(
+        self,
+        *,
+        days: int | None = None,
+        budget_kind: str = "",
+        limit: int = 2000,
+    ) -> list[PaidUsageRow]:
+        """Liefert tagesbasierte Verbrauchs-Rollups (optional nach Zeitraum und Free/Paid gefiltert)."""
+        safe_limit = max(1, min(int(limit), 5000))
+        clean_kind = budget_kind.strip().lower()
+        cutoff_date = ""
+        if days is not None and days > 0:
+            cutoff_date = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=int(days) - 1)).strftime(
+                "%Y-%m-%d"
+            )
+        sql = (
+            "SELECT usage_date, caller_app, provider, model_id, tier, action, budget_kind, "
+            "call_count, input_tokens, output_tokens, thought_tokens, estimated_cost_usd "
+            "FROM brain_usage_daily "
+            "WHERE (? = '' OR usage_date >= ?) AND (? = '' OR budget_kind = ?) "
+            "ORDER BY usage_date DESC, estimated_cost_usd DESC LIMIT ?"
+        )
+        params = (cutoff_date, cutoff_date, clean_kind, clean_kind, safe_limit)
+        try:
+            res = self._executor.execute(sql, params)
+        except BrainStorageError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+            self._init_schema()
+            return []
+        return [_row_to_usage_daily(r) for r in res.rows]
+
+    def get_paid_spend_totals(
+        self, *, now: datetime.datetime | None = None
+    ) -> tuple[float, float, float, float]:
+        """Liefert `(today_usd, month_usd, last_30d_usd, total_usd)` für alle Paid-Calls."""
+        rows = self.list_usage_daily(budget_kind="paid", limit=5000)
+        return compute_paid_spend_totals(rows, now=now)
+
     def save_basic_check_report(self, report: BasicCheckReport) -> None:
         """Speichert das jüngste Ergebnis des automatischen Basic-Checks in `brain_meta`."""
         self.set_meta(LATEST_BASIC_CHECK_META_KEY, report.model_dump_json())
@@ -857,8 +1140,14 @@ class BrainRepository:
             ("SELECT payload_json FROM brain_benchmark_runs ORDER BY started_at DESC LIMIT 1", ()),
             ("SELECT env_name, updated_at FROM brain_secrets ORDER BY env_name ASC", ()),
             (
-                "SELECT key, value FROM brain_meta WHERE key IN (?, ?, ?, ?)",
-                ("excluded_ids", "excluded_reasons", USAGE_QUOTAS_META_KEY, LATEST_BASIC_CHECK_META_KEY),
+                "SELECT key, value FROM brain_meta WHERE key IN (?, ?, ?, ?, ?)",
+                (
+                    "excluded_ids",
+                    "excluded_reasons",
+                    USAGE_QUOTAS_META_KEY,
+                    LATEST_BASIC_CHECK_META_KEY,
+                    PAID_BUDGET_POLICY_META_KEY,
+                ),
             ),
             ("SELECT app_id, token_hash, enabled, created_at, last_used_at FROM brain_app_clients WHERE app_id = ?", (FLEET_CLIENT_ID,)),
             (
@@ -868,9 +1157,15 @@ class BrainRepository:
                 "FROM brain_access_logs WHERE created_at >= ? ORDER BY created_at DESC, rowid DESC, id DESC LIMIT 500",
                 (cutoff_iso,),
             ),
+            (
+                "SELECT usage_date, caller_app, provider, model_id, tier, action, budget_kind, "
+                "call_count, input_tokens, output_tokens, thought_tokens, estimated_cost_usd "
+                "FROM brain_usage_daily ORDER BY usage_date DESC, estimated_cost_usd DESC LIMIT 2000",
+                (),
+            ),
         ]
         try:
-            res_m, res_t, res_s, res_b, res_sec, res_meta, res_fleet, res_logs = self._executor.execute_batch(stmts)
+            res_m, res_t, res_s, res_b, res_sec, res_meta, res_fleet, res_logs, res_usage = self._executor.execute_batch(stmts)
         except BrainStorageError as exc:
             msg = str(exc).lower()
             if "no such table" not in msg and "no such column" not in msg:
@@ -883,7 +1178,7 @@ class BrainRepository:
             if self._cache_key:
                 with _INITIALIZED_LOCK:
                     _INITIALIZED_BACKENDS.add(self._cache_key)
-            res_m, res_t, res_s, res_b, res_sec, res_meta, res_fleet, res_logs = self._executor.execute_batch(stmts)
+            res_m, res_t, res_s, res_b, res_sec, res_meta, res_fleet, res_logs, res_usage = self._executor.execute_batch(stmts)
 
         models = [AIModelSpec.model_validate_json(str(r["payload_json"])) for r in res_m.rows]
         tools = [ToolSpec.model_validate_json(str(r["payload_json"])) for r in res_t.rows]
@@ -903,6 +1198,13 @@ class BrainRepository:
                 latest_basic = BasicCheckReport.model_validate_json(raw_basic)
             except Exception:  # noqa: BLE001
                 latest_basic = None
+        paid_budget = PaidBudgetPolicy()
+        raw_budget = meta_map.get(PAID_BUDGET_POLICY_META_KEY, "")
+        if raw_budget:
+            try:
+                paid_budget = PaidBudgetPolicy.model_validate_json(raw_budget)
+            except Exception:  # noqa: BLE001
+                paid_budget = PaidBudgetPolicy()
         fleet_client: dict[str, Any] | None = None
         if res_fleet.rows:
             r = res_fleet.rows[0]
@@ -914,6 +1216,7 @@ class BrainRepository:
                 "last_used_at": str(r["last_used_at"]),
             }
         access_logs = [_row_to_access_log(r) for r in res_logs.rows]
+        usage_daily = [_row_to_usage_daily(r) for r in res_usage.rows]
         return BrainDashboardState(
             models=models,
             tools=tools,
@@ -926,6 +1229,8 @@ class BrainRepository:
             fleet_client=fleet_client,
             access_logs=access_logs,
             latest_basic_check=latest_basic,
+            usage_daily=usage_daily,
+            paid_budget_policy=paid_budget,
         )
 
     def close(self) -> None:

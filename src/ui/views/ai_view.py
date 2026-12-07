@@ -24,21 +24,24 @@ from src.ui.views.ai_task_overlay import (
     run_with_task_overlay,
 )
 from src.ui.views.ai_tools_tab import render_tools_tab
+from src.ui.views.ai_usage_tab import render_usage_tab
 from src.ui.views.ai_vault_tab import render_vault_tab
 
 AI_TAB_SEQ = "🎯 Sequencing"
 AI_TAB_MODELS = "🧩 AI"
 AI_TAB_TOOLS = "🔧 Tools"
+AI_TAB_USAGE = "💰 Verbrauch"
 AI_TAB_VAULT = "🔐 Vault"
 AI_TAB_LOGS = "📜 Logs"
 AI_TAB_LABELS: tuple[str, ...] = (
     AI_TAB_SEQ,
     AI_TAB_MODELS,
     AI_TAB_TOOLS,
+    AI_TAB_USAGE,
     AI_TAB_VAULT,
     AI_TAB_LOGS,
 )
-AI_TAB_SLUGS: tuple[str, ...] = ("seq", "ai", "tools", "vault", "logs")
+AI_TAB_SLUGS: tuple[str, ...] = ("seq", "ai", "tools", "usage", "vault", "logs")
 _AI_SLUG_TO_LABEL: dict[str, str] = dict(zip(AI_TAB_SLUGS, AI_TAB_LABELS, strict=True))
 
 
@@ -74,7 +77,7 @@ def _resolve_default_ai_tab() -> str:
 
 
 def _open_ai_tabs() -> tuple[object, ...]:
-    """Rendert die 5 zustandslosen AI-Brain-Tabs (0-ms Client-Wechsel, F5-fest via `?tab=...`)."""
+    """Rendert die 6 zustandslosen AI-Brain-Tabs (0-ms Client-Wechsel, F5-fest via `?tab=...`)."""
     default_tab = _resolve_default_ai_tab()
     try:
         return tuple(st.tabs(list(AI_TAB_LABELS), default=default_tab, key="ai_brain_tabs"))
@@ -126,7 +129,7 @@ def _run_pipeline_action(
     run_benchmark: bool,
     run_unblock: bool,
     run_prune: bool,
-    include_paid: bool,
+    include_paid: bool | None,
     include_quota_tools: bool,
 ) -> None:
     if not any((run_discover, run_benchmark, run_unblock, run_prune)):
@@ -178,8 +181,9 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
             disabled=not is_admin,
             width="stretch",
             help=(
-                "Führt Discover → Benchmark & Optimize (Free + Paid Best-P/L Sequenzen) → Unblock → Prune "
-                "und abschließend automatisch den Basic Check aller Funktionen aus."
+                "Führt Discover → Benchmark & Optimize (hybride Free+Paid Dual-Merge-Sequenzen) → Unblock → Prune "
+                "und abschließend automatisch den Basic Check aller Funktionen aus. Paid wird automatisch einbezogen, "
+                "sobald Paid-Keys konfiguriert und aktiv sind."
             ),
         )
 
@@ -201,14 +205,14 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 disabled=not is_admin,
                 help="Standardmäßig AUS zum Schonen begrenzter Free-Kontingente (Tavily, Serper, Firecrawl, Browserbase, Grounding).",
             )
-            include_paid = st.checkbox(
-                "💰 Paid-Modelle & Checks einbeziehen",
+            free_only_sync = st.checkbox(
+                "🌱 Nur Free testen (Paid-Probes überspringen)",
                 value=False,
-                key="ai_opt_include_paid",
+                key="ai_opt_free_only_sync",
                 disabled=not is_admin,
                 help=(
-                    "Standard: $0 (nur Free-Tier-Key & Free Basic Check). Aktiviert werden auch Paid-Modelle "
-                    "(Gemini 4 Neon/Carbon/Argon & OpenRouter-Paid) sowie alle Paid-Best-P/L-Sequenzen geprüft."
+                    "Standardmäßig werden konfigurierte Paid-Keys automatisch in Benchmark & Basic Check einbezogen "
+                    "(Fast/Standard/Deep Dual-Merge). Aktivieren für reine $0-Probes."
                 ),
             )
 
@@ -223,7 +227,7 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 run_benchmark=step_bench,
                 run_unblock=step_unblock,
                 run_prune=step_prune,
-                include_paid=include_paid,
+                include_paid=(False if free_only_sync else None),
                 include_quota_tools=include_quota_tools,
             )
 
@@ -231,7 +235,7 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
         if not is_admin:
             st.caption("Modus: Read-Only")
 
-        tab_seq, tab_mod, tab_tool, tab_vault, tab_logs = _open_ai_tabs()
+        tab_seq, tab_mod, tab_tool, tab_usage, tab_vault, tab_logs = _open_ai_tabs()
         with tab_seq:
             render_sequences_tab(brain, is_admin=is_admin, models=models, tools=tools, sequences=seqs)
         with tab_mod:
@@ -242,6 +246,14 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 is_admin=is_admin,
                 tools=tools,
                 usage_quotas=ui_state.usage_quotas,
+            )
+        with tab_usage:
+            render_usage_tab(
+                brain,
+                is_admin=is_admin,
+                usage_daily=ui_state.usage_daily,
+                budget_policy=ui_state.paid_budget_policy,
+                secret_statuses=secret_statuses,
             )
         with tab_vault:
             render_vault_tab(

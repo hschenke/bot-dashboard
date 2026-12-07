@@ -42,3 +42,18 @@ class ProbeStatus(StrEnum):
     AUTH_MISSING = "auth_missing"
     BLOCKED = "blocked"
     ERROR = "error"
+
+
+class MediaKind(StrEnum):
+    """Unterstützte multimodale Medientypen für Analyse und künftige Generierung."""
+
+    VIDEO = "video"
+    AUDIO = "audio"
+    IMAGE = "image"
+
+
+class MediaModalityTask(StrEnum):
+    """Aufgabentyp innerhalb der multimodalen Media-Pipeline."""
+
+    ANALYZE = "analyze"
+    GENERATE = "generate"

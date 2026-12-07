@@ -58,12 +58,15 @@ div[data-testid="stMetric"] [data-testid="stMetricValue"] * {
     overflow-wrap: anywhere !important;
 }
 
-/* Extra-kompakte AI-Brain Log-KPI-Leiste */
-.st-key-ai_logs_kpi_row div[data-testid="stMetric"] {
+/* Extra-kompakte AI-Brain Log- & Usage-KPI-Leiste */
+.st-key-ai_logs_kpi_row div[data-testid="stMetric"],
+.st-key-ai_usage_kpi_row div[data-testid="stMetric"] {
     padding: 5px 9px !important;
 }
 .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
-.st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
+.st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div,
+.st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
+.st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
     font-size: 0.94rem !important;
 }
 
@@ -472,18 +475,22 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
         flex: 1 1 0 !important;
         flex-basis: 0 !important;
     }
-    .st-key-ai_logs_kpi_row div[data-testid="stMetric"] {
+    .st-key-ai_logs_kpi_row div[data-testid="stMetric"],
+    .st-key-ai_usage_kpi_row div[data-testid="stMetric"] {
         padding: 4px 7px !important;
         border-radius: 8px !important;
     }
-    .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
+    .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p,
+    .st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
         font-size: 0.66rem !important;
         white-space: normal !important;
         overflow: visible !important;
         text-overflow: clip !important;
     }
     .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
-    .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
+    .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div,
+    .st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
+    .st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
         font-size: 0.88rem !important;
     }
     .st-key-overview_action_row div[data-testid="stButton"] > button {
@@ -549,15 +556,17 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
         padding: 0.42rem 0.68rem !important;
         font-size: 0.84rem !important;
     }
-    /* AI-Brain Mobile 2x2 Grid für Ablauf-Schritte & Log-KPIs */
+    /* AI-Brain Mobile 2x2 Grid für Ablauf-Schritte, Log- & Usage-KPIs */
     .st-key-ai_opt_steps_row div[data-testid="stHorizontalBlock"],
-    .st-key-ai_logs_kpi_row div[data-testid="stHorizontalBlock"] {
+    .st-key-ai_logs_kpi_row div[data-testid="stHorizontalBlock"],
+    .st-key-ai_usage_kpi_row div[data-testid="stHorizontalBlock"] {
         display: grid !important;
         grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
         gap: 0.45rem !important;
     }
     .st-key-ai_opt_steps_row :is([data-testid="stColumn"], [data-testid="column"]),
-    .st-key-ai_logs_kpi_row :is([data-testid="stColumn"], [data-testid="column"]) {
+    .st-key-ai_logs_kpi_row :is([data-testid="stColumn"], [data-testid="column"]),
+    .st-key-ai_usage_kpi_row :is([data-testid="stColumn"], [data-testid="column"]) {
         width: auto !important;
         min-width: 0 !important;
         max-width: none !important;
@@ -676,6 +685,16 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
     font-size: 0.74rem;
     color: #94a3b8;
     line-height: 1.38;
+}
+.ai-seq-merge-bar {
+    margin: 0.25rem 0 0.45rem 0;
+    padding: 0.45rem 0.72rem;
+    border-radius: 9px;
+    border: 1px solid rgba(56, 189, 248, 0.34);
+    background: rgba(15, 23, 42, 0.62);
+    font-size: 0.76rem;
+    color: #cbd5e1;
+    line-height: 1.42;
 }
 details.ai-seq-more {
     display: inline-block;

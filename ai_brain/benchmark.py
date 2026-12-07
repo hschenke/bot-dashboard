@@ -293,10 +293,14 @@ class BrainBenchmarkRunner:
                 return ProbeStatus.AUTH_MISSING, 0, f"Key {missing_env or model.api_key_env} fehlt."
 
         t0 = time.monotonic()
+        strict_paid = bool(use_paid_key and self._secrets.has_paid_only_key(model))
         try:
             if model.is_deep_agent:
                 client = self._runner._get_genai_client(  # noqa: SLF001
-                    timeout_seconds=min(15.0, timeout_seconds), model=model, allow_paid=use_paid_key
+                    timeout_seconds=min(15.0, timeout_seconds),
+                    model=model,
+                    allow_paid=use_paid_key,
+                    strict_paid_key=strict_paid,
                 )
                 listed = list(client.models.list())
                 lat = int((time.monotonic() - t0) * 1000)
@@ -308,6 +312,7 @@ class BrainBenchmarkRunner:
                 "Antworte nur mit OK.",
                 timeout_seconds=timeout_seconds,
                 allow_paid=use_paid_key,
+                strict_paid_key=strict_paid,
                 generation_config=probe_gc,
                 max_attempts=2,
             )
