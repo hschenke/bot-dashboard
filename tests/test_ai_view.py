@@ -1131,3 +1131,73 @@ def test_v036_usage_tab_budget_controls_multimodal_sequences_and_zero_extra_brai
     finally:
         invalidate_ai_ui_cache()
         reset_auth_session_stores()
+
+
+def test_v036_usage_summary_and_cache_survive_streamlit_hot_reload_class_drift() -> None:
+    """Verifiziert v0.36.3: Keine Pydantic-`model_type`-Fehler nach Streamlit-Module-Reloads im UI-Cache."""
+    import datetime
+
+    from ai_brain import PaidUsageSummary, SecretStatusEntry
+    from pydantic import BaseModel, ConfigDict
+    from src.ui.views.ai_task_overlay import _is_compatible_cached_state
+    from src.ui.views.ai_usage_tab import build_paid_usage_summary_from_state
+
+    # Simuliert veraltete Klassen-Objekte (identischer Name, aber andere Klassenidentität nach Hot-Reload)
+    class PaidBudgetPolicy(BaseModel):  # noqa: N801
+        model_config = ConfigDict(frozen=True)
+        paid_enabled: bool = True
+        monthly_limit_usd: float = 0.0
+        warning_threshold_pct: int = 80
+        updated_at: str = ""
+
+    class PaidUsageRow(BaseModel):  # noqa: N801
+        model_config = ConfigDict(frozen=True)
+        usage_date: str
+        caller_app: str
+        provider: str
+        model_id: str
+        tier: str = ""
+        action: str = ""
+        budget_kind: str = "paid"
+        call_count: int = 0
+        input_tokens: int = 0
+        output_tokens: int = 0
+        thought_tokens: int = 0
+        estimated_cost_usd: float = 0.0
+
+    today = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d")
+    stale_policy = PaidBudgetPolicy()
+    stale_rows = [
+        PaidUsageRow(
+            usage_date=today,
+            caller_app="Research-Bot",
+            provider="google_gemini",
+            model_id="gemini-4-carbon",
+            tier="deep",
+            action="ask",
+            budget_kind="paid",
+            call_count=2,
+            input_tokens=3000,
+            output_tokens=900,
+            thought_tokens=100,
+            estimated_cost_usd=0.022575,
+        )
+    ]
+    statuses = [
+        SecretStatusEntry(env_name="GEMINI_PAID_API_KEY", is_configured=True, category="ai", key_tier="paid")
+    ]
+
+    # 1. `build_paid_usage_summary_from_state` konvertiert veraltete Klassen verlustfrei
+    summary = build_paid_usage_summary_from_state(stale_rows, stale_policy, statuses)  # type: ignore[arg-type]
+    assert isinstance(summary, PaidUsageSummary)
+    assert summary.is_paid_active is True
+    assert abs(summary.today_usd - 0.022575) < 1e-6
+    assert len(summary.rows) == 1
+
+    # 2. Cache-Kompatibilitätsprüfung weist Objekte mit veralteter Klassenidentität sauber zurück
+    class BrainDashboardState:
+        paid_budget_policy = stale_policy
+        usage_daily = stale_rows
+        models: list[object] = []
+
+    assert _is_compatible_cached_state(BrainDashboardState(), statuses) is False

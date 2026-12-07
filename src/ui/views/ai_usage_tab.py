@@ -59,8 +59,21 @@ def build_paid_usage_summary_from_state(
     secret_statuses: list[SecretStatusEntry],
 ) -> PaidUsageSummary:
     """Erstellt die Paid-Verbrauchsübersicht rein aus dem geladenen UI-State (0 Extra-DB-Calls)."""
-    paid_rows = [r for r in usage_daily if r.budget_kind == "paid"]
-    today_usd, month_usd, last_30d_usd, total_usd = compute_paid_spend_totals(paid_rows)
+    norm_policy = (
+        policy
+        if isinstance(policy, PaidBudgetPolicy)
+        else PaidBudgetPolicy.model_validate(
+            policy.model_dump() if hasattr(policy, "model_dump") else policy
+        )
+    )
+    norm_rows = [
+        r
+        if isinstance(r, PaidUsageRow)
+        else PaidUsageRow.model_validate(r.model_dump() if hasattr(r, "model_dump") else r)
+        for r in usage_daily
+        if getattr(r, "budget_kind", "paid") == "paid"
+    ]
+    today_usd, month_usd, last_30d_usd, total_usd = compute_paid_spend_totals(norm_rows)
     paid_keys = [
         s.env_name
         for s in secret_statuses
@@ -68,10 +81,10 @@ def build_paid_usage_summary_from_state(
     ]
     if not paid_keys:
         is_active, reason = False, "Kein Paid-API-Key (`*_PAID_API_KEY`) konfiguriert."
-    elif not policy.paid_enabled:
+    elif not norm_policy.paid_enabled:
         is_active, reason = False, "Paid-Modelle global pausiert."
-    elif policy.monthly_limit_usd > 0.0 and month_usd >= policy.monthly_limit_usd:
-        is_active, reason = False, f"Monats-Limit (${policy.monthly_limit_usd:.2f}) erreicht."
+    elif norm_policy.monthly_limit_usd > 0.0 and month_usd >= norm_policy.monthly_limit_usd:
+        is_active, reason = False, f"Monats-Limit (${norm_policy.monthly_limit_usd:.2f}) erreicht."
     else:
         is_active, reason = True, ""
     return PaidUsageSummary(
@@ -79,15 +92,15 @@ def build_paid_usage_summary_from_state(
         current_month_usd=month_usd,
         last_30d_usd=last_30d_usd,
         total_usd=total_usd,
-        total_paid_calls=sum(r.call_count for r in paid_rows),
-        total_paid_input_tokens=sum(r.input_tokens for r in paid_rows),
-        total_paid_output_tokens=sum(r.output_tokens for r in paid_rows),
-        total_paid_thought_tokens=sum(r.thought_tokens for r in paid_rows),
-        budget_policy=policy,
+        total_paid_calls=sum(r.call_count for r in norm_rows),
+        total_paid_input_tokens=sum(r.input_tokens for r in norm_rows),
+        total_paid_output_tokens=sum(r.output_tokens for r in norm_rows),
+        total_paid_thought_tokens=sum(r.thought_tokens for r in norm_rows),
+        budget_policy=norm_policy,
         paid_keys_configured=paid_keys,
         is_paid_active=is_active,
         paid_block_reason=reason,
-        rows=paid_rows,
+        rows=norm_rows,
     )
 
 

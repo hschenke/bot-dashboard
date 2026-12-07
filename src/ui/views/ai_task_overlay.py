@@ -8,10 +8,13 @@ from collections.abc import Callable
 
 import streamlit as st
 from ai_brain import (
+    AIModelSpec,
     AIWebsearchBrain,
     BrainDashboardState,
     BrainTier,
     DiscoverySummary,
+    PaidBudgetPolicy,
+    PaidUsageRow,
     PipelineSummary,
     ProbeStatus,
     SecretStatusEntry,
@@ -53,6 +56,19 @@ def resolve_ai_cache_target(settings: AppSettings) -> tuple[str, bool]:
     return f"sqlite:{settings.brain_sqlite_path}", False
 
 
+def _is_compatible_cached_state(ui_state: object, secret_statuses: object) -> bool:
+    """Verhindert veraltete Pydantic-Klassenidentitäten aus dem Cache nach Streamlit-Hot-Reloads."""
+    if not isinstance(ui_state, BrainDashboardState) or not isinstance(secret_statuses, list):
+        return False
+    if not isinstance(ui_state.paid_budget_policy, PaidBudgetPolicy):
+        return False
+    if ui_state.usage_daily and not isinstance(ui_state.usage_daily[0], PaidUsageRow):
+        return False
+    if ui_state.models and not isinstance(ui_state.models[0], AIModelSpec):
+        return False
+    return not secret_statuses or isinstance(secret_statuses[0], SecretStatusEntry)
+
+
 def invalidate_ai_ui_cache() -> None:
     """Verwirft Session- & Prozess-Cache nach Schreibaktionen oder manuellem Refresh."""
     st.session_state.pop(_AI_UI_CACHE_KEY, None)
@@ -72,15 +88,18 @@ def load_cached_ui_state_for_settings(
         isinstance(cached, dict)
         and cached.get("target") == target_key
         and (now - float(cached.get("ts", 0.0))) < _AI_UI_CACHE_TTL_SECONDS
-        and cached.get("ui_state") is not None
-        and cached.get("secret_statuses") is not None
+        and _is_compatible_cached_state(cached.get("ui_state"), cached.get("secret_statuses"))
     ):
         return cached["ui_state"], cached["secret_statuses"]
 
     if is_remote:
         with _PROCESS_CACHE_LOCK:
             proc_hit = _PROCESS_AI_UI_CACHE.get(target_key)
-        if proc_hit is not None and (now - proc_hit[0]) < _AI_UI_CACHE_TTL_SECONDS:
+        if (
+            proc_hit is not None
+            and (now - proc_hit[0]) < _AI_UI_CACHE_TTL_SECONDS
+            and _is_compatible_cached_state(proc_hit[1], proc_hit[2])
+        ):
             ts_hit, ui_state, secret_statuses = proc_hit
             st.session_state[_AI_UI_CACHE_KEY] = {
                 "target": target_key,
@@ -114,8 +133,7 @@ def load_cached_ui_state(
         isinstance(cached, dict)
         and cached.get("backend") == backend
         and (now - float(cached.get("ts", 0.0))) < _AI_UI_CACHE_TTL_SECONDS
-        and cached.get("ui_state") is not None
-        and cached.get("secret_statuses") is not None
+        and _is_compatible_cached_state(cached.get("ui_state"), cached.get("secret_statuses"))
     ):
         return cached["ui_state"], cached["secret_statuses"]
     ui_state, secret_statuses = brain.load_ui_state()
