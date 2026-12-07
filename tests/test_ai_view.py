@@ -100,14 +100,20 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert ai_tc.proto.tab_container.query_param_key == ""
     assert "ai_brain_tabs" in ai_tc.proto.id
 
-    # Tab 0 (Sequencing): 3 Sequence-Boxen + 3 Multimodal-Expander (Video/Audio/Image), standardmäßig zugeklappt
+    # Tab 0 (Sequencing): 3 Sequence-Boxen + 3 Multimodal-Expander mit schlanken Titeln ohne Erklärungen
     seq_exps = [e for e in at.tabs[0].expander if any(t in e.label for t in ("⚡ Fast", "⚖️ Standard", "🔬 Deep"))]
-    assert len(seq_exps) == 3
+    assert [e.label for e in at.tabs[0].expander] == [
+        "⚡ Fast",
+        "⚖️ Standard",
+        "🔬 Deep",
+        "🎬 Video",
+        "🎙️ Audio",
+        "🖼️ Image",
+    ]
     for exp in seq_exps:
         assert exp.proto.expanded is False
-        assert "0% Kosten" not in exp.label
 
-    video_exps = [e for e in at.tabs[0].expander if e.label.startswith("🎬 Video")]
+    video_exps = [e for e in at.tabs[0].expander if e.label == "🎬 Video"]
     audio_exps = [e for e in at.tabs[0].expander if e.label.startswith("🎙️ Audio")]
     image_exps = [e for e in at.tabs[0].expander if e.label.startswith("🖼️ Image")]
     assert len(video_exps) == 1
@@ -1060,13 +1066,30 @@ def test_v036_usage_tab_budget_controls_multimodal_sequences_and_zero_extra_brai
         assert "gemini-4-carbon" in list(usage_tab.dataframe[1].value["Modell"])
         assert "Deep" in list(usage_tab.dataframe[2].value["Modus"])
 
-        # Sequencing zeigt Video-, Audio- & Image-Expander + Merge-Bar
-        seq_labels = [e.label for e in at.tabs[0].expander]
-        assert any(lbl.startswith("🎬 Video") for lbl in seq_labels)
-        assert any(lbl.startswith("🎙️ Audio") for lbl in seq_labels)
-        assert any(lbl.startswith("🖼️ Image") for lbl in seq_labels)
+        # Sequencing zeigt ausschließlich die sauberen Kurz-Titel (ohne Modell-Erklärung) + Merge-Bar
+        assert [e.label for e in at.tabs[0].expander] == [
+            "⚡ Fast",
+            "⚖️ Standard",
+            "🔬 Deep",
+            "🎬 Video",
+            "🎙️ Audio",
+            "🖼️ Image",
+        ]
         assert ".st-key-ai_usage_kpi_row" in _STATIC_CSS
         assert ".ai-seq-merge-bar" in _STATIC_CSS
+
+        # Kompaktes horizontales Vega-Lite-Balkendiagramm im Verbrauch-Tab (labelAngle=0, DD.MM.)
+        import json
+
+        from src.ui.views.ai_usage_tab import _format_short_date
+
+        assert _format_short_date("2026-12-05") == "05.12."
+        assert _format_short_date("2026-12-05", include_year=True) == "05.12.26"
+        vega_charts = usage_tab.get("vega_lite_chart")
+        assert len(vega_charts) == 1
+        vega_spec = json.loads(vega_charts[0].proto.spec)
+        assert vega_spec["encoding"]["x"]["axis"]["labelAngle"] == 0
+        assert vega_spec["encoding"]["x"]["axis"]["title"] is None
 
         # 2. Zeitraum-Wechsel im Verbrauch-Tab verursacht 0 Extra-Brain-Instanziierungen (Cache-Hit!)
         period_radio = next(r for r in usage_tab.radio if r.key == "ai_usage_period_filter")

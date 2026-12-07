@@ -37,6 +37,14 @@ def _format_usd(amount: float) -> str:
     return f"${amount:.2f}"
 
 
+def _format_short_date(iso_date: str, *, include_year: bool = False) -> str:
+    try:
+        dt = datetime.date.fromisoformat(iso_date.strip()[:10])
+        return dt.strftime("%d.%m.%y" if include_year else "%d.%m.")
+    except ValueError:
+        return iso_date
+
+
 def _format_tokens(total: int) -> str:
     if total >= 1_000_000:
         return f"{total / 1_000_000:.2f}M"
@@ -262,11 +270,53 @@ def render_usage_tab(
     for r in filtered:
         daily_totals[r.usage_date] = round(daily_totals.get(r.usage_date, 0.0) + r.estimated_cost_usd, 6)
     if daily_totals:
-        st.bar_chart(
-            [{"Datum": d, "USD": v} for d, v in sorted(daily_totals.items())],
-            x="Datum",
-            y="USD",
-            height=190,
+        multi_year = len({d[:4] for d in daily_totals}) > 1
+        chart_rows = [
+            {"Tag": _format_short_date(d, include_year=multi_year), "Datum": d, "USD": v}
+            for d, v in sorted(daily_totals.items())
+        ]
+        st.vega_lite_chart(
+            chart_rows,
+            {
+                "mark": {
+                    "type": "bar",
+                    "cornerRadiusTopLeft": 4,
+                    "cornerRadiusTopRight": 4,
+                    "color": "#60a5fa",
+                    "maxBandSize": 42,
+                },
+                "encoding": {
+                    "x": {
+                        "field": "Tag",
+                        "type": "ordinal",
+                        "sort": None,
+                        "axis": {
+                            "title": None,
+                            "labelAngle": 0,
+                            "labelOverlap": "greedy",
+                            "labelPadding": 6,
+                            "ticks": False,
+                        },
+                    },
+                    "y": {
+                        "field": "USD",
+                        "type": "quantitative",
+                        "axis": {
+                            "title": None,
+                            "format": "$.3~f",
+                            "tickCount": 4,
+                            "gridOpacity": 0.25,
+                        },
+                    },
+                    "tooltip": [
+                        {"field": "Datum", "title": "Datum"},
+                        {"field": "USD", "title": "Kosten", "format": "$.4f"},
+                    ],
+                },
+                "config": {"view": {"stroke": None}},
+            },
+            width="stretch",
+            height=150,
         )
 
     usd_cfg = {"Kosten (USD)": st.column_config.NumberColumn("Kosten (USD)", format="$%.4f")}

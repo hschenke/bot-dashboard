@@ -196,9 +196,8 @@ def _render_sequence_card(
         slot2_paid=seq.slot2_uses_paid,
         merger_paid=merge_uses_paid,
     )
-    header_preview = f"{s1_top} + {s2_top} → 🔀 {mg_top} (~${est_cost:.4f})"
 
-    with st.expander(f"{title} · {header_preview}", expanded=False):
+    with st.expander(title, expanded=False):
         st.caption(subtitle)
         s1_label, s2_label = _SLOT_TITLES[seq.tier]
         s1_hint = _thinking_hint(s1_top, models_map, seq.tier, allow_paid=seq.slot1_uses_paid)
@@ -222,6 +221,7 @@ def _render_sequence_card(
         merge_bar = (
             '<div class="ai-seq-merge-bar">'
             f"<b>🔀 Merge:</b> {html.escape(mg_top)}{mg_hint_txt} · "
+            f"~${est_cost:.4f}/Abfrage · "
             f"<span>{html.escape(free_fallback_note)}</span><br/>"
             f"<b>🔧 Tools (Free-First):</b> Suche ({seq.max_search_tools}): "
             f"{_render_inline_tool_chain(s_ids, max_visible=4)} · "
@@ -244,13 +244,8 @@ def _render_media_expander(
     models_map: dict[str, AIModelSpec],
 ) -> None:
     media_seqs = preview_media_sequences(models, sequences, media_kind=media_kind)
-    std_s1 = [m.id for m in media_seqs[BrainTier.STANDARD][0]]
-    deep_s2 = [m.id for m in media_seqs[BrainTier.DEEP][1]]
-    s1_top = std_s1[0] if std_s1 else "–"
-    s2_top = deep_s2[0] if deep_s2 else s1_top
-    header_preview = f"{s1_top} + 💰 {s2_top} (Deep)" if s2_top != s1_top else s1_top
 
-    with st.expander(f"{icon} {label} · {header_preview}", expanded=False):
+    with st.expander(f"{icon} {label}", expanded=False):
         st.caption(caption)
         for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
             s1_specs, s2_specs = media_seqs[tier]
