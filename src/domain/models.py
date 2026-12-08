@@ -151,6 +151,16 @@ class DbStorageLimitPolicy:
     limit_mb: float = DEFAULT_TURSO_STORAGE_LIMIT_MB
     warning_threshold_pct: int = DEFAULT_TURSO_STORAGE_WARN_PCT
     warnings_enabled: bool = True
+    email_enabled: bool = False
+    alert_email: str = ""
+
+
+@dataclass(frozen=True)
+class StorageAlertDispatchState:
+    """Persistierter Versandzustand für Anti-Spam-Cooldowns bei Speicherwarnungen."""
+
+    last_sent_at: str = ""
+    last_level: str = ""
 
 
 @dataclass(frozen=True)

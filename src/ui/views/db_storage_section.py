@@ -3,19 +3,28 @@
 from __future__ import annotations
 
 import html
+import smtplib
 
 import streamlit as st
 
+from src.checks.email_alerts import (
+    build_storage_alert_email_content,
+    is_valid_email_address,
+    resolve_alert_recipient,
+    send_smtp_email,
+)
 from src.checks.storage_limits import evaluate_storage_limit, format_storage_limit_mb
+from src.config.settings import AppSettings
 from src.domain.enums import HealthStatus
 from src.domain.exceptions import StorageError
 from src.domain.models import (
     AppFleetSnapshot,
     DbStorageLimitPolicy,
+    StorageAlertDispatchState,
     StorageLimitEvaluation,
 )
 from src.storage.repository import SqlDashboardRepository
-from src.ui.formatters import format_storage_size
+from src.ui.formatters import format_iso_timestamp, format_storage_size
 from src.ui.notifications import emit_toast
 
 
@@ -28,6 +37,20 @@ def load_storage_policy(repository: SqlDashboardRepository | None) -> DbStorageL
         return loaded if isinstance(loaded, DbStorageLimitPolicy) else DbStorageLimitPolicy()
     except StorageError:
         return DbStorageLimitPolicy()
+
+
+def _load_alert_state(repository: SqlDashboardRepository | None) -> StorageAlertDispatchState:
+    if repository is None or not hasattr(repository, "get_storage_alert_state"):
+        return StorageAlertDispatchState()
+    try:
+        loaded = repository.get_storage_alert_state()
+        return (
+            loaded
+            if isinstance(loaded, StorageAlertDispatchState)
+            else StorageAlertDispatchState()
+        )
+    except StorageError:
+        return StorageAlertDispatchState()
 
 
 def _flush_db_feedback() -> None:
@@ -89,21 +112,108 @@ def _render_storage_alert(evaluation: StorageLimitEvaluation, policy: DbStorageL
     )
 
 
+def _handle_storage_form_submit(
+    repository: SqlDashboardRepository | None,
+    *,
+    limit_mb: float,
+    warn_pct: int,
+    warnings_enabled: bool,
+    email_enabled: bool,
+    alert_email: str,
+) -> None:
+    clean_email = (alert_email or "").strip()
+    if clean_email and not is_valid_email_address(clean_email):
+        st.session_state["db_view_feedback"] = {
+            "level": "error",
+            "message": "Bitte eine gültige E-Mail-Adresse eingeben.",
+        }
+        st.rerun()
+    if repository is None or not hasattr(repository, "set_storage_limit_policy"):
+        st.session_state["db_view_feedback"] = {
+            "level": "error",
+            "message": "Kein Repository zum Speichern verfügbar.",
+        }
+        st.rerun()
+    try:
+        repository.set_storage_limit_policy(
+            DbStorageLimitPolicy(
+                limit_mb=float(limit_mb),
+                warning_threshold_pct=int(warn_pct),
+                warnings_enabled=bool(warnings_enabled),
+                email_enabled=bool(email_enabled),
+                alert_email=clean_email,
+            )
+        )
+        st.session_state["db_view_feedback"] = {
+            "level": "success",
+            "message": "Storage-Limit-Regeln gespeichert.",
+        }
+    except (StorageError, ValueError) as exc:
+        st.session_state["db_view_feedback"] = {
+            "level": "error",
+            "message": f"Storage-Limit-Regeln konnten nicht gespeichert werden: {exc}",
+        }
+    st.rerun()
+
+
+def _send_test_alert_email(
+    settings: AppSettings,
+    policy: DbStorageLimitPolicy,
+    evaluation: StorageLimitEvaluation,
+) -> None:
+    recipient = resolve_alert_recipient(policy, settings)
+    if not recipient:
+        st.session_state["db_view_feedback"] = {
+            "level": "warning",
+            "message": "Bitte zuerst eine gültige Empfänger-Adresse hinterlegen.",
+        }
+        st.rerun()
+    subject, body = build_storage_alert_email_content(evaluation, policy, is_test=True)
+    try:
+        send_smtp_email(settings, recipient, subject, body)
+        st.session_state["db_view_feedback"] = {
+            "level": "success",
+            "message": f"Test-E-Mail an {recipient} gesendet.",
+        }
+    except (OSError, smtplib.SMTPException, ValueError) as exc:
+        st.session_state["db_view_feedback"] = {
+            "level": "error",
+            "message": f"E-Mail-Versand fehlgeschlagen ({type(exc).__name__}).",
+        }
+    st.rerun()
+
+
 def _render_storage_limit_expander(
     repository: SqlDashboardRepository | None,
     policy: DbStorageLimitPolicy,
+    evaluation: StorageLimitEvaluation,
     *,
     is_admin: bool,
+    settings: AppSettings | None,
 ) -> None:
+    smtp_ready = settings is not None and settings.has_alert_smtp_configured
+    default_email_hint = (settings.alert_email_to.strip() if settings else "") or "name@example.com"
+    alert_state = _load_alert_state(repository)
+
     with st.expander("🛡️ Storage Limit & Alerts", expanded=False):
         with st.form("db_storage_limit_form"):
-            warnings_enabled = st.checkbox(
-                "🔔 Storage alerts enabled",
-                value=bool(policy.warnings_enabled),
-                key="db_storage_warn_enabled",
-                disabled=not is_admin,
-                help="Warnt automatisch bei Überschreitung der Schwelle in Turso DB und im Worker-Log.",
-            )
+            c_ui, c_mail = st.columns(2)
+            with c_ui:
+                warnings_enabled = st.checkbox(
+                    "🔔 Storage alerts enabled",
+                    value=bool(policy.warnings_enabled),
+                    key="db_storage_warn_enabled",
+                    disabled=not is_admin,
+                    help="Warnt automatisch bei Überschreitung der Schwelle in Turso DB und im Worker-Log.",
+                )
+            with c_mail:
+                email_enabled = st.checkbox(
+                    "📧 Email alert enabled",
+                    value=bool(policy.email_enabled),
+                    key="db_storage_email_enabled",
+                    disabled=not is_admin,
+                    help="Sendet bei Schwellenüberschreitung eine E-Mail (max. 1× pro 24h je Stufe).",
+                )
             c_lim, c_warn = st.columns(2)
             with c_lim:
                 limit_mb = st.number_input(
@@ -125,36 +235,46 @@ def _render_storage_limit_expander(
                     key="db_storage_warn_pct",
                     disabled=not is_admin,
                 )
+            alert_email = st.text_input(
+                "Alert Email",
+                value=policy.alert_email,
+                placeholder=default_email_hint,
+                key="db_storage_alert_email",
+                disabled=not is_admin,
+                help="Leer lassen = Fallback auf `ALERT_EMAIL_TO` aus den Secrets.",
+            )
             submitted = st.form_submit_button(
                 "💾 Save Storage Rules",
                 width="stretch",
                 disabled=not is_admin,
             )
+
         if submitted and is_admin:
-            if repository is None or not hasattr(repository, "set_storage_limit_policy"):
-                st.session_state["db_view_feedback"] = {
-                    "level": "error",
-                    "message": "Kein Repository zum Speichern verfügbar.",
-                }
-                st.rerun()
-            try:
-                repository.set_storage_limit_policy(
-                    DbStorageLimitPolicy(
-                        limit_mb=float(limit_mb),
-                        warning_threshold_pct=int(warn_pct),
-                        warnings_enabled=bool(warnings_enabled),
-                    )
-                )
-                st.session_state["db_view_feedback"] = {
-                    "level": "success",
-                    "message": "Storage-Limit-Regeln gespeichert.",
-                }
-            except (StorageError, ValueError) as exc:
-                st.session_state["db_view_feedback"] = {
-                    "level": "error",
-                    "message": f"Storage-Limit-Regeln konnten nicht gespeichert werden: {exc}",
-                }
-            st.rerun()
+            _handle_storage_form_submit(
+                repository,
+                limit_mb=float(limit_mb),
+                warn_pct=int(warn_pct),
+                warnings_enabled=bool(warnings_enabled),
+                email_enabled=bool(email_enabled),
+                alert_email=alert_email,
+            )
+
+        smtp_status = (
+            f"🟢 SMTP ready (`{settings.alert_smtp_host.strip()}:{settings.alert_smtp_port}`)"
+            if smtp_ready and settings is not None
+            else "⚪ SMTP not configured (`ALERT_SMTP_HOST`, `ALERT_SMTP_USER`, `ALERT_SMTP_PASSWORD`)"
+        )
+        if alert_state.last_sent_at:
+            smtp_status += f" · Last alert: {format_iso_timestamp(alert_state.last_sent_at)}"
+        st.caption(smtp_status)
+
+        if (
+            is_admin
+            and smtp_ready
+            and settings is not None
+            and st.button("📧 Send Test Email", key="db_storage_test_email_btn", width="stretch")
+        ):
+            _send_test_alert_email(settings, policy, evaluation)
 
 
 def render_storage_summary_and_controls(
@@ -162,6 +282,7 @@ def render_storage_summary_and_controls(
     *,
     repository: SqlDashboardRepository | None,
     is_admin: bool,
+    settings: AppSettings | None = None,
 ) -> tuple[DbStorageLimitPolicy, StorageLimitEvaluation]:
     """Rendert Flotten-KPIs, Speicher-Quota-Balken, Warn-Banner & Limit-Expander."""
     _flush_db_feedback()
@@ -185,5 +306,11 @@ def render_storage_summary_and_controls(
 
     _render_quota_bar(evaluation, limit_lbl)
     _render_storage_alert(evaluation, policy)
-    _render_storage_limit_expander(repository, policy, is_admin=is_admin)
+    _render_storage_limit_expander(
+        repository,
+        policy,
+        evaluation,
+        is_admin=is_admin,
+        settings=settings,
+    )
     return policy, evaluation

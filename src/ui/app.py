@@ -190,6 +190,7 @@ def run_streamlit_app() -> None:
                 coordinator=coordinator,
                 repository=_get_repository(),
                 role=role,
+                settings=settings,
             )
     finally:
         if repo_holder["repo"] is not None:

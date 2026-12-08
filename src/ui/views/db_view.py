@@ -5,6 +5,9 @@ from __future__ import annotations
 import streamlit as st
 
 from src.checks.coordinator import FleetCheckCoordinator
+from src.checks.email_alerts import dispatch_storage_alert_email_if_needed
+from src.checks.storage_limits import evaluate_storage_limit
+from src.config.settings import AppSettings
 from src.domain.enums import AuthRole, HealthStatus
 from src.domain.models import AppFleetSnapshot, DatabaseHealthSummary, StorageLimitEvaluation
 from src.security.sanitization import sanitize_display_url
@@ -16,7 +19,10 @@ from src.ui.formatters import (
     format_storage_size,
     render_markdown_table,
 )
-from src.ui.views.db_storage_section import render_storage_summary_and_controls
+from src.ui.views.db_storage_section import (
+    load_storage_policy,
+    render_storage_summary_and_controls,
+)
 from src.ui.views.live_poller import render_live_status_poller
 
 
@@ -113,6 +119,7 @@ def render_db_view(
     coordinator: FleetCheckCoordinator | None = None,
     repository: SqlDashboardRepository | None = None,
     role: AuthRole = AuthRole.ADMIN,
+    settings: AppSettings | None = None,
 ) -> None:
     """Rendert die Turso-Cloud-Datenbankansicht über alle angebundenen App-Datenbanken."""
     st.header("🗄️ Turso DB")
@@ -136,6 +143,13 @@ def render_db_view(
         cache_key = st.session_state.get("_fleet_cache_key")
         if isinstance(cache_key, tuple):
             set_cached_fleet(None, refreshed, disc_err, cache_key=cache_key)
+        if settings is not None:
+            pol = load_storage_policy(repository)
+            ev = evaluate_storage_limit(
+                [s for s in refreshed if s.db_check.is_configured],
+                pol,
+            )
+            dispatch_storage_alert_email_if_needed(ev, pol, settings, repository)
         st.rerun()
 
     configured = [s for s in snapshots if s.db_check.is_configured]
@@ -154,6 +168,7 @@ def render_db_view(
         configured,
         repository=repository,
         is_admin=(role == AuthRole.ADMIN),
+        settings=settings,
     )
 
     overview_rows = []

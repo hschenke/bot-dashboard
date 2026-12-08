@@ -1018,6 +1018,12 @@ def test_apptest_turso_db_storage_alerts_and_limit_expander(
 
     db_file = tmp_path / "turso_policy_test.db"
     monkeypatch.setenv("TURSO_TEST_DB_PATH", str(db_file))
+    monkeypatch.setenv("ALERT_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("ALERT_SMTP_PORT", "587")
+    monkeypatch.setenv("ALERT_SMTP_USER", "alerts@example.com")
+    monkeypatch.setenv("ALERT_SMTP_PASSWORD", "test-smtp-pass")
+    monkeypatch.setenv("ALERT_EMAIL_FROM", "alerts@example.com")
+    monkeypatch.setenv("ALERT_EMAIL_TO", "default@example.com")
     seed_repo = SqlDashboardRepository(SqliteExecutor(db_file))
     seed_repo.set_storage_limit_policy(
         DbStorageLimitPolicy(limit_mb=1.0, warning_threshold_pct=80, warnings_enabled=True)
@@ -1030,6 +1036,7 @@ def test_apptest_turso_db_storage_alerts_and_limit_expander(
 
         from src.checks.coordinator import FleetCheckCoordinator
         from src.checks.github_probe import aggregate_workflow_summaries
+        from src.config.settings import load_app_settings
         from src.domain.enums import AuthRole, HealthStatus
         from src.domain.models import (
             AppFleetSnapshot,
@@ -1079,9 +1086,16 @@ def test_apptest_turso_db_storage_alerts_and_limit_expander(
             checked_at="2026-12-08T10:00:00Z",
         )
         coord = MagicMock(spec=FleetCheckCoordinator)
+        settings = load_app_settings()
         repo = SqlDashboardRepository(SqliteExecutor(os.environ["TURSO_TEST_DB_PATH"]))
         try:
-            render_db_view([snap], coordinator=coord, repository=repo, role=AuthRole.ADMIN)
+            render_db_view(
+                [snap],
+                coordinator=coord,
+                repository=repo,
+                role=AuthRole.ADMIN,
+                settings=settings,
+            )
         finally:
             repo.close()
 
@@ -1092,9 +1106,11 @@ def test_apptest_turso_db_storage_alerts_and_limit_expander(
     assert "Turso Storage Warning" in at.warning[0].value
     assert "Heavy Bot" in at.warning[0].value
 
-    # Limit im Expander via Form auf 4096 MB anheben -> Warnung verschwindet
+    # Limit & E-Mail-Warnung im Expander via Form setzen -> Warnung verschwindet
     at.number_input(key="db_storage_limit_mb").set_value(4096.0)
     at.number_input(key="db_storage_warn_pct").set_value(85)
+    at.checkbox(key="db_storage_email_enabled").set_value(True)
+    at.text_input(key="db_storage_alert_email").set_value("owner@example.com")
     submit_btn = next(b for b in at.button if "Save Storage Rules" in b.label)
     at = submit_btn.click().run(timeout=15)
     assert not at.exception
@@ -1105,7 +1121,24 @@ def test_apptest_turso_db_storage_alerts_and_limit_expander(
         saved = verify_repo.get_storage_limit_policy()
         assert saved.limit_mb == 4096.0
         assert saved.warning_threshold_pct == 85
+        assert saved.email_enabled is True
+        assert saved.alert_email == "owner@example.com"
     finally:
         verify_repo.close()
+
+    # Test-E-Mail-Button im Expander versendet Test-E-Mail via SMTP
+    import smtplib
+
+    fake_smtp = MagicMock()
+    fake_smtp.__enter__.return_value = fake_smtp
+    fake_smtp.__exit__.return_value = False
+    monkeypatch.setattr(smtplib, "SMTP", lambda *_a, **_kw: fake_smtp)
+    test_email_btn = next(b for b in at.button if "Send Test Email" in b.label)
+    at = test_email_btn.click().run(timeout=15)
+    assert not at.exception
+    fake_smtp.send_message.assert_called_once()
+    sent_msg = fake_smtp.send_message.call_args.args[0]
+    assert sent_msg["To"] == "owner@example.com"
+    assert "Test Alert" in sent_msg["Subject"]
 
 

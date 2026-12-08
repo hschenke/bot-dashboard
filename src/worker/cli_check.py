@@ -8,6 +8,7 @@ import sys
 
 from src.checks.coordinator import FleetCheckCoordinator
 from src.checks.diagnostics import format_degraded_cause_short
+from src.checks.email_alerts import dispatch_storage_alert_email_if_needed
 from src.checks.storage_limits import evaluate_storage_limit, format_bytes_compact
 from src.config.settings import load_app_settings
 from src.domain.enums import HealthStatus
@@ -104,6 +105,16 @@ def run_cli_fleet_check(wake_sleeping: bool = False) -> int:
                 storage_eval.usage_pct,
                 top_info,
             )
+        sent_email, email_status = dispatch_storage_alert_email_if_needed(
+            storage_eval,
+            storage_policy,
+            settings,
+            repository,
+        )
+        if sent_email:
+            logger.info("Turso-Speicherwarnung per E-Mail versendet (%s).", email_status)
+        elif email_status.startswith("error:"):
+            logger.warning("Turso-Speicherwarn-E-Mail fehlgeschlagen (%s).", email_status)
 
         if wake_sleeping:
             for title, ok, msg in coordinator.wake_sleeping_apps(snapshots):
