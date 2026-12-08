@@ -1608,3 +1608,96 @@ def test_v041_stateless_tabs_nonblocking_swr_and_live_poller(
     assert any(r.action == "probe" and r.model_id == "gemini-4-carbon" for r in probe_summary.rows)
     probe_brain.close()
     invalidate_ai_ui_cache()
+
+
+
+def test_v0411_tracks_tool_use_tokens_and_failed_empty_interaction_usage() -> None:
+    """Verifiziert v0.41.1: `total_tool_use_tokens` & Kosten-Erfassung bei leeren/fehlgeschlagenen Calls."""
+    from types import SimpleNamespace
+
+    from ai_brain import AIModelSpec, BrainProviderError, BrainSecrets, BrainTier, ModelProvider
+    from ai_brain.llm_runner import (
+        UnifiedLLMRunner,
+        extract_interaction_token_usage,
+        pop_usage_snapshot,
+        reset_usage_accumulator,
+    )
+
+    interaction_with_tools = SimpleNamespace(
+        usage=SimpleNamespace(
+            total_input_tokens=1500,
+            total_tool_use_tokens=4500,
+            total_output_tokens=600,
+            total_thought_tokens=400,
+        )
+    )
+    in_tok, out_tok = extract_interaction_token_usage(interaction_with_tools)
+    assert in_tok == 6000
+    assert out_tok == 1000
+
+    model = AIModelSpec(
+        id="gemini-4-carbon",
+        name="Gemini 4 Carbon",
+        provider=ModelProvider.GOOGLE_GEMINI,
+        model_id="gemini-4-carbon",
+        tier_hint=BrainTier.DEEP,
+        is_free=False,
+        paid_api_key_env="GEMINI_PAID_API_KEY",
+    )
+
+    empty_interaction = SimpleNamespace(
+        status="completed",
+        output_text="",
+        steps=[],
+        usage=SimpleNamespace(
+            total_input_tokens=1000,
+            total_tool_use_tokens=500,
+            total_output_tokens=0,
+            total_thought_tokens=800,
+        ),
+    )
+    incomplete_interaction = SimpleNamespace(
+        status="incomplete",
+        output_text="Teilantwort",
+        steps=[],
+        usage=SimpleNamespace(
+            total_input_tokens=2000,
+            total_tool_use_tokens=0,
+            total_output_tokens=100,
+            total_thought_tokens=500,
+        ),
+    )
+
+    fake_client_empty = SimpleNamespace(
+        interactions=SimpleNamespace(create=lambda **_kw: empty_interaction)
+    )
+    runner_empty = UnifiedLLMRunner(
+        BrainSecrets(gemini_paid_api_key="AIzaSyFakePaidKey"),
+        genai_client=fake_client_empty,
+    )
+    reset_usage_accumulator()
+    with pytest.raises(BrainProviderError, match="Leere Antwort"):
+        runner_empty.run_text(model, "Test", allow_paid=True, max_attempts=1)
+    snap_empty = pop_usage_snapshot()
+    assert snap_empty.input_tokens == 1500
+    assert snap_empty.output_tokens == 800
+    assert snap_empty.thought_tokens == 800
+    assert snap_empty.cost_usd > 0.0
+    assert len(snap_empty.events) == 1
+
+    fake_client_inc = SimpleNamespace(
+        interactions=SimpleNamespace(create=lambda **_kw: incomplete_interaction)
+    )
+    runner_inc = UnifiedLLMRunner(
+        BrainSecrets(gemini_paid_api_key="AIzaSyFakePaidKey"),
+        genai_client=fake_client_inc,
+    )
+    reset_usage_accumulator()
+    with pytest.raises(BrainProviderError, match="incomplete"):
+        runner_inc.run_text(model, "Test", allow_paid=True, max_attempts=1)
+    snap_inc = pop_usage_snapshot()
+    assert snap_inc.input_tokens == 2000
+    assert snap_inc.output_tokens == 600
+    assert snap_inc.thought_tokens == 500
+    assert snap_inc.cost_usd > 0.0
+    assert len(snap_inc.events) == 1

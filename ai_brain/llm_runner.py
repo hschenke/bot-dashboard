@@ -171,10 +171,24 @@ def extract_interaction_token_usage(
     fallback_prompt: str = "",
     fallback_output: str = "",
 ) -> tuple[int, int]:
-    """Liest `(input_tokens, output_tokens)` inkl. Thinking-Tokens aus `interaction.usage` (mit Fallback-Schätzung)."""
+    """Liest `(input_tokens, output_tokens)` inkl. Tool-Use- & Thinking-Tokens aus `interaction.usage`."""
     usage = getattr(interaction, "usage", None)
-    in_tok = _safe_int_attr(usage, "total_input_tokens", "input_tokens", "prompt_tokens", "prompt_token_count") if usage is not None else 0
-    out_tok = _safe_int_attr(usage, "total_output_tokens", "output_tokens", "completion_tokens", "candidates_token_count") if usage is not None else 0
+    base_in_tok = (
+        _safe_int_attr(usage, "total_input_tokens", "input_tokens", "prompt_tokens", "prompt_token_count")
+        if usage is not None
+        else 0
+    )
+    tool_use_tok = (
+        _safe_int_attr(usage, "total_tool_use_tokens", "tool_use_prompt_token_count")
+        if usage is not None
+        else 0
+    )
+    in_tok = base_in_tok + tool_use_tok
+    out_tok = (
+        _safe_int_attr(usage, "total_output_tokens", "output_tokens", "completion_tokens", "candidates_token_count")
+        if usage is not None
+        else 0
+    )
     thought_tok = extract_interaction_thought_tokens(interaction)
     eff_out = out_tok + thought_tok
     if in_tok <= 0 and fallback_prompt:
@@ -274,6 +288,31 @@ def record_llm_usage(
             cost_usd=round(call_cost, 6) if allow_paid else 0.0,
         )
     )
+
+
+def _record_interaction_usage_if_present(
+    interaction: Any,
+    model: AIModelSpec,
+    *,
+    allow_paid: bool,
+    fallback_prompt: str = "",
+    fallback_output: str = "",
+) -> None:
+    """Erfasst abgerechnete Tokens einer `interaction` auch bei leeren oder fehlgeschlagenen Antworten."""
+    in_tok, out_tok = extract_interaction_token_usage(
+        interaction,
+        fallback_prompt=fallback_prompt,
+        fallback_output=fallback_output,
+    )
+    thought_tok = extract_interaction_thought_tokens(interaction)
+    if in_tok > 0 or out_tok > 0 or thought_tok > 0:
+        record_llm_usage(
+            model,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            allow_paid=allow_paid,
+            thought_tokens=thought_tok,
+        )
 
 
 def record_tool_usage_cost(
@@ -629,24 +668,11 @@ class UnifiedLLMRunner:
             interaction = self._create_interaction_with_fallbacks(client, kwargs)
             fail_reason = _describe_failed_interaction(interaction)
             if fail_reason:
+                _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
                 raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
             text = extract_interaction_text(interaction)
             if not text and isinstance(kwargs.get("generation_config"), dict) and "max_output_tokens" in kwargs["generation_config"]:
-                # Verbrauchte Thinking-/Input-Tokens des abgebrochenen Versuchs vor dem Retry erfassen
-                in_1, out_1 = extract_interaction_token_usage(
-                    interaction,
-                    fallback_prompt="",
-                    fallback_output="",
-                )
-                thought_1 = extract_interaction_thought_tokens(interaction)
-                if in_1 > 0 or out_1 > 0 or thought_1 > 0:
-                    record_llm_usage(
-                        model,
-                        input_tokens=in_1,
-                        output_tokens=out_1,
-                        allow_paid=effective_paid,
-                        thought_tokens=thought_1,
-                    )
+                _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
                 # Falls Thinking-Tokens das Probe-Budget erschöpft haben: einmalig ohne max_output_tokens wiederholen
                 uncapped_gc = {k: v for k, v in kwargs["generation_config"].items() if k != "max_output_tokens"}
                 retry_kwargs = {k: v for k, v in kwargs.items() if k != "generation_config"}
@@ -655,21 +681,18 @@ class UnifiedLLMRunner:
                 interaction = self._create_interaction_with_fallbacks(client, retry_kwargs)
                 fail_reason = _describe_failed_interaction(interaction)
                 if fail_reason:
+                    _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
                     raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
                 text = extract_interaction_text(interaction)
             if not text:
+                _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
                 raise BrainProviderError(f"Leere Antwort von Modell '{model.model_id}'.")
-            in_tok, out_tok = extract_interaction_token_usage(
+            _record_interaction_usage_if_present(
                 interaction,
+                model,
+                allow_paid=effective_paid,
                 fallback_prompt=f"{system_instruction}\n{prompt}",
                 fallback_output=text,
-            )
-            record_llm_usage(
-                model,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                allow_paid=effective_paid,
-                thought_tokens=extract_interaction_thought_tokens(interaction),
             )
             _GROUNDING_LOCAL.counts = extract_grounding_tool_counts(interaction)
             return text, extract_citations_from_interaction(interaction)
@@ -753,21 +776,18 @@ class UnifiedLLMRunner:
             interaction = self._create_interaction_with_fallbacks(client, kwargs)
             fail_reason = _describe_failed_interaction(interaction)
             if fail_reason:
+                _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
                 raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
             raw_json = extract_json_object(extract_interaction_text(interaction))
             if not raw_json:
+                _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
                 raise BrainProviderError(f"Leere JSON-Antwort von '{model.model_id}'.")
-            in_tok, out_tok = extract_interaction_token_usage(
+            _record_interaction_usage_if_present(
                 interaction,
+                model,
+                allow_paid=effective_paid,
                 fallback_prompt=f"{system_instruction}\n{prompt}",
                 fallback_output=raw_json,
-            )
-            record_llm_usage(
-                model,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                allow_paid=effective_paid,
-                thought_tokens=extract_interaction_thought_tokens(interaction),
             )
             return schema_cls.model_validate_json(raw_json)
 
@@ -829,21 +849,18 @@ class UnifiedLLMRunner:
             interaction = self._create_interaction_with_fallbacks(client, kwargs)
             fail_reason = _describe_failed_interaction(interaction)
             if fail_reason:
+                _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
                 raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
             text = extract_interaction_text(interaction)
             if not text:
+                _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
                 raise BrainProviderError(f"Leere Antwort von Modell '{model.model_id}'.")
-            in_tok, out_tok = extract_interaction_token_usage(
+            _record_interaction_usage_if_present(
                 interaction,
+                model,
+                allow_paid=effective_paid,
                 fallback_prompt=f"{system_instruction}\n{fallback_prompt_text}",
                 fallback_output=text,
-            )
-            record_llm_usage(
-                model,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                allow_paid=effective_paid,
-                thought_tokens=extract_interaction_thought_tokens(interaction),
             )
             return text
 
@@ -881,19 +898,18 @@ class UnifiedLLMRunner:
             if status == "completed":
                 text = extract_interaction_text(current)
                 if not text:
+                    _record_interaction_usage_if_present(current, model, allow_paid=allow_paid)
                     raise BrainProviderError(f"Deep Agent '{model.model_id}' lieferte keinen Text.")
-                in_tok, out_tok = extract_interaction_token_usage(
-                    current, fallback_prompt=prompt, fallback_output=text
-                )
-                record_llm_usage(
+                _record_interaction_usage_if_present(
+                    current,
                     model,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
                     allow_paid=allow_paid,
-                    thought_tokens=extract_interaction_thought_tokens(current),
+                    fallback_prompt=prompt,
+                    fallback_output=text,
                 )
                 return text, extract_citations_from_interaction(current)
             if status in {"failed", "cancelled", "incomplete"}:
+                _record_interaction_usage_if_present(current, model, allow_paid=allow_paid)
                 raise BrainProviderError(f"Deep Agent '{model.model_id}' Status: {status}")
             time.sleep(3.0)
         raise BrainProviderError(f"Deep Agent '{model.model_id}' Zeitlimit überschritten.")
