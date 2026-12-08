@@ -9,12 +9,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 from ai_brain import PaidBudgetPolicy
 from src.checks.ai_budget_alerts import (
+    build_ai_budget_alert_email_content,
     dispatch_ai_budget_alert_email_if_needed,
     evaluate_ai_budget_level,
     resolve_ai_budget_recipient,
     should_send_ai_budget_alert_email,
 )
 from src.checks.email_alerts import (
+    build_storage_alert_email_content,
     dispatch_storage_alert_email_if_needed,
     is_valid_email_address,
     resolve_alert_recipient,
@@ -118,6 +120,7 @@ def test_send_resend_email_posts_json_and_handles_http_errors() -> None:
         "owner@example.com",
         "Test\r\nSubject",
         "Body line",
+        html_body="<p>HTML</p>",
         session=session_ok,
     )
     session_ok.post.assert_called_once()
@@ -127,6 +130,39 @@ def test_send_resend_email_posts_json_and_handles_http_errors() -> None:
     assert call.kwargs["json"]["from"] == "Holli Dashboard <onboarding@resend.dev>"
     assert call.kwargs["json"]["to"] == ["owner@example.com"]
     assert call.kwargs["json"]["subject"] == "Test Subject"
+    assert call.kwargs["json"]["html"] == "<p>HTML</p>"
+
+    # Prüfe Betreff ohne [Holli Dashboard] und modernes HTML inkl. Escaping
+    st_eval = StorageLimitEvaluation(
+        total_bytes=85 * 1024 * 1024,
+        limit_bytes=100 * 1024 * 1024,
+        usage_pct=85.0,
+        level="warning",
+        top_app_title="<Bot & Co>",
+        top_app_bytes=50 * 1024 * 1024,
+    )
+    st_subj, _, st_html = build_storage_alert_email_content(
+        st_eval,
+        DbStorageLimitPolicy(limit_mb=100.0, warning_threshold_pct=80),
+        dashboard_url="https://holli-dashboard.streamlit.app/",
+    )
+    assert "[Holli Dashboard]" not in st_subj
+    assert "Turso Storage Warning" in st_subj
+    assert "&lt;Bot &amp; Co&gt;" in st_html
+    assert "width:85.0%" in st_html
+    assert "Dashboard öffnen" in st_html
+
+    ai_subj, _, ai_html = build_ai_budget_alert_email_content(
+        9.0,
+        PaidBudgetPolicy(monthly_limit_usd=10.0, warning_threshold_pct=80),
+        "warning",
+        90.0,
+        is_test=True,
+    )
+    assert ai_subj == "AI Budget Test Alert"
+    assert "[Holli Dashboard]" not in ai_subj
+    assert "linear-gradient" in ai_html
+    assert "width:90.0%" in ai_html
 
     session_err = _mock_post_session(status_code=403)
     with pytest.raises(RuntimeError, match="Resend HTTP 403"):
@@ -369,6 +405,10 @@ def test_cli_check_dispatches_storage_and_ai_budget_resend_emails() -> None:
     assert len(posted_payloads) == 2
     assert posted_payloads[0]["to"] == ["owner@example.com"]
     assert "Turso Storage Warning" in posted_payloads[0]["subject"]
+    assert "[Holli Dashboard]" not in posted_payloads[0]["subject"]
+    assert "html" in posted_payloads[0]
     assert posted_payloads[1]["to"] == ["budget@example.com"]
     assert "AI Budget Warning" in posted_payloads[1]["subject"]
+    assert "[Holli Dashboard]" not in posted_payloads[1]["subject"]
+    assert "html" in posted_payloads[1]
     mock_brain.close.assert_called_once()

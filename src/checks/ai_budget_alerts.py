@@ -11,6 +11,7 @@ from ai_brain import PaidBudgetPolicy
 
 from src.checks.email_alerts import (
     is_valid_email_address,
+    render_alert_email_html,
     send_resend_email,
     should_send_cooldown_alert,
 )
@@ -72,33 +73,60 @@ def build_ai_budget_alert_email_content(
     usage_pct: float,
     *,
     is_test: bool = False,
-) -> tuple[str, str]:
-    """Erstellt Betreff und Klartext-Body für AI-Budget-Warn- und Test-E-Mails."""
+    dashboard_url: str = "",
+) -> tuple[str, str, str]:
+    """Erstellt Betreff, Klartext-Body und HTML-Body für AI-Budget-Warn- und Test-E-Mails."""
     now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     limit_str = (
         f"${policy.monthly_limit_usd:.2f}" if policy.monthly_limit_usd > 0.0 else "Unbegrenzt"
     )
+    paid_status = "Aktiv" if policy.paid_enabled else "Pausiert"
     if is_test:
-        subject = "[Holli Dashboard] AI Budget Test Alert"
+        subject = "AI Budget Test Alert"
+        title = "AI Budget Test Alert"
+        badge = "Test"
+        theme_level = "test"
         headline = "Testbenachrichtigung für AI-Brain-Budgetwarnungen."
     elif level == "critical":
-        subject = f"[Holli Dashboard] AI Budget Limit Reached ({usage_pct:.1f}%)"
+        subject = f"🔴 AI Budget Limit Reached ({usage_pct:.1f}%)"
+        title = "AI Budget Limit Reached"
+        badge = "Critical"
+        theme_level = "critical"
         headline = (
             "Das monatliche AI-Brain-Budgetlimit wurde erreicht — "
             "der automatische Free-Fallback ist aktiv."
         )
     else:
-        subject = f"[Holli Dashboard] AI Budget Warning ({usage_pct:.1f}%)"
+        subject = f"⚠️ AI Budget Warning ({usage_pct:.1f}%)"
+        title = "AI Budget Warning"
+        badge = "Warning"
+        theme_level = "warning"
         headline = "Die Warnschwelle für das monatliche AI-Brain-Budget wurde überschritten."
 
+    primary_value = f"${current_month_usd:.4f} / {limit_str} ({usage_pct:.1f}%)"
     body = (
         f"{headline}\n\n"
-        f"Monatsverbrauch: ${current_month_usd:.4f} / {limit_str} ({usage_pct:.1f}%)\n"
+        f"Monatsverbrauch: {primary_value}\n"
         f"Warnschwelle:    {policy.warning_threshold_pct}%\n"
-        f"Paid-Status:     {'Aktiv' if policy.paid_enabled else 'Pausiert'}\n"
+        f"Paid-Status:     {paid_status}\n"
         f"Zeitpunkt:       {now_str}\n"
     )
-    return subject, body
+    html_body = render_alert_email_html(
+        title=title,
+        badge_label=badge,
+        headline=headline,
+        primary_value=primary_value,
+        usage_pct=usage_pct,
+        level=theme_level,
+        rows=[
+            ("Monats-Limit", limit_str),
+            ("Warnschwelle", f"{policy.warning_threshold_pct}%"),
+            ("Paid-Status", paid_status),
+            ("Zeitpunkt", now_str),
+        ],
+        dashboard_url=dashboard_url,
+    )
+    return subject, body, html_body
 
 
 def _load_budget_alert_state(repository: Any) -> StorageAlertDispatchState:
@@ -151,9 +179,22 @@ def dispatch_ai_budget_alert_email_if_needed(
     if not recipient:
         return False, "no_recipient"
 
-    subject, body = build_ai_budget_alert_email_content(current_month_usd, policy, level, usage_pct)
+    subject, body, html_body = build_ai_budget_alert_email_content(
+        current_month_usd,
+        policy,
+        level,
+        usage_pct,
+        dashboard_url=settings.streamlit_app_url,
+    )
     try:
-        send_resend_email(settings, recipient, subject, body, session=session)
+        send_resend_email(
+            settings,
+            recipient,
+            subject,
+            body,
+            html_body=html_body,
+            session=session,
+        )
     except (requests.RequestException, ValueError, RuntimeError) as exc:
         return False, f"error:{type(exc).__name__}"
 
