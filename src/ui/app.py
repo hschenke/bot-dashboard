@@ -16,11 +16,12 @@ from src.ui.fleet_cache import (
     build_fleet_cache_key,
     get_cached_fleet_by_key,
     get_cached_fleet_with_status,
+    is_cache_entry_expired,
     set_cached_fleet,
     trigger_background_revalidation,
 )
 from src.ui.styles import inject_global_styles
-from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
+from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache, mark_ai_ui_cache_stale
 from src.ui.views.ai_view import render_ai_view
 from src.ui.views.db_view import render_db_view
 from src.ui.views.overview_view import render_overview_view
@@ -65,7 +66,7 @@ def _select_nav_page(page_key: str) -> None:
     """Button-Callback (`on_click`): wechselt die Seite in genau einem Render-Durchlauf."""
     st.session_state["active_page"] = page_key
     if page_key == "ai":
-        invalidate_ai_ui_cache()
+        mark_ai_ui_cache_stale()
     _sync_page_query_params(page_key)
 
 
@@ -107,6 +108,14 @@ def _ensure_initial_snapshots(
         if entry is not None and entry.cached_at_monotonic > last_ts:
             st.session_state["fleet_snapshots"] = list(entry.snapshots)
             st.session_state["_fleet_cache_ts"] = entry.cached_at_monotonic
+        if entry is not None and is_cache_entry_expired(entry) and entry.snapshots:
+            trigger_background_revalidation(
+                cache_key,
+                list(entry.snapshots),
+                coordinator.refresh_quiet_all,
+                discovery_error=entry.discovery_error,
+            )
+            st.session_state["_fleet_swr_pending"] = True
 
     snapshots = list(st.session_state["fleet_snapshots"])
     pending_persist = st.session_state.pop("_persist_snapshot_indices", None)

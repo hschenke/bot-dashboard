@@ -11,15 +11,16 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field
 
-from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus
+from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus, ToolCategory
 from ai_brain.exceptions import BrainProviderError, BrainSSRFError
 from ai_brain.llm_runner import (
     UnifiedLLMRunner,
+    UsageSnapshot,
     is_quota_error,
-    merge_accumulated_usage,
+    merge_usage_snapshot,
     peek_usage_snapshot,
-    pop_accumulated_usage,
     pop_last_grounding_counts,
+    pop_usage_snapshot,
     record_tool_usage_cost,
     reset_usage_accumulator,
 )
@@ -266,7 +267,7 @@ def _run_single_search_tool(
     longitude: float | None,
     allow_paid: bool,
     isolate_usage: bool = False,
-) -> tuple[ToolSpec, list[BrainCitation], int, int, Exception | None, tuple[int, int, float]]:
+) -> tuple[ToolSpec, list[BrainCitation], int, int, Exception | None, UsageSnapshot]:
     if isolate_usage:
         reset_usage_accumulator()
     etype = tool.executor_type.strip().lower()
@@ -291,13 +292,13 @@ def _run_single_search_tool(
             hits = execute_search_tool(tool, clean_q, language=language, secrets=secrets, limit=tool.max_results)
         call_ms = int((time.monotonic() - t_call) * 1000)
         delta = _resolve_tool_usage_delta(tool)
-        usage_delta = pop_accumulated_usage() if isolate_usage else (0, 0, 0.0)
+        usage_delta = pop_usage_snapshot() if isolate_usage else UsageSnapshot()
         return tool, hits, call_ms, delta, None, usage_delta
     except Exception as exc:  # noqa: BLE001
         if etype in _AI_GROUNDING_SEARCH:
             pop_last_grounding_counts()
         call_ms = int((time.monotonic() - t_call) * 1000)
-        usage_delta = pop_accumulated_usage() if isolate_usage else (0, 0, 0.0)
+        usage_delta = pop_usage_snapshot() if isolate_usage else UsageSnapshot()
         return tool, [], call_ms, 0, exc, usage_delta
 
 
@@ -385,8 +386,13 @@ def execute_tiered_search(
                 wave_results = [f.result() for f in futs]
 
         for tool, hits, call_ms, delta, exc, worker_usage in wave_results:
-            if worker_usage != (0, 0, 0.0):
-                merge_accumulated_usage(*worker_usage)
+            if (
+                worker_usage.input_tokens
+                or worker_usage.output_tokens
+                or worker_usage.cost_usd > 0.0
+                or worker_usage.events
+            ):
+                merge_usage_snapshot(worker_usage)
             executed.append(tool.id)
             if exc is not None:
                 upd = _build_passive_tool_update(tool, ok=False, latency_ms=call_ms, exc=exc)
@@ -397,7 +403,11 @@ def execute_tiered_search(
             if delta > 0:
                 usage_deltas[tool.id] = usage_deltas.get(tool.id, 0) + delta
             if allow_paid and tool.paid_cost_per_1k > 0 and not evaluate_tool_quota(tool, usage_state).is_free_available:
-                record_tool_usage_cost((tool.paid_cost_per_1k * max(1, delta)) / 1000.0)
+                record_tool_usage_cost(
+                    (tool.paid_cost_per_1k * max(1, delta)) / 1000.0,
+                    tool_id=tool.id,
+                    provider=("gemini" if tool.category == ToolCategory.AI_GROUNDING else tool.id),
+                )
             if hits:
                 upd = _build_passive_tool_update(tool, ok=True, latency_ms=call_ms, result_count=len(hits))
                 if upd is not None:
@@ -450,7 +460,11 @@ def execute_tiered_fetch_page(
             if tool.free_quota_limit > 0:
                 record_quota_usage(repo, tool_counts={tool.id: 1})
             if allow_paid and tool.paid_cost_per_1k > 0 and not evaluate_tool_quota(tool, usage_state).is_free_available:
-                record_tool_usage_cost(tool.paid_cost_per_1k / 1000.0)
+                record_tool_usage_cost(
+                    tool.paid_cost_per_1k / 1000.0,
+                    tool_id=tool.id,
+                    provider=("gemini" if tool.category == ToolCategory.AI_GROUNDING else tool.id),
+                )
             upd = _build_passive_tool_update(
                 tool, ok=True, latency_ms=call_ms, result_count=1, text_chars=len(page.text_content)
             )
@@ -490,20 +504,25 @@ def _fetch_pages_parallel(
         except Exception:  # noqa: BLE001
             return []
 
-    def _safe_fetch(target_url: str) -> tuple[BrainFetchedPage | None, tuple[int, int, float]]:
+    def _safe_fetch(target_url: str) -> tuple[BrainFetchedPage | None, UsageSnapshot]:
         reset_usage_accumulator()
         try:
             page = execute_tiered_fetch_page(repo, secrets, target_url, allow_paid=allow_paid)
-            return page, pop_accumulated_usage()
+            return page, pop_usage_snapshot()
         except Exception:  # noqa: BLE001
-            return None, pop_accumulated_usage()
+            return None, pop_usage_snapshot()
 
     with ThreadPoolExecutor(max_workers=min(5, len(clean_urls))) as pool:
         results = list(pool.map(_safe_fetch, clean_urls))
     pages: list[BrainFetchedPage] = []
     for page, worker_usage in results:
-        if worker_usage != (0, 0, 0.0):
-            merge_accumulated_usage(*worker_usage)
+        if (
+            worker_usage.input_tokens
+            or worker_usage.output_tokens
+            or worker_usage.cost_usd > 0.0
+            or worker_usage.events
+        ):
+            merge_usage_snapshot(worker_usage)
         if page is not None:
             pages.append(page)
     return pages
@@ -842,7 +861,11 @@ def _execute_text_slot_chain(
                         and gs_spec.paid_cost_per_1k > 0
                         and not evaluate_tool_quota(gs_spec, repo.load_usage_quotas()).is_free_available
                     ):
-                        record_tool_usage_cost((gs_spec.paid_cost_per_1k * g_used) / 1000.0)
+                        record_tool_usage_cost(
+                            (gs_spec.paid_cost_per_1k * g_used) / 1000.0,
+                            tool_id="gemini_google_search",
+                            provider="gemini",
+                        )
             if model.free_quota_limit > 0:
                 record_quota_usage(repo, model_counts={model.id: 1})
             return SlotOutcome(
@@ -1164,7 +1187,7 @@ def _run_paid_followup_research(
     if on_action:
         on_action(f"🔬 Deep Follow-up-Recherche ({len(follow_queries)} Detail-Queries)...")
 
-    def _run_q(fq: str) -> tuple[BrainSearchResult, tuple[int, int, float]]:
+    def _run_q(fq: str) -> tuple[BrainSearchResult, UsageSnapshot]:
         reset_usage_accumulator()
         try:
             res = execute_tiered_search(
@@ -1180,9 +1203,9 @@ def _run_paid_followup_research(
                 latitude=latitude,
                 longitude=longitude,
             )
-            return res, pop_accumulated_usage()
+            return res, pop_usage_snapshot()
         except Exception:  # noqa: BLE001
-            return BrainSearchResult(query=fq, tier=BrainTier.FAST), pop_accumulated_usage()
+            return BrainSearchResult(query=fq, tier=BrainTier.FAST), pop_usage_snapshot()
 
     with ThreadPoolExecutor(max_workers=len(follow_queries)) as pool:
         follow_results = list(pool.map(_run_q, follow_queries))
@@ -1191,8 +1214,13 @@ def _run_paid_followup_research(
     extra_tools: list[str] = []
     seen_urls = {c.url for c in initial_citations}
     for res, worker_usage in follow_results:
-        if worker_usage != (0, 0, 0.0):
-            merge_accumulated_usage(*worker_usage)
+        if (
+            worker_usage.input_tokens
+            or worker_usage.output_tokens
+            or worker_usage.cost_usd > 0.0
+            or worker_usage.events
+        ):
+            merge_usage_snapshot(worker_usage)
         for tid in res.tools_executed:
             if tid not in extra_tools:
                 extra_tools.append(tid)

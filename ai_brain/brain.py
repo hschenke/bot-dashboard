@@ -796,15 +796,20 @@ class AIWebsearchBrain:
             if tool.category == ToolCategory.AI_GROUNDING
             else None
         )
-        ut, entry = bench.probe_tool(
-            tool,
-            test_query=test_query,
-            test_url=test_url,
-            grounding_model=g_model,
-            usage_state=usage_state,
-            include_paid=False,
-            include_quota_tools=True,
-        )
+        ut, entry = None, None
+        reset_usage_accumulator()
+        try:
+            ut, entry = bench.probe_tool(
+                tool,
+                test_query=test_query,
+                test_url=test_url,
+                grounding_model=g_model,
+                usage_state=usage_state,
+                include_paid=False,
+                include_quota_tools=True,
+            )
+        finally:
+            self._record_usage_from_snapshot(action="probe", tier="", snap=pop_usage_snapshot())
         if ut != tool:
             self._repo.upsert_tool(ut)
         updated_seqs = self._repo.list_sequences()
@@ -838,13 +843,17 @@ class AIWebsearchBrain:
             if include_paid is None
             else bool(include_paid)
         )
-        um, entry = bench.probe_model(
-            model,
-            usage_state=usage_state,
-            include_paid=use_paid,
-            force_paid_key=bool(include_paid is True),
-            timeout_seconds=35.0,
-        )
+        reset_usage_accumulator()
+        try:
+            um, entry = bench.probe_model(
+                model,
+                usage_state=usage_state,
+                include_paid=use_paid,
+                force_paid_key=bool(include_paid is True),
+                timeout_seconds=35.0,
+            )
+        finally:
+            self._record_usage_from_snapshot(action="probe", tier="", snap=pop_usage_snapshot())
         if um != model:
             self._repo.upsert_model(um)
         updated_seqs = self._repo.list_sequences()
@@ -1028,17 +1037,21 @@ class AIWebsearchBrain:
         on_progress: Callable[[float, str], None] | None = None,
     ) -> DiscoverySummary:
         eff_paid = self._resolve_paid_availability()[0] if include_paid is None else bool(include_paid)
-        return auto_sync_catalog(
-            self._repo,
-            self._secrets,
-            genai_client=self._genai_client,
-            manifest_url=manifest_url,
-            runner=self._runner,
-            verify_discovered=verify_discovered,
-            include_paid=eff_paid,
-            include_quota_tools=include_quota_tools,
-            on_progress=on_progress,
-        )
+        reset_usage_accumulator()
+        try:
+            return auto_sync_catalog(
+                self._repo,
+                self._secrets,
+                genai_client=self._genai_client,
+                manifest_url=manifest_url,
+                runner=self._runner,
+                verify_discovered=verify_discovered,
+                include_paid=eff_paid,
+                include_quota_tools=include_quota_tools,
+                on_progress=on_progress,
+            )
+        finally:
+            self._record_usage_from_snapshot(action="discover", tier="", snap=pop_usage_snapshot())
 
     def run_benchmark(
         self,
@@ -1052,14 +1065,18 @@ class AIWebsearchBrain:
     ) -> BenchmarkReport:
         eff_paid = self._resolve_paid_availability()[0] if include_paid is None else bool(include_paid)
         runner = BrainBenchmarkRunner(self._repo, self._secrets, self._runner)
-        return runner.run_benchmark(
-            test_query=test_query,
-            test_url=test_url,
-            force_overwrite_sequences=force_overwrite_sequences,
-            include_paid=eff_paid,
-            include_quota_tools=include_quota_tools,
-            on_progress=on_progress,
-        )
+        reset_usage_accumulator()
+        try:
+            return runner.run_benchmark(
+                test_query=test_query,
+                test_url=test_url,
+                force_overwrite_sequences=force_overwrite_sequences,
+                include_paid=eff_paid,
+                include_quota_tools=include_quota_tools,
+                on_progress=on_progress,
+            )
+        finally:
+            self._record_usage_from_snapshot(action="benchmark", tier="", snap=pop_usage_snapshot())
 
     def run_basic_check(
         self,

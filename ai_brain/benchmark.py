@@ -12,9 +12,13 @@ from typing import Any
 from ai_brain.enums import ProbeStatus, ToolCategory
 from ai_brain.llm_runner import (
     UnifiedLLMRunner,
+    UsageSnapshot,
     is_quota_error,
     is_transient_error_text,
+    merge_usage_snapshot,
     pop_last_grounding_counts,
+    pop_usage_snapshot,
+    reset_usage_accumulator,
 )
 from ai_brain.models import (
     AIModelSpec,
@@ -440,6 +444,48 @@ class BrainBenchmarkRunner:
         )
         return updated, entry
 
+    def _probe_model_isolated(
+        self,
+        model: AIModelSpec,
+        *,
+        usage_state: dict[str, Any] | None = None,
+        include_paid: bool = False,
+    ) -> tuple[AIModelSpec, BenchmarkEntry, UsageSnapshot]:
+        reset_usage_accumulator()
+        try:
+            um, entry = self.probe_model(model, usage_state=usage_state, include_paid=include_paid)
+            return um, entry, pop_usage_snapshot()
+        except Exception:
+            pop_usage_snapshot()
+            raise
+
+    def _probe_tool_isolated(
+        self,
+        tool: ToolSpec,
+        *,
+        test_query: str = DEFAULT_TEST_QUERY,
+        test_url: str = DEFAULT_TEST_URL,
+        grounding_model: AIModelSpec | None = None,
+        usage_state: dict[str, Any] | None = None,
+        include_paid: bool = False,
+        include_quota_tools: bool = False,
+    ) -> tuple[ToolSpec, BenchmarkEntry, int, UsageSnapshot]:
+        reset_usage_accumulator()
+        try:
+            ut, entry, used = self._probe_tool_with_usage(
+                tool,
+                test_query=test_query,
+                test_url=test_url,
+                grounding_model=grounding_model,
+                usage_state=usage_state,
+                include_paid=include_paid,
+                include_quota_tools=include_quota_tools,
+            )
+            return ut, entry, used, pop_usage_snapshot()
+        except Exception:
+            pop_usage_snapshot()
+            raise
+
     def run_benchmark(
         self,
         *,
@@ -469,11 +515,18 @@ class BrainBenchmarkRunner:
                 on_progress(0.04, f"Teste {len(parallel_models)} Paid-/Compat-Modelle parallel...")
             with ThreadPoolExecutor(max_workers=4) as pool:
                 futs = [
-                    pool.submit(self.probe_model, m, usage_state=usage_state, include_paid=include_paid)
+                    pool.submit(
+                        self._probe_model_isolated,
+                        m,
+                        usage_state=usage_state,
+                        include_paid=include_paid,
+                    )
                     for m in parallel_models
                 ]
                 for fut in as_completed(futs):
-                    um, entry = fut.result()
+                    um, entry, worker_snap = fut.result()
+                    if worker_snap.events or worker_snap.cost_usd > 0.0:
+                        merge_usage_snapshot(worker_snap)
                     if um != orig_models_by_id.get(um.id):
                         self._repo.upsert_model(um)
                     updated_models.append(um)
@@ -510,7 +563,7 @@ class BrainBenchmarkRunner:
         with ThreadPoolExecutor(max_workers=6) as pool:
             futs = [
                 pool.submit(
-                    self._probe_tool_with_usage,
+                    self._probe_tool_isolated,
                     tool,
                     test_query=test_query,
                     test_url=test_url,
@@ -522,7 +575,9 @@ class BrainBenchmarkRunner:
                 for tool in tools
             ]
             for fut in as_completed(futs):
-                ut, entry, used_units = fut.result()
+                ut, entry, used_units, worker_snap = fut.result()
+                if worker_snap.events or worker_snap.cost_usd > 0.0:
+                    merge_usage_snapshot(worker_snap)
                 if ut != next((orig for orig in tools if orig.id == ut.id), None):
                     self._repo.upsert_tool(ut)
                 if used_units > 0:

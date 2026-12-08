@@ -27,6 +27,7 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 _GROUNDING_LOCAL = threading.local()
 _USAGE_LOCAL = threading.local()
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_LONG_CONTEXT_THRESHOLD_TOKENS = 200_000
 _QUOTA_MARKERS = ("429", "quota", "resource_exhausted", "too_many_requests", "ratelimit")
 _PERMANENT_ERROR_MARKERS = (
     "400",
@@ -250,6 +251,12 @@ def record_llm_usage(
     call_cost = 0.0
     if allow_paid:
         in_rate, out_rate = resolve_model_token_costs(model)
+        if (
+            model.provider in {ModelProvider.GOOGLE_GEMINI, ModelProvider.GEMINI_DEEP_AGENT}
+            and in_t > _LONG_CONTEXT_THRESHOLD_TOKENS
+        ):
+            in_rate *= 2.0
+            out_rate *= 1.5
         call_cost = max(0.0, (in_t * in_rate + out_t * out_rate) / 1_000_000.0)
         _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + call_cost
     events = getattr(_USAGE_LOCAL, "events", None)
@@ -269,10 +276,32 @@ def record_llm_usage(
     )
 
 
-def record_tool_usage_cost(cost_usd: float) -> None:
-    """Addiert geschätzte Paid-Tool-Kosten (z. B. überzogenes Kontingent) zum Thread-Akkumulator."""
-    if cost_usd > 0.0:
-        _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + float(cost_usd)
+def record_tool_usage_cost(
+    cost_usd: float,
+    *,
+    tool_id: str = "paid_tool",
+    provider: str = "gemini",
+) -> None:
+    """Addiert geschätzte Paid-Tool-Kosten (inkl. UsageEvent-Rollup) zum Thread-Akkumulator."""
+    if cost_usd <= 0.0:
+        return
+    clean_cost = round(float(cost_usd), 6)
+    _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + clean_cost
+    events = getattr(_USAGE_LOCAL, "events", None)
+    if not isinstance(events, list):
+        events = []
+        _USAGE_LOCAL.events = events
+    events.append(
+        UsageEvent(
+            provider=(provider or "gemini")[:32],
+            model_id=(tool_id or "paid_tool")[:64],
+            is_paid=True,
+            input_tokens=0,
+            output_tokens=0,
+            thought_tokens=0,
+            cost_usd=clean_cost,
+        )
+    )
 
 
 def merge_accumulated_usage(in_tokens: int, out_tokens: int, cost_usd: float) -> None:
@@ -603,6 +632,21 @@ class UnifiedLLMRunner:
                 raise BrainProviderError(f"Modell '{model.model_id}': {fail_reason}")
             text = extract_interaction_text(interaction)
             if not text and isinstance(kwargs.get("generation_config"), dict) and "max_output_tokens" in kwargs["generation_config"]:
+                # Verbrauchte Thinking-/Input-Tokens des abgebrochenen Versuchs vor dem Retry erfassen
+                in_1, out_1 = extract_interaction_token_usage(
+                    interaction,
+                    fallback_prompt="",
+                    fallback_output="",
+                )
+                thought_1 = extract_interaction_thought_tokens(interaction)
+                if in_1 > 0 or out_1 > 0 or thought_1 > 0:
+                    record_llm_usage(
+                        model,
+                        input_tokens=in_1,
+                        output_tokens=out_1,
+                        allow_paid=effective_paid,
+                        thought_tokens=thought_1,
+                    )
                 # Falls Thinking-Tokens das Probe-Budget erschöpft haben: einmalig ohne max_output_tokens wiederholen
                 uncapped_gc = {k: v for k, v in kwargs["generation_config"].items() if k != "max_output_tokens"}
                 retry_kwargs = {k: v for k, v in kwargs.items() if k != "generation_config"}

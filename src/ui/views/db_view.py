@@ -12,11 +12,14 @@ from src.domain.enums import AuthRole, HealthStatus
 from src.domain.models import AppFleetSnapshot, DatabaseHealthSummary, StorageLimitEvaluation
 from src.security.sanitization import sanitize_display_url
 from src.storage.repository import SqlDashboardRepository
+from src.ui.fleet_cache import is_revalidating
 from src.ui.formatters import (
     build_turso_dashboard_url,
+    format_freshness_caption,
     format_health_badge,
     format_iso_timestamp,
     format_storage_size,
+    latest_snapshot_checked_at,
     render_markdown_table,
 )
 from src.ui.views.db_storage_section import (
@@ -152,6 +155,17 @@ def render_db_view(
             dispatch_storage_alert_email_if_needed(ev, pol, settings, repository)
         st.rerun()
 
+    cache_key = st.session_state.get("_fleet_cache_key")
+    swr_active = bool(st.session_state.get("_fleet_swr_pending")) or is_revalidating(
+        cache_key if isinstance(cache_key, tuple) else None
+    )
+    st.caption(
+        format_freshness_caption(
+            latest_snapshot_checked_at(snapshots),
+            is_revalidating=swr_active,
+        )
+    )
+
     configured = [s for s in snapshots if s.db_check.is_configured]
     unconfigured = [s for s in snapshots if not s.db_check.is_configured]
 
@@ -161,7 +175,7 @@ def render_db_view(
             "Setze `<APP_SLUG>_TURSO_URL` und `<APP_SLUG>_TURSO_KEY` in den Secrets, um eine App-DB zu inspizieren."
         )
         if coordinator is not None:
-            render_live_status_poller(snapshots, coordinator)
+            render_live_status_poller(snapshots, coordinator, enable_steady=True)
         return
 
     overview_rows = []
@@ -214,4 +228,4 @@ def render_db_view(
 
     render_tab_url_sync_bridge("db_tab", tab_slugs)
     if coordinator is not None:
-        render_live_status_poller(snapshots, coordinator)
+        render_live_status_poller(snapshots, coordinator, enable_steady=True)

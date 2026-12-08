@@ -133,6 +133,10 @@ def _render_status_and_kpis(summary: PaidUsageSummary) -> None:
         f"Out {_format_tokens(summary.total_paid_output_tokens)} / "
         f"Thought {_format_tokens(summary.total_paid_thought_tokens)})"
     )
+    st.caption(
+        "Schätzung (USD netto) für alle über ai_brain gerouteten Paid-Calls · "
+        "Externe/ältere Key-Aufrufe & MwSt. siehe Google AI Studio."
+    )
 
     if (
         pol.monthly_limit_usd > 0.0

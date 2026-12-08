@@ -14,19 +14,32 @@ from src.ai.brain_bridge import create_dashboard_brain
 from src.config.constants import (
     AI_FRESHNESS_RERUN_SECONDS,
     AI_LIVE_POLL_INTERVAL_SECONDS,
-    FAST_POLL_INTERVAL_SECONDS,
+    AI_SWR_POLL_INTERVAL_SECONDS,
 )
 from src.config.settings import AppSettings
 from src.ui.views.ai_task_overlay import (
     get_cached_ai_ui_entry,
+    get_process_cached_ai_ui_entry,
     is_ai_revalidating,
     resolve_ai_cache_target,
     store_cached_ui_state_for_settings,
 )
 
 logger = logging.getLogger(__name__)
-_MIN_FAST_TICK_SECONDS: float = 4.0
 _STEADY_TICK_GUARD_MARGIN_SECONDS: float = 5.0
+
+
+def load_ai_state_isolated(
+    settings: AppSettings,
+    *,
+    brain_factory: Callable[[AppSettings], AIWebsearchBrain] = create_dashboard_brain,
+) -> tuple[BrainDashboardState, list[SecretStatusEntry]]:
+    """Lädt den AI-Brain-State über eine isolierte Verbindung (sicher für Hintergrund-SWR-Threads)."""
+    brain = brain_factory(settings)
+    try:
+        return brain.load_ui_state()
+    finally:
+        brain.close()
 
 
 def ai_state_fingerprint(
@@ -88,14 +101,14 @@ def is_ai_swr_pending(settings: AppSettings) -> bool:
 
 def sync_revalidated_ai_cache(settings: AppSettings) -> bool:
     """Übernimmt ein abgeschlossenes SWR-Ergebnis aus dem Prozess-Cache in den Session-State."""
-    target_key, is_remote = resolve_ai_cache_target(settings)
-    if not is_remote or is_ai_revalidating(target_key):
+    target_key, _ = resolve_ai_cache_target(settings)
+    if is_ai_revalidating(target_key):
         return False
     if not st.session_state.get("_ai_swr_pending"):
         return False
 
     st.session_state["_ai_swr_pending"] = False
-    entry = get_cached_ai_ui_entry(settings)
+    entry = get_process_cached_ai_ui_entry(settings)
     if entry is None:
         return True
     ts_hit, checked_utc, ui_state, secret_statuses = entry
@@ -119,14 +132,14 @@ def poll_ai_live_updates(
         return False
 
     prev_entry = get_cached_ai_ui_entry(settings)
-    brain = brain_factory(settings)
     try:
-        fresh_state, fresh_statuses = brain.load_ui_state()
+        fresh_state, fresh_statuses = load_ai_state_isolated(
+            settings,
+            brain_factory=brain_factory,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning("AI-Brain Live-Polling fehlgeschlagen: %s", exc)
         return False
-    finally:
-        brain.close()
 
     now_utc = datetime.now(UTC)
     store_cached_ui_state_for_settings(
@@ -159,12 +172,10 @@ def _run_ai_poller_tick(settings: AppSettings, *, min_elapsed: float) -> None:
         st.rerun(scope="app")
 
 
-@st.fragment(run_every=FAST_POLL_INTERVAL_SECONDS)
+@st.fragment(run_every=AI_SWR_POLL_INTERVAL_SECONDS)
 def _fast_ai_live_poller(settings: AppSettings) -> None:
     if sync_revalidated_ai_cache(settings):
         st.rerun(scope="app")
-        return
-    _run_ai_poller_tick(settings, min_elapsed=_MIN_FAST_TICK_SECONDS)
 
 
 @st.fragment(run_every=AI_LIVE_POLL_INTERVAL_SECONDS)
@@ -174,7 +185,7 @@ def _steady_ai_live_poller(settings: AppSettings) -> None:
 
 
 def render_ai_live_poller(settings: AppSettings) -> None:
-    """Aktiviert Fast-Polling (6s) während SWR oder Steady-Polling (30s) für Verbrauch & Logs."""
+    """Aktiviert schnellen SWR-Pickup (2s) während Revalidierung oder Steady-Polling (30s)."""
     st.session_state["_ai_poll_last_ts"] = time.monotonic()
     if is_ai_swr_pending(settings):
         _fast_ai_live_poller(settings)

@@ -24,7 +24,6 @@ from ai_brain import (
 )
 
 from src.config.constants import (
-    AI_LIVE_POLL_INTERVAL_SECONDS,
     AI_STALE_BADGE_SECONDS,
     AI_UI_CACHE_TTL_SECONDS,
 )
@@ -47,10 +46,12 @@ __all__ = [
     "format_unblock_feedback",
     "get_ai_ui_checked_at",
     "get_cached_ai_ui_entry",
+    "get_process_cached_ai_ui_entry",
     "invalidate_ai_ui_cache",
     "is_ai_revalidating",
     "load_cached_ui_state",
     "load_cached_ui_state_for_settings",
+    "mark_ai_ui_cache_stale",
     "render_instant_overlay_bridge",
     "resolve_ai_cache_target",
     "run_with_task_overlay",
@@ -76,6 +77,11 @@ def resolve_ai_cache_target(settings: AppSettings) -> tuple[str, bool]:
     return f"sqlite:{settings.brain_sqlite_path}", False
 
 
+def _supports_process_swr(settings: AppSettings) -> bool:
+    _, is_remote = resolve_ai_cache_target(settings)
+    return is_remote or settings.brain_sqlite_path.strip() != ":memory:"
+
+
 def _is_compatible_cached_state(ui_state: object, secret_statuses: object) -> bool:
     """Verhindert veraltete Pydantic-Klassenidentitäten aus dem Cache nach Streamlit-Hot-Reloads."""
     if not isinstance(ui_state, BrainDashboardState) or not isinstance(secret_statuses, list):
@@ -90,12 +96,22 @@ def _is_compatible_cached_state(ui_state: object, secret_statuses: object) -> bo
 
 
 def invalidate_ai_ui_cache() -> None:
-    """Verwirft Session- & Prozess-Cache nach Schreibaktionen, Tab-Wechsel oder manuellem Refresh."""
+    """Verwirft Session- & Prozess-Cache vollständig nach Schreibaktionen oder manuellem Refresh."""
     st.session_state.pop(_AI_UI_CACHE_KEY, None)
     st.session_state.pop("_ai_swr_pending", None)
     with _PROCESS_CACHE_LOCK:
         _PROCESS_AI_UI_CACHE.clear()
         _REVALIDATING_AI_TARGETS.clear()
+
+
+def mark_ai_ui_cache_stale() -> None:
+    """Markiert den Cache als veraltet ohne ihn zu löschen (0-ms-Render + stilles SWR im Hintergrund)."""
+    cached = st.session_state.get(_AI_UI_CACHE_KEY)
+    if isinstance(cached, dict):
+        st.session_state[_AI_UI_CACHE_KEY] = {**cached, "ts": 0.0}
+    with _PROCESS_CACHE_LOCK:
+        for key, entry in list(_PROCESS_AI_UI_CACHE.items()):
+            _PROCESS_AI_UI_CACHE[key] = (0.0, entry[1], entry[2], entry[3])
 
 
 def is_ai_revalidating(target_key: str | None) -> bool:
@@ -106,11 +122,25 @@ def is_ai_revalidating(target_key: str | None) -> bool:
         return target_key in _REVALIDATING_AI_TARGETS
 
 
+def get_process_cached_ai_ui_entry(
+    settings: AppSettings,
+) -> tuple[float, datetime, BrainDashboardState, list[SecretStatusEntry]] | None:
+    """Liefert den Prozess-Cache-Eintrag `(ts, checked_at_utc, ui_state, secret_statuses)`."""
+    if not _supports_process_swr(settings):
+        return None
+    target_key, _ = resolve_ai_cache_target(settings)
+    with _PROCESS_CACHE_LOCK:
+        proc_hit = _PROCESS_AI_UI_CACHE.get(target_key)
+    if proc_hit is not None and _is_compatible_cached_state(proc_hit[2], proc_hit[3]):
+        return proc_hit
+    return None
+
+
 def get_cached_ai_ui_entry(
     settings: AppSettings,
 ) -> tuple[float, datetime, BrainDashboardState, list[SecretStatusEntry]] | None:
     """Liefert den aktuellen Cache-Eintrag `(ts, checked_at_utc, ui_state, secret_statuses)`."""
-    target_key, is_remote = resolve_ai_cache_target(settings)
+    target_key, _ = resolve_ai_cache_target(settings)
     cached = st.session_state.get(_AI_UI_CACHE_KEY)
     if (
         isinstance(cached, dict)
@@ -124,12 +154,7 @@ def get_cached_ai_ui_entry(
             cached["ui_state"],
             cached["secret_statuses"],
         )
-    if is_remote:
-        with _PROCESS_CACHE_LOCK:
-            proc_hit = _PROCESS_AI_UI_CACHE.get(target_key)
-        if proc_hit is not None and _is_compatible_cached_state(proc_hit[2], proc_hit[3]):
-            return proc_hit
-    return None
+    return get_process_cached_ai_ui_entry(settings)
 
 
 def get_ai_ui_checked_at(settings: AppSettings) -> datetime | None:
@@ -150,7 +175,7 @@ def store_cached_ui_state_for_settings(
     """Speichert einen frisch geladenen AI-Brain-Zustand im Session- und ggf. Prozess-Cache."""
     now_mono = time.monotonic() if ts is None else ts
     now_utc = datetime.now(UTC) if checked_at_utc is None else checked_at_utc
-    target_key, is_remote = resolve_ai_cache_target(settings)
+    target_key, _ = resolve_ai_cache_target(settings)
     if update_session:
         st.session_state[_AI_UI_CACHE_KEY] = {
             "target": target_key,
@@ -159,7 +184,7 @@ def store_cached_ui_state_for_settings(
             "ui_state": ui_state,
             "secret_statuses": secret_statuses,
         }
-    if is_remote:
+    if _supports_process_swr(settings):
         with _PROCESS_CACHE_LOCK:
             _PROCESS_AI_UI_CACHE[target_key] = (now_mono, now_utc, ui_state, secret_statuses)
 
@@ -168,10 +193,10 @@ def trigger_ai_background_revalidation(
     settings: AppSettings,
     loader_fn: Callable[[], tuple[BrainDashboardState, list[SecretStatusEntry]]],
 ) -> bool:
-    """Startet genau einen Hintergrund-Thread zur stillen Aktualisierung (SWR) für Remote-Turso."""
-    target_key, is_remote = resolve_ai_cache_target(settings)
-    if not is_remote:
+    """Startet genau einen Hintergrund-Thread zur stillen Aktualisierung (SWR) für Turso & SQLite."""
+    if not _supports_process_swr(settings):
         return False
+    target_key, _ = resolve_ai_cache_target(settings)
     with _PROCESS_CACHE_LOCK:
         if target_key in _REVALIDATING_AI_TARGETS:
             return False
@@ -199,35 +224,45 @@ def trigger_ai_background_revalidation(
 def load_cached_ui_state_for_settings(
     settings: AppSettings,
     loader_fn: Callable[[], tuple[BrainDashboardState, list[SecretStatusEntry]]],
+    *,
+    background_loader_fn: Callable[[], tuple[BrainDashboardState, list[SecretStatusEntry]]] | None = None,
 ) -> tuple[BrainDashboardState, list[SecretStatusEntry]]:
-    """Lädt den AI-Brain-State aus Cache (inkl. SWR bei Ablauf), ohne bei Hit Brain/Turso zu öffnen."""
+    """Lädt den AI-Brain-State aus Cache (0 ms Render + stilles SWR bei Ablauf) ohne UI-Blockade."""
     now = time.monotonic()
-    target_key, is_remote = resolve_ai_cache_target(settings)
+    target_key, _ = resolve_ai_cache_target(settings)
+    can_swr = _supports_process_swr(settings)
+    bg_loader = background_loader_fn or loader_fn
+
     cached = st.session_state.get(_AI_UI_CACHE_KEY)
     if (
         isinstance(cached, dict)
         and cached.get("target") == target_key
-        and (now - float(cached.get("ts", 0.0))) < AI_UI_CACHE_TTL_SECONDS
         and _is_compatible_cached_state(cached.get("ui_state"), cached.get("secret_statuses"))
     ):
-        return cached["ui_state"], cached["secret_statuses"]
+        is_fresh = (now - float(cached.get("ts", 0.0))) < AI_UI_CACHE_TTL_SECONDS
+        if is_fresh:
+            return cached["ui_state"], cached["secret_statuses"]
+        if can_swr:
+            trigger_ai_background_revalidation(settings, bg_loader)
+            st.session_state["_ai_swr_pending"] = True
+            return cached["ui_state"], cached["secret_statuses"]
 
-    if is_remote:
-        with _PROCESS_CACHE_LOCK:
-            proc_hit = _PROCESS_AI_UI_CACHE.get(target_key)
-        if proc_hit is not None and _is_compatible_cached_state(proc_hit[2], proc_hit[3]):
-            ts_hit, checked_utc, ui_state, secret_statuses = proc_hit
-            store_cached_ui_state_for_settings(
-                settings,
-                ui_state,
-                secret_statuses,
-                ts=ts_hit,
-                checked_at_utc=checked_utc,
-            )
-            if (now - ts_hit) >= AI_UI_CACHE_TTL_SECONDS:
-                trigger_ai_background_revalidation(settings, loader_fn)
-                st.session_state["_ai_swr_pending"] = True
-            return ui_state, secret_statuses
+    proc_hit = get_process_cached_ai_ui_entry(settings)
+    if proc_hit is not None:
+        ts_hit, checked_utc, ui_state, secret_statuses = proc_hit
+        store_cached_ui_state_for_settings(
+            settings,
+            ui_state,
+            secret_statuses,
+            ts=ts_hit,
+            checked_at_utc=checked_utc,
+        )
+        if (now - ts_hit) >= AI_UI_CACHE_TTL_SECONDS:
+            trigger_ai_background_revalidation(settings, bg_loader)
+            st.session_state["_ai_swr_pending"] = True
+        else:
+            st.session_state["_ai_swr_pending"] = False
+        return ui_state, secret_statuses
 
     ui_state, secret_statuses = loader_fn()
     store_cached_ui_state_for_settings(settings, ui_state, secret_statuses, ts=now)
@@ -266,16 +301,13 @@ def format_ai_freshness_caption(
     is_revalidating: bool = False,
     now: datetime | None = None,
 ) -> str:
-    """Erstellt die Frische-Zeile analog zur Dashboard-View inkl. Auto-Refresh-Intervall."""
-    base = format_freshness_caption(
+    """Erstellt die schlichte Frische-Zeile analog zur Dashboard-Startseite (`🕒 Stand: ...`)."""
+    return format_freshness_caption(
         checked_at,
         is_revalidating=is_revalidating,
         now=now,
         stale_threshold_seconds=AI_STALE_BADGE_SECONDS,
     )
-    if is_revalidating:
-        return base
-    return f"{base} · Auto-Refresh ({AI_LIVE_POLL_INTERVAL_SECONDS}s)"
 
 
 def format_unblock_feedback(summary: UnblockSummary) -> tuple[str, str]:

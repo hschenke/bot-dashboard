@@ -851,6 +851,15 @@ def test_ensure_initial_snapshots_uses_swr_on_expired_cache(
         coordinator.check_all_apps.assert_not_called()
         assert fake_state["_fleet_swr_pending"] is True
         assert triggered == [(cache_key, 1)]
+
+        # Auch wenn `fleet_snapshots` bereits im session_state liegt und Cache abgelaufen ist, startet SWR
+        triggered.clear()
+        fake_state.pop("_fleet_swr_pending", None)
+        result_again = _ensure_initial_snapshots(settings, coordinator, MagicMock())
+        assert result_again == [snap]
+        coordinator.check_all_apps.assert_not_called()
+        assert fake_state["_fleet_swr_pending"] is True
+        assert triggered == [(cache_key, 1)]
     finally:
         clear_fleet_cache()
 
@@ -940,6 +949,49 @@ def test_overview_renders_freshness_caption_and_card_checked_timestamp(
     captions = [str(call.args[0]) for call in mock_cap.call_args_list]
     assert any("Stand: 10:00" in c for c in captions)
     assert any("Checked: 12.11.2026 - 10:00" in c for c in captions)
+    mock_poller.assert_called_once_with([snapshot], coordinator, enable_steady=True)
+
+
+@patch("streamlit.header")
+@patch("streamlit.caption")
+@patch("streamlit.table")
+@patch("streamlit.divider")
+@patch("streamlit.tabs", side_effect=lambda labels, **_kw: [_DummyContext() for _ in labels])
+@patch("streamlit.columns", side_effect=_fake_columns)
+@patch("streamlit.metric")
+@patch("streamlit.markdown")
+@patch("streamlit.info")
+@patch("streamlit.button", return_value=False)
+@patch("src.ui.views.db_view.render_storage_summary_and_controls")
+@patch("src.ui.views.db_view.render_live_status_poller")
+def test_db_view_renders_freshness_caption_and_steady_poller(
+    mock_poller: MagicMock,
+    mock_storage: MagicMock,
+    mock_btn: MagicMock,
+    mock_info: MagicMock,
+    mock_md: MagicMock,
+    mock_metric: MagicMock,
+    mock_cols: MagicMock,
+    mock_tabs: MagicMock,
+    mock_div: MagicMock,
+    mock_table: MagicMock,
+    mock_cap: MagicMock,
+    mock_header: MagicMock,
+) -> None:
+    from src.checks.storage_limits import evaluate_storage_limit
+    from src.domain.models import DbStorageLimitPolicy
+    from src.ui.views.db_view import render_db_view
+
+    snapshot = _create_mock_snapshot("demo_app", "Demo App")
+    coordinator = MagicMock(spec=FleetCheckCoordinator)
+    repository = MagicMock()
+    pol = DbStorageLimitPolicy()
+    mock_storage.return_value = (pol, evaluate_storage_limit([snapshot], pol))
+
+    render_db_view([snapshot], coordinator=coordinator, repository=repository, role=AuthRole.ADMIN)
+
+    captions = [str(call.args[0]) for call in mock_cap.call_args_list]
+    assert any("Stand: 10:00" in c for c in captions)
     mock_poller.assert_called_once_with([snapshot], coordinator, enable_steady=True)
 
 

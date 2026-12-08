@@ -93,10 +93,10 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert free_sync_cb.value is False
     assert not any("Ausgeschlossene Modelle erneut prüfen" in c.label for c in at.checkbox)
 
-    # 6 AI-Brain-Tabs mit sofortigem Refresh bei Tab-Klick & F5-Persistenz: Sequencing (0), AI (1), Tools (2), Vault (3), Verbrauch (4), Logs (5)
+    # 6 zustandslose Tabs (0-ms Client-Wechsel, F5-Persistenz via `?tab=...`): Sequencing (0), AI (1), Tools (2), Vault (3), Verbrauch (4), Logs (5)
     assert len(at.tabs) == 6
     ai_tc = at.get("tab_container")[0]
-    assert "ai_brain_tabs" in ai_tc.proto.tab_container.id
+    assert ai_tc.proto.tab_container.id == ""
     assert ai_tc.proto.tab_container.query_param_key == ""
     assert "ai_brain_tabs" in ai_tc.proto.id
 
@@ -926,7 +926,7 @@ def test_v029_reload_cache_zero_rerun_ai_tabs_vault_align_usd_and_portal_overlay
         assert not at_f5_dash.exception
         assert fleet_calls["count"] == 2
 
-        # 4. F5-Reload auf `?page=ai&tab=vault`: 0 Fleet-Checks, öffnet direkt Tab 3 (Vault)
+        # 4. F5-Reload auf `?page=ai&tab=vault`: 0 Fleet-Checks, zustandslose Tabs (id == ""), öffnet direkt Tab 3 (Vault)
         at_ai = AppTest.from_function(_full_app)
         at_ai.query_params["page"] = "ai"
         at_ai.query_params["tab"] = "vault"
@@ -935,7 +935,7 @@ def test_v029_reload_cache_zero_rerun_ai_tabs_vault_align_usd_and_portal_overlay
         assert fleet_calls["count"] == 2
         assert brain_creations["count"] == 1
         ai_tc = at_ai.get("tab_container")[0]
-        assert "ai_brain_tabs" in ai_tc.proto.tab_container.id
+        assert ai_tc.proto.tab_container.id == ""
         assert ai_tc.proto.tab_container.default_tab_index == 3
 
         # 5. Aktionen in AI-Brain (Ablauf-Optionen / Filter) nutzen Cache + Lazy-Brain -> 0 neue Brain-/Vault-Instanziierungen!
@@ -1390,16 +1390,30 @@ def test_v040_usage_period_chart_strictly_chronological_and_distinct_periods(
     assert spec_after["encoding"]["x"]["sort"] == domain_initial
 
 
-def test_v040_tab_order_instant_refresh_on_tab_click_and_live_poller(
+def test_v041_stateless_tabs_nonblocking_swr_and_live_poller(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verifiziert v0.40.0: Verbrauch hinter Vault (neben Logs), Refresh beim Tab-Klick & 30s Live-Poller."""
+    """Verifiziert v0.41.0: 0-ms zustandslose Tabs, non-blocking SWR-Refresh & Live-Poller."""
     import datetime
+    import threading
+    from types import SimpleNamespace
 
-    from ai_brain import BrainAccessLogEntry, create_brain_repository
-    from ai_brain.llm_runner import UsageEvent
-    from src.ui.views.ai_live_poller import poll_ai_live_updates
-    from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
+    from ai_brain import BrainAccessLogEntry, ModelProvider, ProbeStatus, create_brain_repository
+    from ai_brain.llm_runner import (
+        UsageEvent,
+        pop_usage_snapshot,
+        record_llm_usage,
+        record_tool_usage_cost,
+        reset_usage_accumulator,
+    )
+    from src.ui.views.ai_live_poller import poll_ai_live_updates, sync_revalidated_ai_cache
+    from src.ui.views.ai_task_overlay import (
+        format_ai_freshness_caption,
+        invalidate_ai_ui_cache,
+        is_ai_revalidating,
+        mark_ai_ui_cache_stale,
+        resolve_ai_cache_target,
+    )
     from src.ui.views.ai_view import AI_TAB_LABELS, AI_TAB_SLUGS
     from streamlit.testing.v1 import AppTest
 
@@ -1413,7 +1427,7 @@ def test_v040_tab_order_instant_refresh_on_tab_click_and_live_poller(
     )
     assert AI_TAB_SLUGS == ("seq", "ai", "tools", "vault", "usage", "logs")
 
-    brain_db = tmp_path / "live_tab_refresh.db"
+    brain_db = tmp_path / "live_tab_swr.db"
     monkeypatch.setenv("BRAIN_SQLITE_PATH", str(brain_db))
     monkeypatch.setenv("GEMINI_PAID_API_KEY", "AIzaSyLiveRefreshKey")
     invalidate_ai_ui_cache()
@@ -1427,16 +1441,19 @@ def test_v040_tab_order_instant_refresh_on_tab_click_and_live_poller(
 
         render_ai_view(AppSettings(brain_sqlite_path=os.environ["BRAIN_SQLITE_PATH"]), role=AuthRole.ADMIN)
 
-    # 1. Start auf Tab 0 (Sequencing): Verbrauch ist noch $0.00 und Logs sind leer; Frische-Anzeige aktiv
+    # 1. Start auf AI-Brain: zustandslose Tabs (`tab_container.id == ""`) & schlichte Frische-Anzeige (ohne Auto-Refresh-Text)
     at = AppTest.from_function(_app).run(timeout=15)
     assert not at.exception
-    assert any("Stand:" in c.value and "Auto-Refresh (30s)" in c.value for c in at.caption)
+    assert at.get("tab_container")[0].proto.tab_container.id == ""
+    assert any("Stand:" in c.value and "Auto-Refresh" not in c.value for c in at.caption)
+    assert format_ai_freshness_caption(datetime.datetime.now(datetime.UTC)).startswith("🕒 Stand:")
+    assert "Auto-Refresh" not in format_ai_freshness_caption(datetime.datetime.now(datetime.UTC))
     metrics_before = {m.label: m.value for m in at.tabs[4].metric}
     assert metrics_before["Heute"] == "$0.00"
     log_metrics_before = {m.label: m.value for m in at.tabs[5].metric}
     assert log_metrics_before["Zugriffe"] == "0"
 
-    # 2. Hintergrund-Bot schreibt Paid-Verbrauch & Log in die DB -> Klick/Wechsel auf Tab `💰 Verbrauch` lädt sofort neu!
+    # 2. Hintergrund-Bot schreibt Paid-Verbrauch & Log in die DB; Sidebar-Wechsel markiert Cache als stale -> 0-ms Render + SWR!
     now_utc = datetime.datetime.now(datetime.UTC)
     repo = create_brain_repository(sqlite_path=brain_db)
     repo.record_usage_events(
@@ -1476,43 +1493,54 @@ def test_v040_tab_order_instant_refresh_on_tab_click_and_live_poller(
     )
     repo.close()
 
-    at.session_state["ai_brain_tabs"] = "💰 Verbrauch"
-    at = at.run(timeout=15)
-    assert not at.exception
-    assert at.query_params["tab"] == "usage"
-    metrics_after = {m.label: m.value for m in at.tabs[4].metric}
-    assert metrics_after["Heute"] == "$0.055"
+    # Markiere Cache stale (wie beim Klick auf `🧠 AI-Brain` in der Sidebar) & prüfe sofortiges SWR ohne Blockade
+    settings = AppSettings(brain_sqlite_path=str(brain_db))
+    target_key, _ = resolve_ai_cache_target(settings)
+    mark_ai_ui_cache_stale()
+    at_swr = AppTest.from_function(_app).run(timeout=15)
+    assert not at_swr.exception
+    assert at_swr.get("tab_container")[0].proto.tab_container.id == ""
+    assert at_swr.session_state["_ai_swr_pending"] is True
+    # Warte kurz auf den Hintergrund-SWR-Thread, dann übernimmt sync_revalidated_ai_cache() die frischen Daten
+    evt = threading.Event()
+    for _ in range(100):
+        if not is_ai_revalidating(target_key):
+            break
+        evt.wait(0.02)
+    assert is_ai_revalidating(target_key) is False
 
-    # Wechsel direkt daneben auf `📜 Logs` zeigt ebenfalls sofort den neuen Log-Eintrag
-    at.session_state["ai_brain_tabs"] = "📜 Logs"
-    at = at.run(timeout=15)
-    assert not at.exception
-    assert at.query_params["tab"] == "logs"
-    log_metrics_after = {m.label: m.value for m in at.tabs[5].metric}
+    fake_swr_state: dict[str, Any] = dict(at_swr.session_state)
+    with patch("streamlit.session_state", fake_swr_state):
+        assert sync_revalidated_ai_cache(settings) is True
+        assert fake_swr_state["_ai_swr_pending"] is False
+    # Nach SWR-Übernahme zeigt der nächste Render sofort $0.055 und 1 Log-Zugriff (0 Extra-DB-Calls)
+    at_swr.session_state["_ai_ui_state_cache"] = fake_swr_state["_ai_ui_state_cache"]
+    at_swr.session_state["_ai_swr_pending"] = False
+    at_swr = at_swr.run(timeout=15)
+    assert not at_swr.exception
+    metrics_after = {m.label: m.value for m in at_swr.tabs[4].metric}
+    assert metrics_after["Heute"] == "$0.055"
+    log_metrics_after = {m.label: m.value for m in at_swr.tabs[5].metric}
     assert log_metrics_after["Zugriffe"] == "1"
 
     # Manueller Refresh-Button im Verbrauch-Tab funktioniert ebenfalls fehlerfrei
-    refresh_usage_btn = next(b for b in at.tabs[4].button if b.key == "ai_usage_refresh_btn")
-    at = refresh_usage_btn.click().run(timeout=15)
-    assert not at.exception
+    refresh_usage_btn = next(b for b in at_swr.tabs[4].button if b.key == "ai_usage_refresh_btn")
+    at_swr = refresh_usage_btn.click().run(timeout=15)
+    assert not at_swr.exception
 
     # 3. Hintergrund-Live-Poller (`poll_ai_live_updates`) erkennt DB-Änderungen & pausiert bei offenem Vault-Dialog
-    settings = AppSettings(brain_sqlite_path=str(brain_db))
+    invalidate_ai_ui_cache()
     fake_state: dict[str, Any] = {
         "_ai_rendered_checked_at": datetime.datetime.now(datetime.UTC),
     }
     with patch("streamlit.session_state", fake_state):
-        # Erster Poll befüllt Session-Cache -> data_changed=True
         assert poll_ai_live_updates(settings) is True
-        # Zweiter Poll ohne DB-Änderung innerhalb der Frische-Schwelle -> kein unnötiger Rerun
         fake_state["_ai_rendered_checked_at"] = datetime.datetime.now(datetime.UTC)
         assert poll_ai_live_updates(settings) is False
-        # Offener Secret-Dialog pausiert Hintergrund-Polling
         fake_state["ai_active_dialog_env"] = "GEMINI_PAID_API_KEY"
         assert poll_ai_live_updates(settings) is False
         fake_state.pop("ai_active_dialog_env")
 
-        # Neuer DB-Eintrag wird vom Poller sofort erkannt -> True
         repo2 = create_brain_repository(sqlite_path=brain_db)
         repo2.record_usage_events(
             caller_app="Research-Bot",
@@ -1533,4 +1561,50 @@ def test_v040_tab_order_instant_refresh_on_tab_click_and_live_poller(
         )
         repo2.close()
         assert poll_ai_live_updates(settings) is True
+
+    # 4. Paid Cost Tracking Fixes: Tool-Kosten, >200k Long-Context-Multiplikator & Paid-Probes werden erfasst
+    reset_usage_accumulator()
+    record_tool_usage_cost(0.035, tool_id="gemini_google_search", provider="gemini")
+    tool_snap = pop_usage_snapshot()
+    assert len(tool_snap.events) == 1
+    assert tool_snap.events[0].model_id == "gemini_google_search"
+    assert tool_snap.events[0].is_paid is True
+    assert abs(tool_snap.cost_usd - 0.035) < 1e-6
+
+    gemini_model = create_dashboard_brain(settings).get_model("gemini-4-neon")
+    assert gemini_model is not None and gemini_model.provider == ModelProvider.GOOGLE_GEMINI
+    reset_usage_accumulator()
+    record_llm_usage(gemini_model, input_tokens=250_000, output_tokens=10_000, allow_paid=True)
+    lc_snap = pop_usage_snapshot()
+    # 250k * (3.00*2.0)/1M + 10k * (15.00*1.5)/1M = 1.50 + 0.225 = 1.725
+    assert abs(lc_snap.cost_usd - 1.725) < 1e-5
+
+    probe_db = tmp_path / "paid_probe_persist.db"
+    monkeypatch.setenv("BRAIN_SQLITE_PATH", str(probe_db))
+
+    class _FakeProbeGenAI:
+        def __init__(self, **_kw: object) -> None:
+            self.interactions = SimpleNamespace(
+                create=lambda **_ckw: SimpleNamespace(
+                    status="completed",
+                    output_text="OK",
+                    steps=[],
+                    usage=SimpleNamespace(
+                        total_input_tokens=1200,
+                        total_output_tokens=300,
+                        total_thought_tokens=200,
+                    ),
+                )
+            )
+            self.models = SimpleNamespace(list=lambda: [])
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _FakeProbeGenAI)
+    probe_brain = create_dashboard_brain(AppSettings(brain_sqlite_path=str(probe_db)))
+    probe_entry = probe_brain.probe_single_model("gemini-4-carbon", include_paid=True)
+    assert probe_entry.status == ProbeStatus.OK
+    probe_summary = probe_brain.get_paid_usage_summary()
+    assert probe_summary.total_paid_calls >= 1
+    assert probe_summary.total_usd > 0.0
+    assert any(r.action == "probe" and r.model_id == "gemini-4-carbon" for r in probe_summary.rows)
+    probe_brain.close()
     invalidate_ai_ui_cache()
