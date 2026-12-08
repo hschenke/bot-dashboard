@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from src.config.constants import (
+    DEFAULT_TURSO_STORAGE_LIMIT_MB,
+    DEFAULT_TURSO_STORAGE_WARN_PCT,
+)
 from src.domain.enums import HealthStatus, WorkflowRunState
 
 
@@ -19,7 +23,6 @@ class ManagedAppSpec:
     secondary_workflows: tuple[str, ...] = ()
     turso_url: str = ""
     turso_auth_token: str = field(default="", repr=False)
-    local_sqlite_path: str = ""
     description: str = ""
     icon: str = ""
 
@@ -29,7 +32,7 @@ class ManagedAppSpec:
 
     @property
     def has_database_configured(self) -> bool:
-        return self.has_turso_credentials or bool(self.local_sqlite_path.strip())
+        return self.has_turso_credentials
 
     @property
     def github_repo_url(self) -> str:
@@ -119,7 +122,7 @@ class HealthDiagnostic:
 
 @dataclass(frozen=True)
 class DatabaseHealthSummary:
-    """Ergebnis der Datenbank-Inspektion (Turso Cloud oder lokales SQLite) einer App."""
+    """Ergebnis der Datenbank-Inspektion (Turso Cloud) einer App."""
 
     app_id: str
     backend_label: str
@@ -139,6 +142,27 @@ class DatabaseHealthSummary:
     @property
     def total_rows(self) -> int:
         return sum(metric.row_count for metric in self.table_metrics)
+
+
+@dataclass(frozen=True)
+class DbStorageLimitPolicy:
+    """Konfigurierbare Warnschwellen für das gemeinsame Turso-Speicherlimit."""
+
+    limit_mb: float = DEFAULT_TURSO_STORAGE_LIMIT_MB
+    warning_threshold_pct: int = DEFAULT_TURSO_STORAGE_WARN_PCT
+    warnings_enabled: bool = True
+
+
+@dataclass(frozen=True)
+class StorageLimitEvaluation:
+    """Ergebnis der Turso-Speicherauswertung gegen das konfigurierte Limit."""
+
+    total_bytes: int
+    limit_bytes: int
+    usage_pct: float
+    level: str
+    top_app_title: str = ""
+    top_app_bytes: int = 0
 
 
 @dataclass(frozen=True)

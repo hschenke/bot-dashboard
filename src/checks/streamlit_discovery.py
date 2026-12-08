@@ -238,7 +238,6 @@ class StreamlitCloudDiscovery:
                     primary_workflow=overrides["primary_workflow"],
                     turso_url=overrides["turso_url"],
                     turso_auth_token=overrides["turso_auth_token"],
-                    local_sqlite_path=overrides["local_sqlite_path"],
                 )
             )
 

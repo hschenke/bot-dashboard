@@ -550,15 +550,25 @@ def test_apptest_mobile_first_overview_multi_workflow_and_db_view() -> None:
     at = AppTest.from_function(_app).run(timeout=15)
     assert not at.exception
 
-    # Keine Overview-KPI-Boxen (nur die 4 DB-Tab-Metriken von Multi Workflow App)
+    # Keine Overview-KPI-Boxen (nur 4 Pool-KPIs + 4 DB-Tab-Metriken von Multi Workflow App)
     metric_labels = [m.label for m in at.metric]
     assert "Apps Online" not in metric_labels
     assert "Apps Awake" not in metric_labels
     assert "DBs Online" not in metric_labels
-    assert metric_labels == ["DB-Status", "Gesamt-Zeilen", "Aktive Elemente", "Speicherverbrauch"]
-    assert at.metric[3].value == "256.0 KB"
+    assert metric_labels == [
+        "Turso DBs",
+        "Total Rows",
+        "Total Storage",
+        "Open Issues",
+        "DB Status",
+        "Total Rows",
+        "Active Items",
+        "Storage",
+    ]
+    assert at.metric[2].value == "256.0 KB"
+    assert at.metric[7].value == "256.0 KB"
 
-    # Keine Health-Tabelle auf der Startseite (nur 1 Tabelle: DB-Inspektor-Übersicht)
+    # Keine Health-Tabelle auf der Startseite (nur 1 Tabelle: Turso-DB-Übersicht)
     assert len(at.table) == 1
     db_table_df = at.table[0].value
     assert list(db_table_df["App"]) == ["Multi Workflow App"]
@@ -568,23 +578,27 @@ def test_apptest_mobile_first_overview_multi_workflow_and_db_view() -> None:
     assert list(db_table_df.columns) == [
         "App",
         "Status",
-        "Tabellen",
-        "Gesamtzeilen",
-        "Aktiv",
-        "Fehler",
-        "Speicher",
+        "Tables",
+        "Rows",
+        "Active",
+        "Issues",
+        "Storage",
         "Turso",
     ]
-    assert list(db_table_df["Speicher"]) == ["256.0 KB"]
-    assert list(db_table_df["Turso"]) == ["[Öffnen ↗](https://app.turso.tech/owner/databases/multi-app)"]
+    assert list(db_table_df["Storage"]) == ["256.0 KB"]
+    assert list(db_table_df["Turso"]) == ["[Open ↗](https://app.turso.tech/owner/databases/multi-app)"]
 
     captions = [c.value for c in at.caption]
     assert all("Backend:" not in c for c in captions)
     assert any("https://app.turso.tech/owner/databases/multi-app" in c for c in captions)
 
-    # 2 eingeklappte Expander unter den großen Launch-Buttons
-    assert len(at.expander) == 2
-    assert all(exp.label == "⚙️ Details & Aktionen" and exp.proto.expanded is False for exp in at.expander)
+    # 2 eingeklappte App-Expander + 1 eingeklappter Storage-Limit-Expander
+    assert len(at.expander) == 3
+    app_expanders = [e for e in at.expander if e.label == "⚙️ Details & Aktionen"]
+    storage_expanders = [e for e in at.expander if e.label == "🛡️ Storage Limit & Alerts"]
+    assert len(app_expanders) == 2
+    assert len(storage_expanders) == 1
+    assert all(exp.proto.expanded is False for exp in at.expander)
 
     # Launch-Buttons im HTML mit target="_blank" und Basic Facts
     markdowns = [m.value for m in at.markdown]
@@ -931,4 +945,167 @@ def test_overview_renders_freshness_caption_and_card_checked_timestamp(
     assert any("Stand: 10:00" in c for c in captions)
     assert any("Checked: 12.11.2026 - 10:00" in c for c in captions)
     mock_poller.assert_called_once_with([snapshot], coordinator, enable_steady=True)
+
+
+def test_evaluate_storage_limit_and_repository_policy_persistence() -> None:
+    from src.checks.storage_limits import evaluate_storage_limit, format_storage_limit_mb
+    from src.domain.models import DbStorageLimitPolicy
+    from src.storage.repository import SqlDashboardRepository
+    from src.storage.sqlite_executor import SqliteExecutor
+
+    assert format_storage_limit_mb(0.0) == "Off"
+    assert format_storage_limit_mb(500.0) == "500 MB"
+    assert format_storage_limit_mb(5120.0) == "5.0 GB"
+
+    snap_a = _create_mock_snapshot("app_a", "App A", db_configured=True)
+    snap_a = AppFleetSnapshot(
+        spec=snap_a.spec,
+        overall_status=snap_a.overall_status,
+        url_check=snap_a.url_check,
+        workflow_check=snap_a.workflow_check,
+        workflow_checks=snap_a.workflow_checks,
+        db_check=DatabaseHealthSummary(
+            app_id="app_a",
+            backend_label="Turso Cloud",
+            status=HealthStatus.ONLINE,
+            latency_ms=25,
+            is_configured=True,
+            storage_bytes=850 * 1024,
+        ),
+        checked_at=snap_a.checked_at,
+    )
+    snap_b = _create_mock_snapshot("app_b", "App B", db_configured=False)
+
+    ok_eval = evaluate_storage_limit([snap_a, snap_b], DbStorageLimitPolicy(limit_mb=2.0, warning_threshold_pct=80))
+    assert ok_eval.level == "ok"
+    assert ok_eval.top_app_title == "App A"
+
+    warn_eval = evaluate_storage_limit([snap_a, snap_b], DbStorageLimitPolicy(limit_mb=1.0, warning_threshold_pct=80))
+    assert warn_eval.level == "warning"
+    assert warn_eval.usage_pct > 80.0
+
+    crit_eval = evaluate_storage_limit([snap_a, snap_b], DbStorageLimitPolicy(limit_mb=0.5, warning_threshold_pct=80))
+    assert crit_eval.level == "critical"
+    assert crit_eval.usage_pct > 100.0
+
+    off_eval = evaluate_storage_limit([snap_a], DbStorageLimitPolicy(limit_mb=1.0, warnings_enabled=False))
+    assert off_eval.level == "disabled"
+
+    repo = SqlDashboardRepository(SqliteExecutor(":memory:"))
+    try:
+        default_pol = repo.get_storage_limit_policy()
+        assert default_pol.limit_mb == 5120.0
+        assert default_pol.warning_threshold_pct == 80
+        assert default_pol.warnings_enabled is True
+
+        saved = repo.set_storage_limit_policy(
+            DbStorageLimitPolicy(limit_mb=2048.0, warning_threshold_pct=75, warnings_enabled=False)
+        )
+        assert saved == DbStorageLimitPolicy(limit_mb=2048.0, warning_threshold_pct=75, warnings_enabled=False)
+        assert repo.get_storage_limit_policy() == saved
+    finally:
+        repo.close()
+
+
+def test_apptest_turso_db_storage_alerts_and_limit_expander(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.domain.models import DbStorageLimitPolicy
+    from src.storage.repository import SqlDashboardRepository
+    from src.storage.sqlite_executor import SqliteExecutor
+    from streamlit.testing.v1 import AppTest
+
+    db_file = tmp_path / "turso_policy_test.db"
+    monkeypatch.setenv("TURSO_TEST_DB_PATH", str(db_file))
+    seed_repo = SqlDashboardRepository(SqliteExecutor(db_file))
+    seed_repo.set_storage_limit_policy(
+        DbStorageLimitPolicy(limit_mb=1.0, warning_threshold_pct=80, warnings_enabled=True)
+    )
+    seed_repo.close()
+
+    def _app() -> None:
+        import os
+        from unittest.mock import MagicMock
+
+        from src.checks.coordinator import FleetCheckCoordinator
+        from src.checks.github_probe import aggregate_workflow_summaries
+        from src.domain.enums import AuthRole, HealthStatus
+        from src.domain.models import (
+            AppFleetSnapshot,
+            DatabaseHealthSummary,
+            DatabaseTableMetric,
+            ManagedAppSpec,
+            UrlCheckResult,
+        )
+        from src.storage.repository import SqlDashboardRepository
+        from src.storage.sqlite_executor import SqliteExecutor
+        from src.ui.views.db_view import render_db_view
+
+        spec = ManagedAppSpec(
+            app_id="heavy_app",
+            title="Heavy Bot",
+            streamlit_url="https://heavy-bot.streamlit.app/",
+            github_repo="owner/heavy-bot",
+            turso_url="libsql://heavy-bot-owner.aws-eu-west-1.turso.io",
+            turso_auth_token="tok_123",
+        )
+        snap = AppFleetSnapshot(
+            spec=spec,
+            overall_status=HealthStatus.ONLINE,
+            url_check=UrlCheckResult(
+                app_id="heavy_app",
+                target_url=spec.streamlit_url,
+                health_endpoint_url=f"{spec.streamlit_url}_stcore/health",
+                status=HealthStatus.ONLINE,
+                http_status_code=200,
+                latency_ms=42,
+                is_streamlit_awake=True,
+                health_endpoint_ok=True,
+                message="OK",
+                checked_at="2026-12-08T10:00:00Z",
+            ),
+            workflow_check=aggregate_workflow_summaries(spec, ()),
+            workflow_checks=(),
+            db_check=DatabaseHealthSummary(
+                app_id="heavy_app",
+                backend_label="Turso Cloud",
+                status=HealthStatus.ONLINE,
+                latency_ms=30,
+                table_metrics=(DatabaseTableMetric("events", 42),),
+                is_configured=True,
+                storage_bytes=900 * 1024,
+            ),
+            checked_at="2026-12-08T10:00:00Z",
+        )
+        coord = MagicMock(spec=FleetCheckCoordinator)
+        repo = SqlDashboardRepository(SqliteExecutor(os.environ["TURSO_TEST_DB_PATH"]))
+        try:
+            render_db_view([snap], coordinator=coord, repository=repo, role=AuthRole.ADMIN)
+        finally:
+            repo.close()
+
+    at = AppTest.from_function(_app).run(timeout=15)
+    assert not at.exception
+    assert any("Turso DB" in h.value for h in at.header)
+    assert len(at.warning) == 1
+    assert "Turso Storage Warning" in at.warning[0].value
+    assert "Heavy Bot" in at.warning[0].value
+
+    # Limit im Expander via Form auf 4096 MB anheben -> Warnung verschwindet
+    at.number_input(key="db_storage_limit_mb").set_value(4096.0)
+    at.number_input(key="db_storage_warn_pct").set_value(85)
+    submit_btn = next(b for b in at.button if "Save Storage Rules" in b.label)
+    at = submit_btn.click().run(timeout=15)
+    assert not at.exception
+    assert len(at.warning) == 0
+
+    verify_repo = SqlDashboardRepository(SqliteExecutor(db_file))
+    try:
+        saved = verify_repo.get_storage_limit_policy()
+        assert saved.limit_mb == 4096.0
+        assert saved.warning_threshold_pct == 85
+    finally:
+        verify_repo.close()
+
 

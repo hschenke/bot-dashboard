@@ -1,12 +1,12 @@
-"""Datenbank-Inspektor-Ansicht für alle angebundenen App-Datenbanken (Turso Cloud & SQLite)."""
+"""Turso-Cloud-Datenbankansicht für alle angebundenen App-Datenbanken."""
 
 from __future__ import annotations
 
 import streamlit as st
 
 from src.checks.coordinator import FleetCheckCoordinator
-from src.domain.enums import HealthStatus
-from src.domain.models import AppFleetSnapshot, DatabaseHealthSummary
+from src.domain.enums import AuthRole, HealthStatus
+from src.domain.models import AppFleetSnapshot, DatabaseHealthSummary, StorageLimitEvaluation
 from src.security.sanitization import sanitize_display_url
 from src.storage.repository import SqlDashboardRepository
 from src.ui.formatters import (
@@ -16,6 +16,7 @@ from src.ui.formatters import (
     format_storage_size,
     render_markdown_table,
 )
+from src.ui.views.db_storage_section import render_storage_summary_and_controls
 from src.ui.views.live_poller import render_live_status_poller
 
 
@@ -33,13 +34,13 @@ def _turso_url_for_snapshot(snap: AppFleetSnapshot) -> str:
 def _render_db_issue_breakdown(db: DatabaseHealthSummary) -> None:
     """Schlüsselt DB-Verbindungs- und App-Daten-Fehler vollbreit unter den KPIs auf."""
     if db.status == HealthStatus.OFFLINE:
-        st.error(f"**Datenbank-Verbindung Offline:** {db.message or 'Keine Verbindung möglich.'}")
+        st.error(f"**Turso Connection Offline:** {db.message or 'Keine Verbindung möglich.'}")
         return
     if db.status != HealthStatus.DEGRADED:
         return
 
     lines = [
-        "**DB-Status:** 🟢 Verbindung OK — die Datenbank selbst funktioniert.",
+        "**DB Status:** 🟢 Verbindung OK — Turso Cloud ist erreichbar.",
         f"**Ursache für 🟡 Degraded:** {db.error_count} offene(r) Fehler in den gespeicherten App-Daten "
         "(wird beim nächsten Check automatisch auf 🟢 Online zurückgesetzt, sobald kein Fehler mehr vorliegt):",
     ]
@@ -54,33 +55,38 @@ def _render_db_issue_breakdown(db: DatabaseHealthSummary) -> None:
     st.warning("\n\n".join(lines))
 
 
-def _render_single_app_db_tab(snap: AppFleetSnapshot) -> None:
+def _render_single_app_db_tab(
+    snap: AppFleetSnapshot,
+    evaluation: StorageLimitEvaluation,
+) -> None:
     db = snap.db_check
+    storage_delta = None
+    if evaluation.level != "disabled" and evaluation.limit_bytes > 0:
+        share_pct = (max(0, db.storage_bytes) / evaluation.limit_bytes) * 100.0
+        storage_delta = f"{share_pct:.1f}% of limit"
+
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("DB-Status", format_health_badge(db.status))
-    col2.metric("Gesamt-Zeilen", f"{db.total_rows:,}".replace(",", "."))
-    col3.metric("Aktive Elemente", db.active_count)
-    col4.metric("Speicherverbrauch", format_storage_size(db.storage_bytes))
+    col1.metric("DB Status", format_health_badge(db.status))
+    col2.metric("Total Rows", f"{db.total_rows:,}".replace(",", "."))
+    col3.metric("Active Items", db.active_count)
+    col4.metric("Storage", format_storage_size(db.storage_bytes), delta=storage_delta)
 
     caption_parts = [
-        f"**Letzte Aktivität:** {format_iso_timestamp(db.last_activity_at)}",
-        f"**Letzter Check:** {format_iso_timestamp(db.checked_at)}",
+        f"**Last Activity:** {format_iso_timestamp(db.last_activity_at)}",
+        f"**Checked:** {format_iso_timestamp(db.checked_at)}",
     ]
     turso_link = _turso_url_for_snapshot(snap)
     if turso_link != "#":
-        caption_parts.append(f"[🔗 In Turso öffnen]({turso_link})")
+        caption_parts.append(f"[🔗 Open in Turso]({turso_link})")
     st.caption(" • ".join(caption_parts))
     _render_db_issue_breakdown(db)
 
     if db.table_metrics:
-        st.markdown("#### 📊 Tabellen-Bestand")
-        table_rows = [
-            {"Tabelle": m.table_name, "Anzahl Datensätze": m.row_count}
-            for m in db.table_metrics
-        ]
+        st.markdown("#### 📊 Tables")
+        table_rows = [{"Table": m.table_name, "Rows": m.row_count} for m in db.table_metrics]
         st.dataframe(table_rows, width="stretch", hide_index=True)
 
-    st.markdown("#### 🕒 Jüngste Datensätze & Aktivitäten")
+    st.markdown("#### 🕒 Recent Records")
     if not db.recent_items:
         st.info("Keine aktuellen Datensätze gefunden oder Datenbank noch leer.")
         return
@@ -99,29 +105,30 @@ def _render_single_app_db_tab(snap: AppFleetSnapshot) -> None:
             with right:
                 safe_link = sanitize_display_url(item.url)
                 if safe_link != "#":
-                    st.link_button("🔗 Quelle", safe_link, width="stretch")
+                    st.link_button("🔗 Source", safe_link, width="stretch")
 
 
 def render_db_view(
     snapshots: list[AppFleetSnapshot],
     coordinator: FleetCheckCoordinator | None = None,
     repository: SqlDashboardRepository | None = None,
+    role: AuthRole = AuthRole.ADMIN,
 ) -> None:
-    """Rendert den Datenbank-Inspektor über alle angebundenen App-Datenbanken."""
-    st.header("🗄️ Datenbank-Inspektor (Turso LibSQL & SQLite)")
+    """Rendert die Turso-Cloud-Datenbankansicht über alle angebundenen App-Datenbanken."""
+    st.header("🗄️ Turso DB")
     st.caption(
-        "Live-Einblick in Status, Tabellenbestände, Speicherverbrauch, offene App-Daten-Fehler und jüngste Einträge."
+        "Live-Status, Tabellenbestände, Speicherlimit-Überwachung und jüngste Einträge aller Turso-Cloud-DBs."
     )
 
     if coordinator is not None and st.button(
-        "🔄 DBs & Status jetzt prüfen",
+        "🔄 Refresh Turso DBs",
         key="db_view_refresh_btn",
         width="stretch",
-        help="Prüft alle Apps, Worker & Datenbanken neu und setzt behobene Fehler sofort auf Online zurück.",
+        help="Prüft alle Apps, Worker & Turso-Datenbanken neu und setzt behobene Fehler sofort auf Online zurück.",
     ):
         from src.ui.fleet_cache import set_cached_fleet
 
-        with st.spinner("Checking Apps, Workers & DBs..."):
+        with st.spinner("Checking Apps, Workers & Turso DBs..."):
             refreshed = coordinator.check_all_apps(repository=repository)
         disc_err = getattr(coordinator, "last_discovery_error", "")
         st.session_state["fleet_snapshots"] = refreshed
@@ -136,12 +143,18 @@ def render_db_view(
 
     if not configured:
         st.info(
-            "Aktuell ist für keine der erkannten Apps eine Datenbank angebunden. "
+            "Aktuell ist für keine der erkannten Apps eine Turso-Datenbank angebunden. "
             "Setze `<APP_SLUG>_TURSO_URL` und `<APP_SLUG>_TURSO_KEY` in den Secrets, um eine App-DB zu inspizieren."
         )
         if coordinator is not None:
             render_live_status_poller(snapshots, coordinator)
         return
+
+    _, evaluation = render_storage_summary_and_controls(
+        configured,
+        repository=repository,
+        is_admin=(role == AuthRole.ADMIN),
+    )
 
     overview_rows = []
     for s in configured:
@@ -150,18 +163,18 @@ def render_db_view(
             {
                 "App": _format_app_label(s),
                 "Status": format_health_badge(s.db_check.status),
-                "Tabellen": len(s.db_check.table_metrics),
-                "Gesamtzeilen": s.db_check.total_rows,
-                "Aktiv": s.db_check.active_count,
-                "Fehler": s.db_check.error_count,
-                "Speicher": format_storage_size(s.db_check.storage_bytes),
-                "Turso": f"[Öffnen ↗]({turso_link})" if turso_link != "#" else "–",
+                "Tables": len(s.db_check.table_metrics),
+                "Rows": s.db_check.total_rows,
+                "Active": s.db_check.active_count,
+                "Issues": s.db_check.error_count,
+                "Storage": format_storage_size(s.db_check.storage_bytes),
+                "Turso": f"[Open ↗]({turso_link})" if turso_link != "#" else "–",
             }
         )
     render_markdown_table(overview_rows)
     if unconfigured:
         names = ", ".join(s.spec.title for s in unconfigured)
-        st.caption(f"Apps ohne angebundene DB: {names} (`<APP_SLUG>_TURSO_URL` / `_KEY`).")
+        st.caption(f"Apps without Turso DB: {names} (`<APP_SLUG>_TURSO_URL` / `_KEY`).")
     st.divider()
 
     tab_labels = [f"{_format_app_label(s)} DB" for s in configured]
@@ -181,7 +194,7 @@ def render_db_view(
             tabs = st.tabs(tab_labels)
     for idx, snap in enumerate(configured):
         with tabs[idx]:
-            _render_single_app_db_tab(snap)
+            _render_single_app_db_tab(snap, evaluation)
 
     from src.ui.task_overlay import render_tab_url_sync_bridge
 

@@ -8,8 +8,10 @@ import sys
 
 from src.checks.coordinator import FleetCheckCoordinator
 from src.checks.diagnostics import format_degraded_cause_short
+from src.checks.storage_limits import evaluate_storage_limit, format_bytes_compact
 from src.config.settings import load_app_settings
 from src.domain.enums import HealthStatus
+from src.domain.models import DbStorageLimitPolicy
 from src.storage.repository import create_dashboard_repository
 
 logging.basicConfig(
@@ -79,6 +81,28 @@ def run_cli_fleet_check(wake_sleeping: bool = False) -> int:
                 wf_txt,
                 db_txt,
                 cause_suffix,
+            )
+
+        raw_policy = repository.get_storage_limit_policy()
+        storage_policy = (
+            raw_policy
+            if isinstance(raw_policy, DbStorageLimitPolicy)
+            else DbStorageLimitPolicy()
+        )
+        storage_eval = evaluate_storage_limit(snapshots, storage_policy)
+        if storage_eval.level in {"warning", "critical"}:
+            top_info = (
+                f" | Größte DB: {storage_eval.top_app_title} ({format_bytes_compact(storage_eval.top_app_bytes)})"
+                if storage_eval.top_app_title
+                else ""
+            )
+            logger.warning(
+                "Turso-Speicherlimit (%s): %s / %s (%.1f%%)%s",
+                storage_eval.level.upper(),
+                format_bytes_compact(storage_eval.total_bytes),
+                format_bytes_compact(storage_eval.limit_bytes),
+                storage_eval.usage_pct,
+                top_info,
             )
 
         if wake_sleeping:

@@ -298,10 +298,11 @@ def test_github_workflow_probe_discovers_non_ci_workflows_and_triggers_dispatch(
 def test_generic_database_inspector_handles_unconfigured_and_arbitrary_schemas() -> None:
     inspector = BotDatabaseInspector()
 
-    # 1. Keine DB konfiguriert -> UNKNOWN & is_configured=False (kein Offline/Degraded)
+    # 1. Keine Turso-DB konfiguriert -> UNKNOWN & is_configured=False (kein Offline/Degraded)
     unconfigured_spec = _sample_spec("web_only_app")
     unconf = inspector.inspect_bot_database(unconfigured_spec)
     assert unconf.is_configured is False
+    assert unconf.backend_label == "Keine Turso-DB"
     assert unconf.status == HealthStatus.UNKNOWN
     assert unconf.issues == ()
 

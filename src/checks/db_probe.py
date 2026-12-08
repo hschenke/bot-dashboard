@@ -1,17 +1,15 @@
-"""Generischer Datenbank-Inspektor für beliebige App-Datenbanken (Turso Cloud & SQLite)."""
+"""Generischer Datenbank-Inspektor für angebundene Turso-Cloud-Datenbanken."""
 
 from __future__ import annotations
 
 import time
 from datetime import UTC, datetime
-from pathlib import Path
 
 from src.checks.db_generic_inspector import (
     GenericDbInspectionDetails,
     discover_database_tables,
     inspect_generic_database_details,
 )
-from src.config.settings import PROJECT_ROOT
 from src.domain.enums import HealthStatus
 from src.domain.exceptions import StorageError, ValidationError
 from src.domain.models import (
@@ -20,9 +18,8 @@ from src.domain.models import (
     DatabaseTableMetric,
     ManagedAppSpec,
 )
-from src.security.sanitization import quote_sql_identifier, resolve_safe_sqlite_path
+from src.security.sanitization import quote_sql_identifier
 from src.storage.executor import SqlExecutor
-from src.storage.sqlite_executor import SqliteExecutor
 from src.storage.turso_executor import TursoExecutor
 
 
@@ -30,20 +27,12 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
-def _open_app_executor(spec: ManagedAppSpec, base_dir: Path) -> SqlExecutor:
-    """Öffnet bevorzugt die Turso-Cloud-Datenbank einer App, sonst lokales Read-Only-SQLite."""
+def _open_app_executor(spec: ManagedAppSpec) -> SqlExecutor:
+    """Öffnet die Turso-Cloud-Datenbank einer App via Hrana-v2-HTTPS."""
     if spec.has_turso_credentials:
         return TursoExecutor(database_url=spec.turso_url, auth_token=spec.turso_auth_token)
 
-    if spec.local_sqlite_path:
-        safe_sqlite = resolve_safe_sqlite_path(
-            base_dir,
-            spec.local_sqlite_path,
-            allow_workspace_parent=True,
-        )
-        return SqliteExecutor(safe_sqlite, read_only=True)
-
-    raise StorageError("Weder Turso-Zugangsdaten noch lokaler SQLite-Pfad konfiguriert.")
+    raise StorageError("Keine Turso-Zugangsdaten konfiguriert.")
 
 
 def _collect_table_metrics(executor: SqlExecutor) -> list[DatabaseTableMetric]:
@@ -87,10 +76,7 @@ def _format_db_status_message(
 
 
 class BotDatabaseInspector:
-    """Inspiziert den Gesundheitszustand und die Inhalte angebundener App-Datenbanken generisch."""
-
-    def __init__(self, base_dir: Path = PROJECT_ROOT) -> None:
-        self._base_dir = base_dir
+    """Inspiziert den Gesundheitszustand und die Inhalte angebundener Turso-Datenbanken."""
 
     def inspect_bot_database(
         self,
@@ -99,13 +85,13 @@ class BotDatabaseInspector:
     ) -> DatabaseHealthSummary:
         """Prüft Tabellen, Zeilenanzahlen, Fehlerbefunde und jüngste Einträge einer App."""
         checked_at = _utc_now_iso()
-        if executor_override is None and not spec.has_database_configured:
+        if executor_override is None and not spec.has_turso_credentials:
             return DatabaseHealthSummary(
                 app_id=spec.app_id,
-                backend_label="Keine DB angebunden",
+                backend_label="Keine Turso-DB",
                 status=HealthStatus.UNKNOWN,
                 latency_ms=0,
-                message="Keine Datenbank konfiguriert.",
+                message="Keine Turso-Datenbank konfiguriert.",
                 checked_at=checked_at,
                 is_configured=False,
             )
@@ -116,7 +102,7 @@ class BotDatabaseInspector:
 
         try:
             if executor is None:
-                executor = _open_app_executor(spec, self._base_dir)
+                executor = _open_app_executor(spec)
             metrics = _collect_table_metrics(executor)
             details = inspect_generic_database_details(executor, metrics)
             storage_bytes = _collect_storage_bytes(executor)

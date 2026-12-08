@@ -1,0 +1,189 @@
+"""Speicher-KPIs, Quota-Anzeige und konfigurierbarer Limit-Warn-Expander für Turso DB."""
+
+from __future__ import annotations
+
+import html
+
+import streamlit as st
+
+from src.checks.storage_limits import evaluate_storage_limit, format_storage_limit_mb
+from src.domain.enums import HealthStatus
+from src.domain.exceptions import StorageError
+from src.domain.models import (
+    AppFleetSnapshot,
+    DbStorageLimitPolicy,
+    StorageLimitEvaluation,
+)
+from src.storage.repository import SqlDashboardRepository
+from src.ui.formatters import format_storage_size
+from src.ui.notifications import emit_toast
+
+
+def load_storage_policy(repository: SqlDashboardRepository | None) -> DbStorageLimitPolicy:
+    """Lädt die gespeicherte Turso-Limit-Policy fehlertolerant (inkl. Test-Mock-Schutz)."""
+    if repository is None or not hasattr(repository, "get_storage_limit_policy"):
+        return DbStorageLimitPolicy()
+    try:
+        loaded = repository.get_storage_limit_policy()
+        return loaded if isinstance(loaded, DbStorageLimitPolicy) else DbStorageLimitPolicy()
+    except StorageError:
+        return DbStorageLimitPolicy()
+
+
+def _flush_db_feedback() -> None:
+    feedback = st.session_state.pop("db_view_feedback", None)
+    if not isinstance(feedback, dict):
+        return
+    level = str(feedback.get("level") or "info")
+    msg = str(feedback.get("message") or "").strip()
+    if not msg:
+        return
+    if level in {"success", "info"}:
+        emit_toast(level, msg)
+    elif level == "warning":
+        st.warning(msg)
+    else:
+        st.error(msg)
+
+
+def _render_quota_bar(evaluation: StorageLimitEvaluation, limit_label: str) -> None:
+    if evaluation.level == "disabled":
+        return
+    pct_clamped = min(100.0, max(0.0, evaluation.usage_pct))
+    used_label = format_storage_size(evaluation.total_bytes)
+    bar_html = (
+        '<div class="turso-quota-wrap">'
+        '<div class="turso-quota-head">'
+        '<span class="turso-quota-label">Pool Storage</span>'
+        f'<span class="turso-quota-value">{html.escape(used_label)} / '
+        f'{html.escape(limit_label)} ({evaluation.usage_pct:.1f}%)</span>'
+        "</div>"
+        '<div class="turso-quota-track">'
+        f'<div class="turso-quota-fill turso-quota-fill--{html.escape(evaluation.level)}" '
+        f'style="width: {pct_clamped:.1f}%;"></div>'
+        "</div>"
+        "</div>"
+    )
+    st.markdown(bar_html, unsafe_allow_html=True)
+
+
+def _render_storage_alert(evaluation: StorageLimitEvaluation, policy: DbStorageLimitPolicy) -> None:
+    if evaluation.level not in {"warning", "critical"}:
+        return
+    used_lbl = format_storage_size(evaluation.total_bytes)
+    limit_lbl = format_storage_limit_mb(policy.limit_mb)
+    top_hint = (
+        f" Größte DB: **{evaluation.top_app_title}** ({format_storage_size(evaluation.top_app_bytes)})."
+        if evaluation.top_app_title
+        else ""
+    )
+    if evaluation.level == "critical":
+        st.error(
+            f"🔴 **Turso Storage Limit Reached** — {used_lbl} ({evaluation.usage_pct:.1f}%) "
+            f"von {limit_lbl} belegt.{top_hint}"
+        )
+        return
+    st.warning(
+        f"⚠️ **Turso Storage Warning** — {used_lbl} ({evaluation.usage_pct:.1f}%) "
+        f"von {limit_lbl} belegt (Warnschwelle {policy.warning_threshold_pct}%).{top_hint}"
+    )
+
+
+def _render_storage_limit_expander(
+    repository: SqlDashboardRepository | None,
+    policy: DbStorageLimitPolicy,
+    *,
+    is_admin: bool,
+) -> None:
+    with st.expander("🛡️ Storage Limit & Alerts", expanded=False):
+        with st.form("db_storage_limit_form"):
+            warnings_enabled = st.checkbox(
+                "🔔 Storage alerts enabled",
+                value=bool(policy.warnings_enabled),
+                key="db_storage_warn_enabled",
+                disabled=not is_admin,
+                help="Warnt automatisch bei Überschreitung der Schwelle in Turso DB und im Worker-Log.",
+            )
+            c_lim, c_warn = st.columns(2)
+            with c_lim:
+                limit_mb = st.number_input(
+                    "Storage Limit (MB, 0 = off)",
+                    min_value=0.0,
+                    max_value=100000.0,
+                    step=100.0,
+                    value=float(policy.limit_mb),
+                    key="db_storage_limit_mb",
+                    disabled=not is_admin,
+                )
+            with c_warn:
+                warn_pct = st.number_input(
+                    "Warning Threshold (%)",
+                    min_value=10,
+                    max_value=100,
+                    step=5,
+                    value=int(policy.warning_threshold_pct),
+                    key="db_storage_warn_pct",
+                    disabled=not is_admin,
+                )
+            submitted = st.form_submit_button(
+                "💾 Save Storage Rules",
+                width="stretch",
+                disabled=not is_admin,
+            )
+        if submitted and is_admin:
+            if repository is None or not hasattr(repository, "set_storage_limit_policy"):
+                st.session_state["db_view_feedback"] = {
+                    "level": "error",
+                    "message": "Kein Repository zum Speichern verfügbar.",
+                }
+                st.rerun()
+            try:
+                repository.set_storage_limit_policy(
+                    DbStorageLimitPolicy(
+                        limit_mb=float(limit_mb),
+                        warning_threshold_pct=int(warn_pct),
+                        warnings_enabled=bool(warnings_enabled),
+                    )
+                )
+                st.session_state["db_view_feedback"] = {
+                    "level": "success",
+                    "message": "Storage-Limit-Regeln gespeichert.",
+                }
+            except (StorageError, ValueError) as exc:
+                st.session_state["db_view_feedback"] = {
+                    "level": "error",
+                    "message": f"Storage-Limit-Regeln konnten nicht gespeichert werden: {exc}",
+                }
+            st.rerun()
+
+
+def render_storage_summary_and_controls(
+    configured: list[AppFleetSnapshot],
+    *,
+    repository: SqlDashboardRepository | None,
+    is_admin: bool,
+) -> tuple[DbStorageLimitPolicy, StorageLimitEvaluation]:
+    """Rendert Flotten-KPIs, Speicher-Quota-Balken, Warn-Banner & Limit-Expander."""
+    _flush_db_feedback()
+    policy = load_storage_policy(repository)
+    evaluation = evaluate_storage_limit(configured, policy)
+
+    online_cnt = sum(1 for s in configured if s.db_check.status == HealthStatus.ONLINE)
+    total_rows = sum(s.db_check.total_rows for s in configured)
+    total_errors = sum(s.db_check.error_count for s in configured)
+    limit_lbl = format_storage_limit_mb(policy.limit_mb)
+    storage_delta = (
+        f"{evaluation.usage_pct:.1f}% of {limit_lbl}" if evaluation.level != "disabled" else None
+    )
+
+    with st.container(key="db_storage_kpi_row"):
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Turso DBs", f"{online_cnt}/{len(configured)} Online")
+        k2.metric("Total Rows", f"{total_rows:,}".replace(",", "."))
+        k3.metric("Total Storage", format_storage_size(evaluation.total_bytes), delta=storage_delta)
+        k4.metric("Open Issues", total_errors)
+
+    _render_quota_bar(evaluation, limit_lbl)
+    _render_storage_alert(evaluation, policy)
+    _render_storage_limit_expander(repository, policy, is_admin=is_admin)
+    return policy, evaluation

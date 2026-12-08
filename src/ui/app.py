@@ -27,7 +27,7 @@ from src.ui.views.overview_view import render_overview_view
 
 _NAV_PAGES: tuple[tuple[str, str, str], ...] = (
     ("dashboard", "📡", "Dashboard"),
-    ("db", "🗄️", "DB-Inspektor"),
+    ("db", "🗄️", "Turso DB"),
     ("ai", "🧠", "AI-Brain"),
 )
 _NAV_VALID_KEYS: frozenset[str] = frozenset(k for k, _, _ in _NAV_PAGES)
@@ -185,7 +185,12 @@ def run_streamlit_app() -> None:
         if selected_page == "dashboard":
             render_overview_view(snapshots, coordinator, _get_repository(), role)
         else:
-            render_db_view(snapshots, coordinator=coordinator, repository=_get_repository())
+            render_db_view(
+                snapshots,
+                coordinator=coordinator,
+                repository=_get_repository(),
+                role=role,
+            )
     finally:
         if repo_holder["repo"] is not None:
             repo_holder["repo"].close()

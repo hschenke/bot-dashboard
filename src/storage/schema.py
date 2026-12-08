@@ -25,6 +25,12 @@ DDL_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_fleet_check_logs_app
     ON fleet_check_logs (app_id, created_at DESC)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS dashboard_settings (
+        setting_key TEXT PRIMARY KEY,
+        setting_value TEXT NOT NULL
+    )
+    """,
 )
 
 AUTH_DDL_STATEMENTS: tuple[str, ...] = (

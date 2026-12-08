@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import uuid
 from datetime import UTC, datetime
 
-from src.config.constants import MAX_CHECK_LOG_HISTORY
+from src.config.constants import (
+    DEFAULT_TURSO_STORAGE_LIMIT_MB,
+    DEFAULT_TURSO_STORAGE_WARN_PCT,
+    MAX_CHECK_LOG_HISTORY,
+)
 from src.config.settings import PROJECT_ROOT, AppSettings
 from src.domain.exceptions import StorageError
-from src.domain.models import AppFleetSnapshot, FleetCheckLog
+from src.domain.models import AppFleetSnapshot, DbStorageLimitPolicy, FleetCheckLog
 from src.security.sanitization import resolve_safe_sqlite_path
 from src.storage.executor import SqlExecutor, StatementResult
 from src.storage.schema import DDL_STATEMENTS
@@ -20,6 +25,31 @@ from src.storage.turso_executor import TursoExecutor
 logger = logging.getLogger(__name__)
 _INITIALIZED_BACKENDS: set[str] = set()
 _INIT_LOCK = threading.Lock()
+_STORAGE_POLICY_SETTING_KEY = "turso_storage_limit_policy"
+
+
+def _normalize_storage_limit_policy(
+    limit_mb: object,
+    warning_threshold_pct: object,
+    warnings_enabled: object,
+) -> DbStorageLimitPolicy:
+    try:
+        parsed_mb = float(limit_mb) if limit_mb is not None else DEFAULT_TURSO_STORAGE_LIMIT_MB
+    except (TypeError, ValueError):
+        parsed_mb = DEFAULT_TURSO_STORAGE_LIMIT_MB
+    try:
+        parsed_pct = (
+            int(warning_threshold_pct)
+            if warning_threshold_pct is not None
+            else DEFAULT_TURSO_STORAGE_WARN_PCT
+        )
+    except (TypeError, ValueError):
+        parsed_pct = DEFAULT_TURSO_STORAGE_WARN_PCT
+    return DbStorageLimitPolicy(
+        limit_mb=max(0.0, min(100000.0, parsed_mb)),
+        warning_threshold_pct=max(10, min(100, parsed_pct)),
+        warnings_enabled=bool(warnings_enabled),
+    )
 
 
 def utc_now_iso() -> str:
@@ -152,6 +182,53 @@ class SqlDashboardRepository:
             )
             for row in res.rows
         ]
+
+    def get_storage_limit_policy(self) -> DbStorageLimitPolicy:
+        """Lädt die konfigurierte Turso-Speicherlimit-Regel (mit sicheren Defaults)."""
+        res = self._run_with_schema_recovery(
+            "SELECT setting_value FROM dashboard_settings WHERE setting_key = ?",
+            (_STORAGE_POLICY_SETTING_KEY,),
+        )
+        if not res.rows:
+            return DbStorageLimitPolicy()
+        raw_json = str(res.rows[0].get("setting_value", "") or "").strip()
+        if not raw_json:
+            return DbStorageLimitPolicy()
+        try:
+            payload = json.loads(raw_json)
+        except json.JSONDecodeError:
+            return DbStorageLimitPolicy()
+        if not isinstance(payload, dict):
+            return DbStorageLimitPolicy()
+        return _normalize_storage_limit_policy(
+            payload.get("limit_mb", DEFAULT_TURSO_STORAGE_LIMIT_MB),
+            payload.get("warning_threshold_pct", DEFAULT_TURSO_STORAGE_WARN_PCT),
+            payload.get("warnings_enabled", True),
+        )
+
+    def set_storage_limit_policy(self, policy: DbStorageLimitPolicy) -> DbStorageLimitPolicy:
+        """Speichert die Turso-Speicherlimit-Regel parametrisiert in `dashboard_settings`."""
+        normalized = _normalize_storage_limit_policy(
+            policy.limit_mb,
+            policy.warning_threshold_pct,
+            policy.warnings_enabled,
+        )
+        payload = json.dumps(
+            {
+                "limit_mb": normalized.limit_mb,
+                "warning_threshold_pct": normalized.warning_threshold_pct,
+                "warnings_enabled": normalized.warnings_enabled,
+            }
+        )
+        self._run_with_schema_recovery(
+            """
+            INSERT INTO dashboard_settings (setting_key, setting_value)
+            VALUES (?, ?)
+            ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value
+            """,
+            (_STORAGE_POLICY_SETTING_KEY, payload),
+        )
+        return normalized
 
     def close(self) -> None:
         self._executor.close()

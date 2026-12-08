@@ -166,16 +166,13 @@ def resolve_env_app_overrides(
     """Liest optionale App-spezifische ENV/Secret-Werte dynamisch über `<APP_ID>_*`."""
     prefix = re.sub(r"[^A-Z0-9]+", "_", (app_id or "").strip().upper()).strip("_")
     if not prefix:
-        return {"turso_url": "", "turso_auth_token": "", "local_sqlite_path": "", "primary_workflow": ""}
+        return {"turso_url": "", "turso_auth_token": "", "primary_workflow": ""}
     secrets_map = local_secrets if local_secrets is not None else _load_local_secrets_mapping()
     turso_url = get_secret_or_env(f"{prefix}_TURSO_URL", local_secrets=secrets_map)
     turso_key = get_secret_or_env(f"{prefix}_TURSO_KEY", local_secrets=secrets_map)
     return {
         "turso_url": "" if _is_placeholder(turso_url) else turso_url.strip(),
         "turso_auth_token": "" if _is_placeholder(turso_key) else turso_key.strip(),
-        "local_sqlite_path": get_secret_or_env(
-            f"{prefix}_SQLITE_PATH", local_secrets=secrets_map
-        ).strip(),
         "primary_workflow": get_secret_or_env(
             f"{prefix}_WORKFLOW", local_secrets=secrets_map
         ).strip(),

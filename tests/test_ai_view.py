@@ -405,7 +405,7 @@ def test_app_sidebar_has_three_pages_ai_brain_and_divider_before_logout(
     assert not at.exception
 
     sidebar_labels = [b.label for b in at.sidebar.button]
-    assert sidebar_labels == ["Dashboard", "DB-Inspektor", "AI-Brain", "Abmelden"]
+    assert sidebar_labels == ["Dashboard", "Turso DB", "AI-Brain", "Abmelden"]
     assert "System & Historie" not in sidebar_labels
     assert "KI-View" not in sidebar_labels
     assert [b.proto.icon for b in at.sidebar.button] == ["📡", "🗄️", "🧠", "🚪"]
@@ -846,7 +846,7 @@ def test_v028_f5_persistence_prominent_dismissible_sync_banner_and_css_overlap_f
     at_f5_db.query_params["page"] = "db"
     at_f5_db = at_f5_db.run()
     assert not at_f5_db.exception
-    assert any("Datenbank-Inspektor" in h.value for h in at_f5_db.header)
+    assert any("Turso DB" in h.value for h in at_f5_db.header)
 
     # 4. Sync & Optimize Ergebnis (persistent=True) bleibt als großes, wegklickbares Banner sichtbar (kein Toast)
     at_f5_ai.session_state["ai_brain_feedback"] = {

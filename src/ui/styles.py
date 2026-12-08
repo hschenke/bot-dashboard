@@ -58,15 +58,18 @@ div[data-testid="stMetric"] [data-testid="stMetricValue"] * {
     overflow-wrap: anywhere !important;
 }
 
-/* Extra-kompakte AI-Brain Log- & Usage-KPI-Leiste */
+/* Extra-kompakte AI-Brain Log-, Usage- & Turso-DB-KPI-Leiste */
 .st-key-ai_logs_kpi_row div[data-testid="stMetric"],
-.st-key-ai_usage_kpi_row div[data-testid="stMetric"] {
+.st-key-ai_usage_kpi_row div[data-testid="stMetric"],
+.st-key-db_storage_kpi_row div[data-testid="stMetric"] {
     padding: 5px 9px !important;
 }
 .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
 .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div,
 .st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
-.st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
+.st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div,
+.st-key-db_storage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
+.st-key-db_storage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
     font-size: 0.94rem !important;
 }
 
@@ -476,12 +479,14 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
         flex-basis: 0 !important;
     }
     .st-key-ai_logs_kpi_row div[data-testid="stMetric"],
-    .st-key-ai_usage_kpi_row div[data-testid="stMetric"] {
+    .st-key-ai_usage_kpi_row div[data-testid="stMetric"],
+    .st-key-db_storage_kpi_row div[data-testid="stMetric"] {
         padding: 4px 7px !important;
         border-radius: 8px !important;
     }
     .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p,
-    .st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
+    .st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p,
+    .st-key-db_storage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
         font-size: 0.66rem !important;
         white-space: normal !important;
         overflow: visible !important;
@@ -490,7 +495,9 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
     .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
     .st-key-ai_logs_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div,
     .st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
-    .st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
+    .st-key-ai_usage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div,
+    .st-key-db_storage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"],
+    .st-key-db_storage_kpi_row div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
         font-size: 0.88rem !important;
     }
     .st-key-overview_action_row div[data-testid="stButton"] > button {
@@ -556,17 +563,19 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
         padding: 0.42rem 0.68rem !important;
         font-size: 0.84rem !important;
     }
-    /* AI-Brain Mobile 2x2 Grid für Ablauf-Schritte, Log- & Usage-KPIs */
+    /* AI-Brain & Turso DB Mobile 2x2 Grid für Ablauf-Schritte, Log-, Usage- & Storage-KPIs */
     .st-key-ai_opt_steps_row div[data-testid="stHorizontalBlock"],
     .st-key-ai_logs_kpi_row div[data-testid="stHorizontalBlock"],
-    .st-key-ai_usage_kpi_row div[data-testid="stHorizontalBlock"] {
+    .st-key-ai_usage_kpi_row div[data-testid="stHorizontalBlock"],
+    .st-key-db_storage_kpi_row div[data-testid="stHorizontalBlock"] {
         display: grid !important;
         grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
         gap: 0.45rem !important;
     }
     .st-key-ai_opt_steps_row :is([data-testid="stColumn"], [data-testid="column"]),
     .st-key-ai_logs_kpi_row :is([data-testid="stColumn"], [data-testid="column"]),
-    .st-key-ai_usage_kpi_row :is([data-testid="stColumn"], [data-testid="column"]) {
+    .st-key-ai_usage_kpi_row :is([data-testid="stColumn"], [data-testid="column"]),
+    .st-key-db_storage_kpi_row :is([data-testid="stColumn"], [data-testid="column"]) {
         width: auto !important;
         min-width: 0 !important;
         max-width: none !important;
@@ -747,7 +756,60 @@ details.ai-seq-inline[open] > span {
     color: #cbd5e1;
 }
 
-/* Horizontal scrollbare Markdown-Tabellen (z. B. DB-Inspektor) */
+/* Turso DB Pool-Quota-Balken */
+.turso-quota-wrap {
+    margin: 0.35rem 0 0.5rem 0;
+    padding: 0.55rem 0.78rem;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.58);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    font-variant-numeric: tabular-nums;
+}
+.turso-quota-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.38rem;
+    font-size: 0.84rem;
+    line-height: 1.3;
+}
+.turso-quota-label {
+    font-weight: 600;
+    color: #e2e8f0;
+}
+.turso-quota-value {
+    font-weight: 500;
+    color: #94a3b8;
+}
+.turso-quota-track {
+    width: 100%;
+    height: 7px;
+    border-radius: 999px;
+    background: rgba(51, 65, 85, 0.72);
+    overflow: hidden;
+}
+.turso-quota-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.turso-quota-fill--ok {
+    background: linear-gradient(90deg, #22c55e, #38bdf8);
+}
+.turso-quota-fill--warning {
+    background: linear-gradient(90deg, #f59e0b, #eab308);
+}
+.turso-quota-fill--critical {
+    background: linear-gradient(90deg, #ef4444, #f97316);
+}
+@media (prefers-reduced-motion: reduce) {
+    .turso-quota-fill {
+        transition: none;
+    }
+}
+
+/* Horizontal scrollbare Markdown-Tabellen (z. B. Turso DB) */
 div[data-testid="stTable"],
 div[data-testid="stTable"] > div { overflow-x: auto !important; max-width: 100% !important; }
 
