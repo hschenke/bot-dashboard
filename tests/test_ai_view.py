@@ -29,7 +29,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
 ) -> None:
     from streamlit.testing.v1 import AppTest
 
-    assert AI_TAB_LABELS == ("🎯 Sequencing", "🧩 AI", "🔧 Tools", "💰 Verbrauch", "🔐 Vault", "📜 Logs")
+    assert AI_TAB_LABELS == ("🎯 Sequencing", "🧩 AI", "🔧 Tools", "🔐 Vault", "💰 Verbrauch", "📜 Logs")
 
     db_file = tmp_path / "ui_brain.db"
     monkeypatch.setenv("BRAIN_SQLITE_PATH", str(db_file))
@@ -93,10 +93,10 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert free_sync_cb.value is False
     assert not any("Ausgeschlossene Modelle erneut prüfen" in c.label for c in at.checkbox)
 
-    # 6 zustandslose Tabs (0-ms Client-Wechsel, F5-Persistenz via `?tab=...`): Sequencing (0), AI (1), Tools (2), Verbrauch (3), Vault (4), Logs (5)
+    # 6 AI-Brain-Tabs mit sofortigem Refresh bei Tab-Klick & F5-Persistenz: Sequencing (0), AI (1), Tools (2), Vault (3), Verbrauch (4), Logs (5)
     assert len(at.tabs) == 6
     ai_tc = at.get("tab_container")[0]
-    assert ai_tc.proto.tab_container.id == ""
+    assert "ai_brain_tabs" in ai_tc.proto.tab_container.id
     assert ai_tc.proto.tab_container.query_param_key == ""
     assert "ai_brain_tabs" in ai_tc.proto.id
 
@@ -149,7 +149,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert any("5000/5000/Mo" in str(val) for val in tools_df["Kontingent / Kosten"])
     assert any(b.key == "ai_tool_probe_btn" and b.label == "🧪 Testen" for b in at.tabs[2].button)
 
-    for non_vault_idx in (0, 1, 2, 3, 5):
+    for non_vault_idx in (0, 1, 2, 4, 5):
         assert not any("Missing Key" in b.label for b in at.tabs[non_vault_idx].button)
 
     # Free- & Paid-Tier API-Key-Felder im manuellen Modell-Formular (Tab 1) vorbereitet
@@ -157,8 +157,8 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "Free-Tier API-Key Env" in model_inputs
     assert "Paid-Tier API-Key Env (optional)" in model_inputs
 
-    # Tab 4 (Vault): kompakt ohne Modell-Auflistungen, mit Free/Paid/Tool-Keys & 1 Flotten-Key
-    vault_btn_keys = [b.key for b in at.tabs[4].button]
+    # Tab 3 (Vault): kompakt ohne Modell-Auflistungen, mit Free/Paid/Tool-Keys & 1 Flotten-Key
+    vault_btn_keys = [b.key for b in at.tabs[3].button]
     assert "ai_vault_row_btn_GEMINI_FREE_API_KEY" in vault_btn_keys
     assert "ai_vault_row_btn_GEMINI_PAID_API_KEY" in vault_btn_keys
     assert "ai_vault_row_btn_GEMINI_API_KEY" not in vault_btn_keys
@@ -169,11 +169,11 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "ai_vault_row_btn_SERPER_API_KEY" in vault_btn_keys
     assert "ai_vault_row_btn_BROWSERBASE_API_KEY" in vault_btn_keys
     assert "ai_fleet_issue_btn" in vault_btn_keys
-    assert any(b.label == "🔒 Secret sicher speichern / ersetzen" for b in at.tabs[4].button)
-    vault_captions = [c.value for c in at.tabs[4].caption]
+    assert any(b.label == "🔒 Secret sicher speichern / ersetzen" for b in at.tabs[3].button)
+    vault_captions = [c.value for c in at.tabs[3].caption]
     assert not any("Model:" in cap for cap in vault_captions)
     assert any(cap == "Nicht gesetzt" for cap in vault_captions)
-    vault_texts = [s.value for s in at.tabs[4].subheader] + vault_captions + [m.value for m in at.tabs[4].markdown]
+    vault_texts = [s.value for s in at.tabs[3].subheader] + vault_captions + [m.value for m in at.tabs[3].markdown]
     assert not any(name in txt for txt in vault_texts for name in ("News-Bot", "Research-Bot", "Alert-Bot", "alle 3 Apps"))
 
     # Tab 5 (Logs): generische Info-Texte ohne Check-Tab-Verweis und ohne feste 3-App-Namen
@@ -335,8 +335,8 @@ def test_ai_vault_tab_secret_dialog_and_three_app_token_management(
     assert not at.exception
     tab_id_before = at.get("tab_container")[0].proto.id
 
-    # 1. Im Vault-Tab (tabs[4]) Missing-Key anklicken -> Dialog öffnet sich, Tab-ID bleibt stabil
-    bb_btn = next(b for b in at.tabs[4].button if b.key == "ai_vault_row_btn_BROWSERBASE_API_KEY")
+    # 1. Im Vault-Tab (tabs[3]) Missing-Key anklicken -> Dialog öffnet sich, Tab-ID bleibt stabil
+    bb_btn = next(b for b in at.tabs[3].button if b.key == "ai_vault_row_btn_BROWSERBASE_API_KEY")
     at = bb_btn.click().run()
     assert not at.exception
     assert at.get("tab_container")[0].proto.id == tab_id_before
@@ -361,20 +361,20 @@ def test_ai_vault_tab_secret_dialog_and_three_app_token_management(
     import ai_brain
     from ai_brain import FLEET_CLIENT_ID
 
-    issue_btn = next(b for b in at.tabs[4].button if b.key == "ai_fleet_issue_btn")
+    issue_btn = next(b for b in at.tabs[3].button if b.key == "ai_fleet_issue_btn")
     at = issue_btn.click().run()
     assert not at.exception
     issued_info = at.session_state["ai_vault_issued_fleet_key"]
     issued_conn_key = str(issued_info["connection_key"])
     assert issued_conn_key.startswith("aib_")
     assert len(issued_conn_key) <= 32
-    assert any(f'AI_BRAIN_KEY = "{issued_conn_key}"' in c.value for c in at.tabs[4].code)
+    assert any(f'AI_BRAIN_KEY = "{issued_conn_key}"' in c.value for c in at.tabs[3].code)
 
     with ai_brain.connect(issued_conn_key, sqlite_path=db_file) as bot:
         assert bot.client_app_id == FLEET_CLIENT_ID
 
     # 3. Sperren über Vault-Button entzieht sofort den Zugriff für alle 3 Apps
-    revoke_btn = next(b for b in at.tabs[4].button if b.key == "ai_fleet_revoke_btn")
+    revoke_btn = next(b for b in at.tabs[3].button if b.key == "ai_fleet_revoke_btn")
     at = revoke_btn.click().run()
     assert not at.exception
     with pytest.raises(BrainAuthError):
@@ -524,15 +524,15 @@ def test_ai_vault_shows_gemini_env_redundancy_and_readonly_dialog_hint(
 
     at = AppTest.from_function(_app).run()
     assert not at.exception
-    assert any("App Settings → Secrets" in i.value for i in at.tabs[4].info)
+    assert any("App Settings → Secrets" in i.value for i in at.tabs[3].info)
     # Legacy-Hinweis im Vault ist wegklickbar
-    dismiss_legacy = next(b for b in at.tabs[4].button if b.key == "dismiss_btn_vault_legacy_gemini")
+    dismiss_legacy = next(b for b in at.tabs[3].button if b.key == "dismiss_btn_vault_legacy_gemini")
     at = dismiss_legacy.click().run()
     assert not at.exception
-    assert not any("App Settings → Secrets" in i.value for i in at.tabs[4].info)
+    assert not any("App Settings → Secrets" in i.value for i in at.tabs[3].info)
 
     # Klick auf Legacy GEMINI_API_KEY (stammt nur aus ENV/Secrets) zeigt klaren Hinweis statt Dialog-Lösch-Button
-    legacy_btn = next(b for b in at.tabs[4].button if b.key == "ai_vault_row_btn_GEMINI_API_KEY")
+    legacy_btn = next(b for b in at.tabs[3].button if b.key == "ai_vault_row_btn_GEMINI_API_KEY")
     at = legacy_btn.click().run()
     assert not at.exception
     assert not any(b.key == "ai_dlg_del_btn_GEMINI_API_KEY" for b in at.button)
@@ -840,7 +840,7 @@ def test_v028_f5_persistence_prominent_dismissible_sync_banner_and_css_overlap_f
     at_f5_ai = at_f5_ai.run()
     assert not at_f5_ai.exception
     assert "🧠 AI-Brain" in [h.value for h in at_f5_ai.header]
-    assert at_f5_ai.get("tab_container")[0].proto.tab_container.default_tab_index == 4
+    assert at_f5_ai.get("tab_container")[0].proto.tab_container.default_tab_index == 3
 
     at_f5_db = AppTest.from_function(_full_app)
     at_f5_db.query_params["page"] = "db"
@@ -926,7 +926,7 @@ def test_v029_reload_cache_zero_rerun_ai_tabs_vault_align_usd_and_portal_overlay
         assert not at_f5_dash.exception
         assert fleet_calls["count"] == 2
 
-        # 4. F5-Reload auf `?page=ai&tab=vault`: 0 Fleet-Checks, zustandslose Tabs (id == ""), öffnet direkt Tab 3 (Vault)
+        # 4. F5-Reload auf `?page=ai&tab=vault`: 0 Fleet-Checks, öffnet direkt Tab 3 (Vault)
         at_ai = AppTest.from_function(_full_app)
         at_ai.query_params["page"] = "ai"
         at_ai.query_params["tab"] = "vault"
@@ -935,8 +935,8 @@ def test_v029_reload_cache_zero_rerun_ai_tabs_vault_align_usd_and_portal_overlay
         assert fleet_calls["count"] == 2
         assert brain_creations["count"] == 1
         ai_tc = at_ai.get("tab_container")[0]
-        assert ai_tc.proto.tab_container.id == ""
-        assert ai_tc.proto.tab_container.default_tab_index == 4
+        assert "ai_brain_tabs" in ai_tc.proto.tab_container.id
+        assert ai_tc.proto.tab_container.default_tab_index == 3
 
         # 5. Aktionen in AI-Brain (Ablauf-Optionen / Filter) nutzen Cache + Lazy-Brain -> 0 neue Brain-/Vault-Instanziierungen!
         free_sync_cb = next(c for c in at_ai.checkbox if c.key == "ai_opt_free_only_sync")
@@ -951,8 +951,8 @@ def test_v029_reload_cache_zero_rerun_ai_tabs_vault_align_usd_and_portal_overlay
         assert brain_creations["count"] == 1
 
         # 6. Vault-Texte ohne Füllwort 'strikt', eindeutige Free/Paid-Icons (🌱 / 💰), keine Tier-Spalte
-        vault_captions = "\n".join(c.value for c in at_ai.tabs[4].caption)
-        vault_markdowns = "\n".join(m.value for m in at_ai.tabs[4].markdown)
+        vault_captions = "\n".join(c.value for c in at_ai.tabs[3].caption)
+        vault_markdowns = "\n".join(m.value for m in at_ai.tabs[3].markdown)
         assert "strikt" not in vault_captions.lower()
         assert "🌱 Free" in vault_markdowns
         assert "💰 Paid" in vault_markdowns
@@ -1043,16 +1043,16 @@ def test_v036_usage_tab_budget_controls_multimodal_sequences_and_zero_extra_brai
 
     invalidate_ai_ui_cache()
     try:
-        # 1. URL `?page=ai&tab=usage` öffnet direkt Tab 3 (`💰 Verbrauch`)
+        # 1. URL `?page=ai&tab=usage` öffnet direkt Tab 4 (`💰 Verbrauch`, hinter `🔐 Vault` & neben `📜 Logs`)
         at = AppTest.from_function(_admin_app)
         at.query_params["page"] = "ai"
         at.query_params["tab"] = "usage"
         at = at.run(timeout=15)
         assert not at.exception
         assert brain_creations["count"] == 1
-        assert at.get("tab_container")[0].proto.tab_container.default_tab_index == 3
+        assert at.get("tab_container")[0].proto.tab_container.default_tab_index == 4
 
-        usage_tab = at.tabs[3]
+        usage_tab = at.tabs[4]
         assert any("Paid-Verbrauch" in s.value for s in usage_tab.subheader)
         usage_metrics = {m.label: m.value for m in usage_tab.metric}
         assert usage_metrics["Heute"] == "$0.088"
@@ -1098,14 +1098,14 @@ def test_v036_usage_tab_budget_controls_multimodal_sequences_and_zero_extra_brai
         assert brain_creations["count"] == 1
 
         # 3. Admin speichert Budget-Regeln (Global Pause + $25 Limit + E-Mail-Alert) & DB übernimmt Werte persistent
-        assert not any(t.key == "ai_usage_alert_email" for t in at.tabs[3].text_input)
-        assert not any("Send Test Email" in b.label for b in at.tabs[3].button)
-        assert not any("Resend ready" in c.value for c in at.tabs[3].caption)
+        assert not any(t.key == "ai_usage_alert_email" for t in at.tabs[4].text_input)
+        assert not any("Send Test Email" in b.label for b in at.tabs[4].button)
+        assert not any("Resend ready" in c.value for c in at.tabs[4].caption)
 
-        paid_toggle = next(c for c in at.tabs[3].checkbox if c.key == "ai_usage_paid_enabled")
-        email_toggle = next(c for c in at.tabs[3].checkbox if c.key == "ai_usage_email_enabled")
-        limit_input = next(n for n in at.tabs[3].number_input if n.key == "ai_usage_monthly_limit")
-        save_btn = next(b for b in at.tabs[3].button if "Budget-Regeln speichern" in b.label)
+        paid_toggle = next(c for c in at.tabs[4].checkbox if c.key == "ai_usage_paid_enabled")
+        email_toggle = next(c for c in at.tabs[4].checkbox if c.key == "ai_usage_email_enabled")
+        limit_input = next(n for n in at.tabs[4].number_input if n.key == "ai_usage_monthly_limit")
+        save_btn = next(b for b in at.tabs[4].button if "Budget-Regeln speichern" in b.label)
         paid_toggle.set_value(False)
         email_toggle.set_value(True)
         limit_input.set_value(25.0)
@@ -1132,7 +1132,7 @@ def test_v036_usage_tab_budget_controls_multimodal_sequences_and_zero_extra_brai
 
         at_ro = AppTest.from_function(_ro_app).run(timeout=15)
         assert not at_ro.exception
-        ro_usage = at_ro.tabs[3]
+        ro_usage = at_ro.tabs[4]
         assert next(c for c in ro_usage.checkbox if c.key == "ai_usage_paid_enabled").disabled is True
         assert next(n for n in ro_usage.number_input if n.key == "ai_usage_monthly_limit").disabled is True
         assert next(b for b in ro_usage.button if "Budget-Regeln speichern" in b.label).disabled is True
@@ -1209,3 +1209,328 @@ def test_v036_usage_summary_and_cache_survive_streamlit_hot_reload_class_drift()
         models: list[object] = []
 
     assert _is_compatible_cached_state(BrainDashboardState(), statuses) is False
+
+
+
+def test_v040_usage_period_chart_strictly_chronological_and_distinct_periods(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifiziert v0.40.0: Keine verwürfelten Tage nach Heute->Zurück-Wechsel & klar unterscheidbare Zeiträume."""
+    import datetime
+    import json
+
+    from ai_brain import PaidUsageRow, create_brain_repository
+    from ai_brain.llm_runner import UsageEvent
+    from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
+    from src.ui.views.ai_usage_chart import (
+        build_period_chart_rows,
+        build_usage_vega_spec,
+        filter_rows_by_period,
+        format_period_summary_caption,
+    )
+    from streamlit.testing.v1 import AppTest
+
+    fixed_today = datetime.date(2026, 12, 8)
+    sample_rows = [
+        PaidUsageRow(
+            usage_date="2026-12-02",
+            caller_app="Research-Bot",
+            provider="google_gemini",
+            model_id="gemini-4-carbon",
+            tier="standard",
+            action="ask",
+            budget_kind="paid",
+            call_count=1,
+            input_tokens=1000,
+            output_tokens=400,
+            estimated_cost_usd=0.004,
+        ),
+        PaidUsageRow(
+            usage_date="2026-12-05",
+            caller_app="Research-Bot",
+            provider="google_gemini",
+            model_id="gemini-4-carbon",
+            tier="standard",
+            action="ask",
+            budget_kind="paid",
+            call_count=2,
+            input_tokens=3000,
+            output_tokens=1200,
+            estimated_cost_usd=0.018,
+        ),
+        PaidUsageRow(
+            usage_date="2026-12-07",
+            caller_app="Alert-Bot",
+            provider="google_gemini",
+            model_id="gemini-4-neon",
+            tier="deep",
+            action="ask",
+            budget_kind="paid",
+            call_count=6,
+            input_tokens=32000,
+            output_tokens=35000,
+            estimated_cost_usd=0.239,
+        ),
+        PaidUsageRow(
+            usage_date="2026-12-08",
+            caller_app="Research-Bot",
+            provider="google_gemini",
+            model_id="gemini-4-neon",
+            tier="deep",
+            action="ask",
+            budget_kind="paid",
+            call_count=18,
+            input_tokens=61300,
+            output_tokens=67800,
+            estimated_cost_usd=0.651,
+        ),
+    ]
+
+    # 1. Jeder der 5 Zeiträume liefert eine eigene, lückenlose und streng chronologische Zeitachse
+    rows_today = build_period_chart_rows(
+        filter_rows_by_period(sample_rows, "Heute", now=fixed_today), "Heute", now=fixed_today
+    )
+    rows_7d = build_period_chart_rows(
+        filter_rows_by_period(sample_rows, "7 Tage", now=fixed_today), "7 Tage", now=fixed_today
+    )
+    rows_month = build_period_chart_rows(
+        filter_rows_by_period(sample_rows, "Dieser Monat", now=fixed_today), "Dieser Monat", now=fixed_today
+    )
+    rows_30d = build_period_chart_rows(
+        filter_rows_by_period(sample_rows, "30 Tage", now=fixed_today), "30 Tage", now=fixed_today
+    )
+    rows_total = build_period_chart_rows(
+        filter_rows_by_period(sample_rows, "Gesamt", now=fixed_today), "Gesamt", now=fixed_today
+    )
+
+    assert [r["Tag"] for r in rows_today] == ["08.12."]
+    assert [r["Tag"] for r in rows_7d] == ["02.12.", "03.12.", "04.12.", "05.12.", "06.12.", "07.12.", "08.12."]
+    assert len(rows_month) == 31
+    assert rows_month[0]["Tag"] == "01.12."
+    assert rows_month[7]["Tag"] == "08.12."
+    assert rows_month[-1]["Tag"] == "31.12."
+    assert len(rows_30d) == 30
+    assert rows_30d[0]["Tag"] == "09.11."
+    assert rows_30d[-1]["Tag"] == "08.12."
+    assert [r["Tag"] for r in rows_total] == ["07.26", "08.26", "09.26", "10.26", "11.26", "12.26"]
+    assert rows_total[-1]["USD"] == 0.912
+
+    spec_month = build_usage_vega_spec(rows_month)
+    domain_month = spec_month["encoding"]["x"]["scale"]["domain"]
+    assert spec_month["encoding"]["x"]["sort"] == domain_month
+    assert domain_month.index("02.12.") < domain_month.index("05.12.") < domain_month.index("07.12.") < domain_month.index("08.12.")
+
+    cap_today = format_period_summary_caption(
+        filter_rows_by_period(sample_rows, "Heute", now=fixed_today), sample_rows, "Heute", now=fixed_today
+    )
+    cap_month = format_period_summary_caption(
+        filter_rows_by_period(sample_rows, "Dieser Monat", now=fixed_today), sample_rows, "Dieser Monat", now=fixed_today
+    )
+    assert "$0.651" in cap_today and "08.12.2026" in cap_today
+    assert "$0.912" in cap_month and "01.12. – 31.12.2026" in cap_month
+
+    # 2. AppTest: Wechsel Dieser Monat -> Heute -> Dieser Monat wirbelt Tage NICHT durcheinander
+    brain_db = tmp_path / "chron_usage.db"
+    now_utc = datetime.datetime.now(datetime.UTC)
+    earlier_utc = (
+        now_utc - datetime.timedelta(days=2)
+        if now_utc.day > 2
+        else now_utc + datetime.timedelta(seconds=1)
+    )
+    repo = create_brain_repository(sqlite_path=brain_db)
+    for ts_val, cost_val in ((earlier_utc, 0.12), (now_utc, 0.34)):
+        repo.record_usage_events(
+            caller_app="Research-Bot",
+            tier="standard",
+            action="ask",
+            events=[
+                UsageEvent(
+                    provider="google_gemini",
+                    model_id="gemini-4-carbon",
+                    is_paid=True,
+                    input_tokens=2000,
+                    output_tokens=800,
+                    thought_tokens=0,
+                    cost_usd=cost_val,
+                )
+            ],
+            now=ts_val,
+        )
+    repo.close()
+    monkeypatch.setenv("BRAIN_SQLITE_PATH", str(brain_db))
+    monkeypatch.setenv("GEMINI_PAID_API_KEY", "AIzaSyChronTest")
+    invalidate_ai_ui_cache()
+
+    def _app() -> None:
+        import os
+
+        from src.config.settings import AppSettings
+        from src.domain.enums import AuthRole
+        from src.ui.views.ai_view import render_ai_view
+
+        render_ai_view(AppSettings(brain_sqlite_path=os.environ["BRAIN_SQLITE_PATH"]), role=AuthRole.ADMIN)
+
+    at = AppTest.from_function(_app).run(timeout=15)
+    assert not at.exception
+    usage_tab = at.tabs[4]
+    spec_initial = json.loads(usage_tab.get("vega_lite_chart")[0].proto.spec)
+    domain_initial = spec_initial["encoding"]["x"]["scale"]["domain"]
+
+    radio = next(r for r in usage_tab.radio if r.key == "ai_usage_period_filter")
+    at = radio.set_value("Heute").run(timeout=15)
+    assert not at.exception
+    spec_today = json.loads(at.tabs[4].get("vega_lite_chart")[0].proto.spec)
+    assert len(spec_today["encoding"]["x"]["scale"]["domain"]) == 1
+
+    radio_back = next(r for r in at.tabs[4].radio if r.key == "ai_usage_period_filter")
+    at = radio_back.set_value("Dieser Monat").run(timeout=15)
+    assert not at.exception
+    spec_after = json.loads(at.tabs[4].get("vega_lite_chart")[0].proto.spec)
+    assert spec_after["encoding"]["x"]["scale"]["domain"] == domain_initial
+    assert spec_after["encoding"]["x"]["sort"] == domain_initial
+
+
+def test_v040_tab_order_instant_refresh_on_tab_click_and_live_poller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifiziert v0.40.0: Verbrauch hinter Vault (neben Logs), Refresh beim Tab-Klick & 30s Live-Poller."""
+    import datetime
+
+    from ai_brain import BrainAccessLogEntry, create_brain_repository
+    from ai_brain.llm_runner import UsageEvent
+    from src.ui.views.ai_live_poller import poll_ai_live_updates
+    from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
+    from src.ui.views.ai_view import AI_TAB_LABELS, AI_TAB_SLUGS
+    from streamlit.testing.v1 import AppTest
+
+    assert AI_TAB_LABELS == (
+        "🎯 Sequencing",
+        "🧩 AI",
+        "🔧 Tools",
+        "🔐 Vault",
+        "💰 Verbrauch",
+        "📜 Logs",
+    )
+    assert AI_TAB_SLUGS == ("seq", "ai", "tools", "vault", "usage", "logs")
+
+    brain_db = tmp_path / "live_tab_refresh.db"
+    monkeypatch.setenv("BRAIN_SQLITE_PATH", str(brain_db))
+    monkeypatch.setenv("GEMINI_PAID_API_KEY", "AIzaSyLiveRefreshKey")
+    invalidate_ai_ui_cache()
+
+    def _app() -> None:
+        import os
+
+        from src.config.settings import AppSettings
+        from src.domain.enums import AuthRole
+        from src.ui.views.ai_view import render_ai_view
+
+        render_ai_view(AppSettings(brain_sqlite_path=os.environ["BRAIN_SQLITE_PATH"]), role=AuthRole.ADMIN)
+
+    # 1. Start auf Tab 0 (Sequencing): Verbrauch ist noch $0.00 und Logs sind leer; Frische-Anzeige aktiv
+    at = AppTest.from_function(_app).run(timeout=15)
+    assert not at.exception
+    assert any("Stand:" in c.value and "Auto-Refresh (30s)" in c.value for c in at.caption)
+    metrics_before = {m.label: m.value for m in at.tabs[4].metric}
+    assert metrics_before["Heute"] == "$0.00"
+    log_metrics_before = {m.label: m.value for m in at.tabs[5].metric}
+    assert log_metrics_before["Zugriffe"] == "0"
+
+    # 2. Hintergrund-Bot schreibt Paid-Verbrauch & Log in die DB -> Klick/Wechsel auf Tab `💰 Verbrauch` lädt sofort neu!
+    now_utc = datetime.datetime.now(datetime.UTC)
+    repo = create_brain_repository(sqlite_path=brain_db)
+    repo.record_usage_events(
+        caller_app="Alert-Bot",
+        tier="fast",
+        action="ask",
+        events=[
+            UsageEvent(
+                provider="google_gemini",
+                model_id="gemini-4-carbon",
+                is_paid=True,
+                input_tokens=4000,
+                output_tokens=1000,
+                thought_tokens=0,
+                cost_usd=0.055,
+            )
+        ],
+        now=now_utc,
+    )
+    repo.append_access_log(
+        BrainAccessLogEntry(
+            id="log_live_1",
+            created_at=now_utc.isoformat(timespec="seconds"),
+            caller_app="Alert-Bot",
+            environment="GitHub Actions",
+            action="ask",
+            tier="fast",
+            budget_mode="paid",
+            status="Success",
+            latency_ms=310,
+            model_used="gemini-4-carbon",
+            input_tokens=4000,
+            output_tokens=1000,
+            estimated_cost_usd=0.055,
+            summary="Live Check",
+        )
+    )
+    repo.close()
+
+    at.session_state["ai_brain_tabs"] = "💰 Verbrauch"
+    at = at.run(timeout=15)
+    assert not at.exception
+    assert at.query_params["tab"] == "usage"
+    metrics_after = {m.label: m.value for m in at.tabs[4].metric}
+    assert metrics_after["Heute"] == "$0.055"
+
+    # Wechsel direkt daneben auf `📜 Logs` zeigt ebenfalls sofort den neuen Log-Eintrag
+    at.session_state["ai_brain_tabs"] = "📜 Logs"
+    at = at.run(timeout=15)
+    assert not at.exception
+    assert at.query_params["tab"] == "logs"
+    log_metrics_after = {m.label: m.value for m in at.tabs[5].metric}
+    assert log_metrics_after["Zugriffe"] == "1"
+
+    # Manueller Refresh-Button im Verbrauch-Tab funktioniert ebenfalls fehlerfrei
+    refresh_usage_btn = next(b for b in at.tabs[4].button if b.key == "ai_usage_refresh_btn")
+    at = refresh_usage_btn.click().run(timeout=15)
+    assert not at.exception
+
+    # 3. Hintergrund-Live-Poller (`poll_ai_live_updates`) erkennt DB-Änderungen & pausiert bei offenem Vault-Dialog
+    settings = AppSettings(brain_sqlite_path=str(brain_db))
+    fake_state: dict[str, Any] = {
+        "_ai_rendered_checked_at": datetime.datetime.now(datetime.UTC),
+    }
+    with patch("streamlit.session_state", fake_state):
+        # Erster Poll befüllt Session-Cache -> data_changed=True
+        assert poll_ai_live_updates(settings) is True
+        # Zweiter Poll ohne DB-Änderung innerhalb der Frische-Schwelle -> kein unnötiger Rerun
+        fake_state["_ai_rendered_checked_at"] = datetime.datetime.now(datetime.UTC)
+        assert poll_ai_live_updates(settings) is False
+        # Offener Secret-Dialog pausiert Hintergrund-Polling
+        fake_state["ai_active_dialog_env"] = "GEMINI_PAID_API_KEY"
+        assert poll_ai_live_updates(settings) is False
+        fake_state.pop("ai_active_dialog_env")
+
+        # Neuer DB-Eintrag wird vom Poller sofort erkannt -> True
+        repo2 = create_brain_repository(sqlite_path=brain_db)
+        repo2.record_usage_events(
+            caller_app="Research-Bot",
+            tier="deep",
+            action="ask",
+            events=[
+                UsageEvent(
+                    provider="google_gemini",
+                    model_id="gemini-4-neon",
+                    is_paid=True,
+                    input_tokens=1000,
+                    output_tokens=500,
+                    thought_tokens=0,
+                    cost_usd=0.020,
+                )
+            ],
+            now=now_utc,
+        )
+        repo2.close()
+        assert poll_ai_live_updates(settings) is True
+    invalidate_ai_ui_cache()

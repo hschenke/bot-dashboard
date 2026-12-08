@@ -12,6 +12,7 @@ from src.config.constants import FAST_POLL_INTERVAL_SECONDS, STEADY_POLL_INTERVA
 from src.domain.enums import WorkflowRunState
 from src.domain.models import AppFleetSnapshot
 from src.ui.fleet_cache import get_cached_fleet_by_key, is_revalidating, set_cached_fleet
+from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
 from src.ui.views.overview_feedback import build_wake_feedback, build_worker_feedback
 
 _ACTIVE_WORKER_STATES = {WorkflowRunState.QUEUED, WorkflowRunState.RUNNING}
@@ -186,6 +187,7 @@ def poll_live_updates(coordinator: FleetCheckCoordinator, *, fast_only: bool) ->
     if changed_indices:
         st.session_state["_persist_snapshot_indices"] = changed_indices
         _refresh_feedback_on_change(current, new_snapshots, changed_indices)
+        invalidate_ai_ui_cache()
     return True
 
 

@@ -14,6 +14,7 @@ from src.domain.models import AppFleetSnapshot
 from src.storage.repository import SqlDashboardRepository
 from src.ui.fleet_cache import set_cached_fleet
 from src.ui.task_overlay import run_with_task_overlay
+from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
 from src.ui.views.overview_feedback import (
     build_wake_feedback,
     build_worker_feedback,
@@ -63,6 +64,7 @@ def run_check_all_action(
         st.session_state["fleet_snapshots"] = snapshots
         st.session_state["fleet_discovery_error"] = disc_err
         _sync_fleet_cache(snapshots, disc_err)
+        invalidate_ai_ui_cache()
         st.session_state.pop("overview_feedback", None)
     except Exception as exc:  # noqa: BLE001
         st.session_state["overview_feedback"] = {

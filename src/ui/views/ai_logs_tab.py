@@ -1,4 +1,4 @@
-"""AI-Brain Tab 5 (Logs): Zugriffsprotokoll inkl. Paid-Verbrauch & automatischer 90-Tage-Bereinigung."""
+"""AI-Brain Tab 6 (Logs): Zugriffsprotokoll inkl. Paid-Verbrauch & automatischer 90-Tage-Bereinigung."""
 
 from __future__ import annotations
 

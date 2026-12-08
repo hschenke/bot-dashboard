@@ -64,6 +64,8 @@ def _resolve_active_page() -> str:
 def _select_nav_page(page_key: str) -> None:
     """Button-Callback (`on_click`): wechselt die Seite in genau einem Render-Durchlauf."""
     st.session_state["active_page"] = page_key
+    if page_key == "ai":
+        invalidate_ai_ui_cache()
     _sync_page_query_params(page_key)
 
 

@@ -71,6 +71,12 @@ FLEET_STALE_BADGE_SECONDS: float = 900.0
 FAST_POLL_INTERVAL_SECONDS: int = 6
 STEADY_POLL_INTERVAL_SECONDS: int = 300
 
+# AI-Brain UI-Cache, Frische-Anzeige & Live-Polling (Verbrauch & Logs)
+AI_UI_CACHE_TTL_SECONDS: float = 30.0
+AI_STALE_BADGE_SECONDS: float = 180.0
+AI_LIVE_POLL_INTERVAL_SECONDS: int = 30
+AI_FRESHNESS_RERUN_SECONDS: float = 55.0
+
 # Resend E-Mail-Benachrichtigungen für Speicherlimits
 RESEND_API_URL: str = "https://api.resend.com/emails"
 RESEND_TIMEOUT_SECONDS: float = 15.0

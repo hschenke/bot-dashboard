@@ -1,8 +1,7 @@
-"""AI-Brain Tab 4 (Verbrauch): Paid-Kostenübersicht, Aufschlüsselung & Budget-Schutz."""
+"""AI-Brain Tab 5 (Verbrauch): Paid-Kostenübersicht, Aufschlüsselung & Budget-Schutz."""
 
 from __future__ import annotations
 
-import datetime
 from collections.abc import Callable
 
 import streamlit as st
@@ -17,40 +16,31 @@ from ai_brain import (
 )
 
 from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
-
-_PERIOD_OPTIONS: tuple[str, ...] = (
-    "Heute",
-    "7 Tage",
-    "Dieser Monat",
-    "30 Tage",
-    "Gesamt",
+from src.ui.views.ai_usage_chart import (
+    PERIOD_OPTIONS as _PERIOD_OPTIONS,
+)
+from src.ui.views.ai_usage_chart import (
+    filter_rows_by_period as _filter_rows_by_period,
+)
+from src.ui.views.ai_usage_chart import (
+    format_period_summary_caption,
+    render_usage_period_chart,
+)
+from src.ui.views.ai_usage_chart import (
+    format_short_date as _format_short_date,
+)
+from src.ui.views.ai_usage_chart import (
+    format_tokens as _format_tokens,
+)
+from src.ui.views.ai_usage_chart import (
+    format_usd as _format_usd,
 )
 
-
-def _format_usd(amount: float) -> str:
-    if amount <= 0.0:
-        return "$0.00"
-    if amount < 0.001:
-        return f"${amount:.4f}"
-    if amount < 1.0:
-        return f"${amount:.3f}"
-    return f"${amount:.2f}"
-
-
-def _format_short_date(iso_date: str, *, include_year: bool = False) -> str:
-    try:
-        dt = datetime.date.fromisoformat(iso_date.strip()[:10])
-        return dt.strftime("%d.%m.%y" if include_year else "%d.%m.")
-    except ValueError:
-        return iso_date
-
-
-def _format_tokens(total: int) -> str:
-    if total >= 1_000_000:
-        return f"{total / 1_000_000:.2f}M"
-    if total >= 1_000:
-        return f"{total / 1_000:.1f}k"
-    return str(total)
+__all__ = [
+    "_format_short_date",
+    "build_paid_usage_summary_from_state",
+    "render_usage_tab",
+]
 
 
 def build_paid_usage_summary_from_state(
@@ -104,27 +94,13 @@ def build_paid_usage_summary_from_state(
     )
 
 
-def _filter_rows_by_period(rows: list[PaidUsageRow], period: str) -> list[PaidUsageRow]:
-    now = datetime.datetime.now(datetime.UTC)
-    if period == "Heute":
-        today_str = now.strftime("%Y-%m-%d")
-        return [r for r in rows if r.usage_date == today_str]
-    if period == "7 Tage":
-        cutoff = (now - datetime.timedelta(days=6)).strftime("%Y-%m-%d")
-        return [r for r in rows if r.usage_date >= cutoff]
-    if period == "Dieser Monat":
-        month_prefix = now.strftime("%Y-%m")
-        return [r for r in rows if r.usage_date.startswith(month_prefix)]
-    if period == "30 Tage":
-        cutoff = (now - datetime.timedelta(days=29)).strftime("%Y-%m-%d")
-        return [r for r in rows if r.usage_date >= cutoff]
-    return list(rows)
-
-
 def _render_status_and_kpis(summary: PaidUsageSummary) -> None:
     pol = summary.budget_policy
     if not summary.paid_keys_configured:
-        st.info("⚪ **No Paid Keys** — Hinterlege einen `*_PAID_API_KEY` unter **🔐 Vault**, um Paid in Fast/Standard/Deep zu aktivieren.")
+        st.info(
+            "⚪ **No Paid Keys** — Hinterlege einen `*_PAID_API_KEY` unter **🔐 Vault**, "
+            "um Paid in Fast/Standard/Deep zu aktivieren."
+        )
     elif not pol.paid_enabled:
         st.warning("⏸️ **Paused** — Paid-Modelle sind aktuell pausiert (alle Modi laufen kostenfrei auf Free).")
     elif not summary.is_paid_active:
@@ -190,7 +166,10 @@ def _render_budget_controls(
                     value=bool(policy.email_enabled),
                     key="ai_usage_email_enabled",
                     disabled=not is_admin,
-                    help="Sendet bei Überschreitung der Warnschwelle eine E-Mail via Resend an `EMAIL_TO` (max. 1× pro 24h je Stufe).",
+                    help=(
+                        "Sendet bei Überschreitung der Warnschwelle eine E-Mail via Resend "
+                        "an `EMAIL_TO` (max. 1× pro 24h je Stufe)."
+                    ),
                 )
             c_lim, c_warn = st.columns(2)
             with c_lim:
@@ -284,6 +263,10 @@ def render_usage_tab(
     _render_status_and_kpis(summary)
     _render_budget_controls(brain, summary.budget_policy, is_admin=is_admin)
 
+    if st.button("🔄 Aktualisieren", key="ai_usage_refresh_btn", width="stretch"):
+        invalidate_ai_ui_cache()
+        st.rerun()
+
     period = st.radio(
         "Zeitraum",
         options=list(_PERIOD_OPTIONS),
@@ -293,62 +276,12 @@ def render_usage_tab(
         key="ai_usage_period_filter",
     )
     filtered = _filter_rows_by_period(summary.rows, period)
+    st.caption(format_period_summary_caption(filtered, summary.rows, period))
     if not filtered:
         st.info("Für diesen Zeitraum liegen noch keine Paid-Verbrauchsdaten vor.")
         return
 
-    daily_totals: dict[str, float] = {}
-    for r in filtered:
-        daily_totals[r.usage_date] = round(daily_totals.get(r.usage_date, 0.0) + r.estimated_cost_usd, 6)
-    if daily_totals:
-        multi_year = len({d[:4] for d in daily_totals}) > 1
-        chart_rows = [
-            {"Tag": _format_short_date(d, include_year=multi_year), "Datum": d, "USD": v}
-            for d, v in sorted(daily_totals.items())
-        ]
-        st.vega_lite_chart(
-            chart_rows,
-            {
-                "mark": {
-                    "type": "bar",
-                    "cornerRadiusTopLeft": 4,
-                    "cornerRadiusTopRight": 4,
-                    "color": "#60a5fa",
-                    "maxBandSize": 42,
-                },
-                "encoding": {
-                    "x": {
-                        "field": "Tag",
-                        "type": "ordinal",
-                        "sort": None,
-                        "axis": {
-                            "title": None,
-                            "labelAngle": 0,
-                            "labelOverlap": "greedy",
-                            "labelPadding": 6,
-                            "ticks": False,
-                        },
-                    },
-                    "y": {
-                        "field": "USD",
-                        "type": "quantitative",
-                        "axis": {
-                            "title": None,
-                            "format": "$.3~f",
-                            "tickCount": 4,
-                            "gridOpacity": 0.25,
-                        },
-                    },
-                    "tooltip": [
-                        {"field": "Datum", "title": "Datum"},
-                        {"field": "USD", "title": "Kosten", "format": "$.4f"},
-                    ],
-                },
-                "config": {"view": {"stroke": None}},
-            },
-            width="stretch",
-            height=150,
-        )
+    render_usage_period_chart(filtered, period)
 
     usd_cfg = {"Kosten (USD)": st.column_config.NumberColumn("Kosten (USD)", format="$%.4f")}
     st.markdown("**Nach App**")

@@ -12,12 +12,15 @@ from src.config.settings import AppSettings
 from src.domain.enums import AuthRole
 from src.ui.notifications import emit_toast, render_dismissible_alert
 from src.ui.task_overlay import render_tab_url_sync_bridge
+from src.ui.views.ai_live_poller import is_ai_swr_pending, render_ai_live_poller
 from src.ui.views.ai_logs_tab import render_logs_tab
 from src.ui.views.ai_models_tab import render_models_tab
 from src.ui.views.ai_secret_dialog import render_active_secret_dialog
 from src.ui.views.ai_sequences_tab import render_sequences_tab
 from src.ui.views.ai_task_overlay import (
+    format_ai_freshness_caption,
     format_pipeline_feedback,
+    get_ai_ui_checked_at,
     invalidate_ai_ui_cache,
     load_cached_ui_state_for_settings,
     render_instant_overlay_bridge,
@@ -30,19 +33,20 @@ from src.ui.views.ai_vault_tab import render_vault_tab
 AI_TAB_SEQ = "🎯 Sequencing"
 AI_TAB_MODELS = "🧩 AI"
 AI_TAB_TOOLS = "🔧 Tools"
-AI_TAB_USAGE = "💰 Verbrauch"
 AI_TAB_VAULT = "🔐 Vault"
+AI_TAB_USAGE = "💰 Verbrauch"
 AI_TAB_LOGS = "📜 Logs"
 AI_TAB_LABELS: tuple[str, ...] = (
     AI_TAB_SEQ,
     AI_TAB_MODELS,
     AI_TAB_TOOLS,
-    AI_TAB_USAGE,
     AI_TAB_VAULT,
+    AI_TAB_USAGE,
     AI_TAB_LOGS,
 )
-AI_TAB_SLUGS: tuple[str, ...] = ("seq", "ai", "tools", "usage", "vault", "logs")
+AI_TAB_SLUGS: tuple[str, ...] = ("seq", "ai", "tools", "vault", "usage", "logs")
 _AI_SLUG_TO_LABEL: dict[str, str] = dict(zip(AI_TAB_SLUGS, AI_TAB_LABELS, strict=True))
+_AI_LABEL_TO_SLUG: dict[str, str] = dict(zip(AI_TAB_LABELS, AI_TAB_SLUGS, strict=True))
 
 
 class _LazyDashboardBrain:
@@ -66,6 +70,27 @@ class _LazyDashboardBrain:
             self._brain = None
 
 
+def _sync_ai_tab_query_param(tab_label: str) -> None:
+    """Synchronisiert den aktiven AI-Tab serverseitig mit `?tab=<slug>` für F5-Reloads."""
+    slug = _AI_LABEL_TO_SLUG.get(tab_label, "")
+    if not slug or slug == AI_TAB_SLUGS[0]:
+        if "tab" in st.query_params:
+            del st.query_params["tab"]
+    elif st.query_params.get("tab") != slug:
+        st.query_params["tab"] = slug
+    if "ai_brain_tabs" in st.query_params:
+        del st.query_params["ai_brain_tabs"]
+
+
+def _on_ai_tab_change() -> None:
+    """Verwirft den UI-Cache sofort beim Klick auf ein AI-Brain-Tab für Live-Daten-Aktualität."""
+    invalidate_ai_ui_cache()
+    selected = str(st.session_state.get("ai_brain_tabs") or "")
+    if selected:
+        st.session_state["_ai_last_active_tab"] = selected
+        _sync_ai_tab_query_param(selected)
+
+
 def _resolve_default_ai_tab() -> str:
     """Liest den gewünschten AI-Tab beim F5-Neuladen aus `?tab=<slug>` (oder Legacy `?ai_brain_tabs=...`)."""
     raw = str(st.query_params.get("tab") or st.query_params.get("ai_brain_tabs") or "").strip()
@@ -77,15 +102,29 @@ def _resolve_default_ai_tab() -> str:
 
 
 def _open_ai_tabs() -> tuple[object, ...]:
-    """Rendert die 6 zustandslosen AI-Brain-Tabs (0-ms Client-Wechsel, F5-fest via `?tab=...`)."""
+    """Rendert die 6 AI-Brain-Tabs mit sofortigem Daten-Refresh beim Tab-Klick & F5-Persistenz."""
     default_tab = _resolve_default_ai_tab()
     try:
-        return tuple(st.tabs(list(AI_TAB_LABELS), default=default_tab, key="ai_brain_tabs"))
+        tabs = tuple(
+            st.tabs(
+                list(AI_TAB_LABELS),
+                default=default_tab,
+                key="ai_brain_tabs",
+                on_change=_on_ai_tab_change,
+            )
+        )
     except TypeError:
         try:
-            return tuple(st.tabs(list(AI_TAB_LABELS), key="ai_brain_tabs"))
+            tabs = tuple(st.tabs(list(AI_TAB_LABELS), default=default_tab, key="ai_brain_tabs"))
         except TypeError:
-            return tuple(st.tabs(list(AI_TAB_LABELS)))
+            try:
+                tabs = tuple(st.tabs(list(AI_TAB_LABELS), key="ai_brain_tabs"))
+            except TypeError:
+                tabs = tuple(st.tabs(list(AI_TAB_LABELS)))
+    current = str(st.session_state.get("ai_brain_tabs") or "")
+    if current:
+        st.session_state["_ai_last_active_tab"] = current
+    return tabs
 
 
 def _flash(level: str, message: str, *, persistent: bool = False) -> None:
@@ -163,9 +202,16 @@ def _run_pipeline_action(
 
 
 def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> None:
-    """Rendert das zentrale AI-Brain zur Modell-, Tool-, Vault- & Sequenz-Steuerung."""
+    """Rendert das zentrale AI-Brain zur Modell-, Tool-, Vault-, Verbrauchs- & Log-Steuerung."""
     st.header("🧠 AI-Brain")
     is_admin = role == AuthRole.ADMIN
+    active_tab = str(st.session_state.get("ai_brain_tabs") or "")
+    prev_tab = str(st.session_state.get("_ai_last_active_tab") or "")
+    if active_tab and prev_tab and active_tab != prev_tab:
+        invalidate_ai_ui_cache()
+        st.session_state["_ai_last_active_tab"] = active_tab
+        _sync_ai_tab_query_param(active_tab)
+
     lazy_brain = _LazyDashboardBrain(settings)
     brain: Any = lazy_brain
     try:
@@ -232,10 +278,18 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
             )
 
         _render_feedback_banner()
+        checked_at = get_ai_ui_checked_at(settings)
+        st.session_state["_ai_rendered_checked_at"] = checked_at
+        st.caption(
+            format_ai_freshness_caption(
+                checked_at,
+                is_revalidating=is_ai_swr_pending(settings),
+            )
+        )
         if not is_admin:
             st.caption("Modus: Read-Only")
 
-        tab_seq, tab_mod, tab_tool, tab_usage, tab_vault, tab_logs = _open_ai_tabs()
+        tab_seq, tab_mod, tab_tool, tab_vault, tab_usage, tab_logs = _open_ai_tabs()
         with tab_seq:
             render_sequences_tab(brain, is_admin=is_admin, models=models, tools=tools, sequences=seqs)
         with tab_mod:
@@ -247,6 +301,13 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 tools=tools,
                 usage_quotas=ui_state.usage_quotas,
             )
+        with tab_vault:
+            render_vault_tab(
+                brain,
+                is_admin=is_admin,
+                statuses=secret_statuses,
+                fleet_client_record=ui_state.fleet_client,
+            )
         with tab_usage:
             render_usage_tab(
                 brain,
@@ -254,13 +315,6 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 usage_daily=ui_state.usage_daily,
                 budget_policy=ui_state.paid_budget_policy,
                 secret_statuses=secret_statuses,
-            )
-        with tab_vault:
-            render_vault_tab(
-                brain,
-                is_admin=is_admin,
-                statuses=secret_statuses,
-                fleet_client_record=ui_state.fleet_client,
             )
         with tab_logs:
             render_logs_tab(brain, is_admin=is_admin, access_logs=ui_state.access_logs)
@@ -270,3 +324,4 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
         lazy_brain.close()
 
     render_active_secret_dialog(settings, is_admin=is_admin, secret_statuses=secret_statuses)
+    render_ai_live_poller(settings)
