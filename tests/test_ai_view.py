@@ -1097,12 +1097,16 @@ def test_v036_usage_tab_budget_controls_multimodal_sequences_and_zero_extra_brai
         assert not at.exception
         assert brain_creations["count"] == 1
 
-        # 3. Admin speichert Budget-Regeln (Global Pause + $25 Limit) & DB übernimmt Werte persistent
+        # 3. Admin speichert Budget-Regeln (Global Pause + $25 Limit + E-Mail-Alert) & DB übernimmt Werte persistent
         paid_toggle = next(c for c in at.tabs[3].checkbox if c.key == "ai_usage_paid_enabled")
+        email_toggle = next(c for c in at.tabs[3].checkbox if c.key == "ai_usage_email_enabled")
         limit_input = next(n for n in at.tabs[3].number_input if n.key == "ai_usage_monthly_limit")
+        email_input = next(t for t in at.tabs[3].text_input if t.key == "ai_usage_alert_email")
         save_btn = next(b for b in at.tabs[3].button if "Budget-Regeln speichern" in b.label)
         paid_toggle.set_value(False)
+        email_toggle.set_value(True)
         limit_input.set_value(25.0)
+        email_input.set_value("budget-alert@example.com")
         at = save_btn.click().run()
         assert not at.exception
 
@@ -1110,6 +1114,8 @@ def test_v036_usage_tab_budget_controls_multimodal_sequences_and_zero_extra_brai
         pol: PaidBudgetPolicy = check_brain.get_paid_budget_policy()
         assert pol.paid_enabled is False
         assert pol.monthly_limit_usd == 25.0
+        assert pol.email_enabled is True
+        assert pol.alert_email == "budget-alert@example.com"
         check_brain.close()
 
         # 4. Read-Only Nutzer sieht Budget-Steuerelemente deaktiviert

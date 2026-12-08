@@ -550,23 +550,19 @@ def test_apptest_mobile_first_overview_multi_workflow_and_db_view() -> None:
     at = AppTest.from_function(_app).run(timeout=15)
     assert not at.exception
 
-    # Keine Overview-KPI-Boxen (nur 4 Pool-KPIs + 4 DB-Tab-Metriken von Multi Workflow App)
+    # Keine Overview-KPI-Boxen und keine Pool-KPI-Boxen (nur 4 DB-Tab-Metriken von Multi Workflow App)
     metric_labels = [m.label for m in at.metric]
     assert "Apps Online" not in metric_labels
     assert "Apps Awake" not in metric_labels
     assert "DBs Online" not in metric_labels
+    assert "Turso DBs" not in metric_labels
     assert metric_labels == [
-        "Turso DBs",
-        "Total Rows",
-        "Total Storage",
-        "Open Issues",
         "DB Status",
         "Total Rows",
         "Active Items",
         "Storage",
     ]
-    assert at.metric[2].value == "256.0 KB"
-    assert at.metric[7].value == "256.0 KB"
+    assert at.metric[3].value == "256.0 KB"
 
     # Keine Health-Tabelle auf der Startseite (nur 1 Tabelle: Turso-DB-Übersicht)
     assert len(at.table) == 1
@@ -1018,12 +1014,9 @@ def test_apptest_turso_db_storage_alerts_and_limit_expander(
 
     db_file = tmp_path / "turso_policy_test.db"
     monkeypatch.setenv("TURSO_TEST_DB_PATH", str(db_file))
-    monkeypatch.setenv("ALERT_SMTP_HOST", "smtp.example.com")
-    monkeypatch.setenv("ALERT_SMTP_PORT", "587")
-    monkeypatch.setenv("ALERT_SMTP_USER", "alerts@example.com")
-    monkeypatch.setenv("ALERT_SMTP_PASSWORD", "test-smtp-pass")
-    monkeypatch.setenv("ALERT_EMAIL_FROM", "alerts@example.com")
-    monkeypatch.setenv("ALERT_EMAIL_TO", "default@example.com")
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key_123")
+    monkeypatch.setenv("EMAIL_FROM", "Holli Dashboard <onboarding@resend.dev>")
+    monkeypatch.setenv("EMAIL_TO", "default@example.com")
     seed_repo = SqlDashboardRepository(SqliteExecutor(db_file))
     seed_repo.set_storage_limit_policy(
         DbStorageLimitPolicy(limit_mb=1.0, warning_threshold_pct=80, warnings_enabled=True)
@@ -1126,19 +1119,24 @@ def test_apptest_turso_db_storage_alerts_and_limit_expander(
     finally:
         verify_repo.close()
 
-    # Test-E-Mail-Button im Expander versendet Test-E-Mail via SMTP
-    import smtplib
+    # Test-E-Mail-Button im Expander versendet Test-E-Mail via Resend
+    import requests
 
-    fake_smtp = MagicMock()
-    fake_smtp.__enter__.return_value = fake_smtp
-    fake_smtp.__exit__.return_value = False
-    monkeypatch.setattr(smtplib, "SMTP", lambda *_a, **_kw: fake_smtp)
+    sent_calls: list[dict[str, Any]] = []
+
+    def _fake_post(url: str, *, json: dict[str, Any], **_kw: Any) -> MagicMock:
+        assert url == "https://api.resend.com/emails"
+        sent_calls.append(json)
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(requests, "post", _fake_post)
     test_email_btn = next(b for b in at.button if "Send Test Email" in b.label)
     at = test_email_btn.click().run(timeout=15)
     assert not at.exception
-    fake_smtp.send_message.assert_called_once()
-    sent_msg = fake_smtp.send_message.call_args.args[0]
-    assert sent_msg["To"] == "owner@example.com"
-    assert "Test Alert" in sent_msg["Subject"]
+    assert len(sent_calls) == 1
+    assert sent_calls[0]["to"] == ["owner@example.com"]
+    assert "Test Alert" in sent_calls[0]["subject"]
 
 

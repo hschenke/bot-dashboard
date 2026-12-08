@@ -1,4 +1,4 @@
-"""Tests für SMTP-E-Mail-Warnungen bei Turso-Speicherlimits (Cooldown, Eskalation, CLI & SSL)."""
+"""Tests für Resend-E-Mail-Warnungen (Turso-Speicherlimit & AI-Budgetlimit)."""
 
 from __future__ import annotations
 
@@ -6,11 +6,19 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
+from ai_brain import PaidBudgetPolicy
+from src.checks.ai_budget_alerts import (
+    dispatch_ai_budget_alert_email_if_needed,
+    evaluate_ai_budget_level,
+    resolve_ai_budget_recipient,
+    should_send_ai_budget_alert_email,
+)
 from src.checks.email_alerts import (
     dispatch_storage_alert_email_if_needed,
     is_valid_email_address,
     resolve_alert_recipient,
-    send_smtp_email,
+    send_resend_email,
     should_send_storage_alert_email,
 )
 from src.config.settings import AppSettings
@@ -29,41 +37,25 @@ from src.storage.repository import SqlDashboardRepository
 from src.storage.sqlite_executor import SqliteExecutor
 
 
-class _FakeSmtpClient:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, Any]] = []
-        self.messages: list[Any] = []
-
-    def __enter__(self) -> _FakeSmtpClient:
-        return self
-
-    def __exit__(self, *_args: object) -> bool:
-        return False
-
-    def ehlo(self) -> None:
-        self.calls.append(("ehlo", None))
-
-    def starttls(self, *, context: Any = None) -> None:
-        self.calls.append(("starttls", context is not None))
-
-    def login(self, user: str, password: str) -> None:
-        self.calls.append(("login", (user, password)))
-
-    def send_message(self, msg: Any) -> None:
-        self.calls.append(("send_message", msg["To"]))
-        self.messages.append(msg)
-
-
-def _smtp_settings(*, port: int = 587, use_ssl: bool = False) -> AppSettings:
+def _resend_settings(
+    *,
+    api_key: str = "re_test_123456",
+    email_from: str = "Holli Dashboard <onboarding@resend.dev>",
+    email_to: str = "fallback@example.com",
+) -> AppSettings:
     return AppSettings(
-        alert_smtp_host="smtp.example.com",
-        alert_smtp_port=port,
-        alert_smtp_user="alerts@example.com",
-        alert_smtp_password="app-password-secret",
-        alert_email_from="alerts@example.com",
-        alert_email_to="fallback@example.com",
-        alert_smtp_use_ssl=use_ssl,
+        resend_api_key=api_key,
+        email_from=email_from,
+        email_to=email_to,
     )
+
+
+def _mock_post_session(status_code: int = 200) -> MagicMock:
+    session = MagicMock()
+    resp = MagicMock()
+    resp.status_code = status_code
+    session.post.return_value = resp
+    return session
 
 
 def test_email_validation_and_recipient_resolution() -> None:
@@ -73,7 +65,7 @@ def test_email_validation_and_recipient_resolution() -> None:
     assert is_valid_email_address("invalid-email") is False
     assert is_valid_email_address("evil@example.com\r\nBcc: attacker@evil.com") is False
 
-    settings = _smtp_settings()
+    settings = _resend_settings()
     pol_override = DbStorageLimitPolicy(email_enabled=True, alert_email="direct@example.com")
     pol_fallback = DbStorageLimitPolicy(email_enabled=True, alert_email="")
     assert resolve_alert_recipient(pol_override, settings) == "direct@example.com"
@@ -107,7 +99,6 @@ def test_should_send_storage_alert_email_cooldown_and_escalation() -> None:
         last_level="warning",
     )
     assert should_send_storage_alert_email(warn_eval, policy, recent_warn, now=now) is False
-    # Eskalation warning -> critical umgeht den 24h-Cooldown
     assert should_send_storage_alert_email(crit_eval, policy, recent_warn, now=now) is True
 
     expired_warn = StorageAlertDispatchState(
@@ -120,48 +111,47 @@ def test_should_send_storage_alert_email_cooldown_and_escalation() -> None:
     assert should_send_storage_alert_email(crit_eval, disabled_email, StorageAlertDispatchState(), now=now) is False
 
 
-def test_send_smtp_email_supports_starttls_and_ssl() -> None:
-    starttls_client = _FakeSmtpClient()
-    seen_flags: list[tuple[str, int, bool]] = []
-
-    def _factory(host: str, port: int, *, timeout: float, use_ssl: bool, context: Any) -> _FakeSmtpClient:
-        seen_flags.append((host, port, use_ssl))
-        assert timeout > 0
-        assert context is not None
-        return starttls_client
-
-    send_smtp_email(
-        _smtp_settings(port=587, use_ssl=False),
+def test_send_resend_email_posts_json_and_handles_http_errors() -> None:
+    session_ok = _mock_post_session(status_code=200)
+    send_resend_email(
+        _resend_settings(),
         "owner@example.com",
         "Test\r\nSubject",
         "Body line",
-        smtp_factory=_factory,
+        session=session_ok,
     )
-    assert seen_flags[-1] == ("smtp.example.com", 587, False)
-    assert any(c[0] == "starttls" for c in starttls_client.calls)
-    assert starttls_client.messages[0]["Subject"] == "Test Subject"
+    session_ok.post.assert_called_once()
+    call = session_ok.post.call_args
+    assert call.args[0] == "https://api.resend.com/emails"
+    assert call.kwargs["headers"]["Authorization"] == "Bearer re_test_123456"
+    assert call.kwargs["json"]["from"] == "Holli Dashboard <onboarding@resend.dev>"
+    assert call.kwargs["json"]["to"] == ["owner@example.com"]
+    assert call.kwargs["json"]["subject"] == "Test Subject"
 
-    ssl_client = _FakeSmtpClient()
+    session_err = _mock_post_session(status_code=403)
+    with pytest.raises(RuntimeError, match="Resend HTTP 403"):
+        send_resend_email(
+            _resend_settings(),
+            "owner@example.com",
+            "Subject",
+            "Body",
+            session=session_err,
+        )
 
-    def _ssl_factory(host: str, port: int, *, timeout: float, use_ssl: bool, context: Any) -> _FakeSmtpClient:
-        seen_flags.append((host, port, use_ssl))
-        return ssl_client
-
-    send_smtp_email(
-        _smtp_settings(port=465, use_ssl=False),
-        "owner@example.com",
-        "SSL Alert",
-        "Body",
-        smtp_factory=_ssl_factory,
-    )
-    assert seen_flags[-1] == ("smtp.example.com", 465, True)
-    assert not any(c[0] == "starttls" for c in ssl_client.calls)
+    with pytest.raises(ValueError, match="RESEND_API_KEY"):
+        send_resend_email(
+            _resend_settings(api_key=""),
+            "owner@example.com",
+            "Subject",
+            "Body",
+            session=session_ok,
+        )
 
 
 def test_dispatch_storage_alert_email_persists_cooldown_and_resets_on_ok() -> None:
     repo = SqlDashboardRepository(SqliteExecutor(":memory:"))
     try:
-        settings = _smtp_settings()
+        settings = _resend_settings()
         policy = DbStorageLimitPolicy(
             limit_mb=100.0,
             warning_threshold_pct=80,
@@ -178,19 +168,14 @@ def test_dispatch_storage_alert_email_persists_cooldown_and_resets_on_ok() -> No
             top_app_bytes=60 * 1024 * 1024,
         )
         t0 = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
-        sent_clients: list[_FakeSmtpClient] = []
-
-        def _factory(*_args: Any, **_kwargs: Any) -> _FakeSmtpClient:
-            client = _FakeSmtpClient()
-            sent_clients.append(client)
-            return client
+        session = _mock_post_session(200)
 
         ok1, msg1 = dispatch_storage_alert_email_if_needed(
-            warn_eval, policy, settings, repo, now=t0, smtp_factory=_factory
+            warn_eval, policy, settings, repo, now=t0, session=session
         )
         assert ok1 is True
         assert msg1 == "sent:owner@example.com"
-        assert len(sent_clients) == 1
+        assert session.post.call_count == 1
         assert repo.get_storage_alert_state().last_level == "warning"
 
         # Zweiter Lauf innerhalb 24h wird blockiert
@@ -200,11 +185,11 @@ def test_dispatch_storage_alert_email_persists_cooldown_and_resets_on_ok() -> No
             settings,
             repo,
             now=t0 + timedelta(hours=2),
-            smtp_factory=_factory,
+            session=session,
         )
         assert ok2 is False
         assert msg2 == "skipped"
-        assert len(sent_clients) == 1
+        assert session.post.call_count == 1
 
         # Entspannung auf ok setzt State zurück
         ok_eval = StorageLimitEvaluation(
@@ -214,7 +199,7 @@ def test_dispatch_storage_alert_email_persists_cooldown_and_resets_on_ok() -> No
             level="ok",
         )
         ok3, msg3 = dispatch_storage_alert_email_if_needed(
-            ok_eval, policy, settings, repo, now=t0 + timedelta(hours=3), smtp_factory=_factory
+            ok_eval, policy, settings, repo, now=t0 + timedelta(hours=3), session=session
         )
         assert ok3 is False
         assert msg3 == "reset"
@@ -223,7 +208,71 @@ def test_dispatch_storage_alert_email_persists_cooldown_and_resets_on_ok() -> No
         repo.close()
 
 
-def test_cli_check_dispatches_storage_warning_email() -> None:
+def test_ai_budget_alert_evaluation_cooldown_escalation_and_reset() -> None:
+    policy = PaidBudgetPolicy(
+        paid_enabled=True,
+        monthly_limit_usd=10.0,
+        warning_threshold_pct=80,
+        email_enabled=True,
+        alert_email="ai-owner@example.com",
+    )
+    settings = _resend_settings()
+    assert resolve_ai_budget_recipient(policy, settings) == "ai-owner@example.com"
+
+    assert evaluate_ai_budget_level(5.0, PaidBudgetPolicy(monthly_limit_usd=0.0)) == ("disabled", 0.0)
+    assert evaluate_ai_budget_level(4.0, policy) == ("ok", 40.0)
+    assert evaluate_ai_budget_level(8.5, policy) == ("warning", 85.0)
+    assert evaluate_ai_budget_level(10.5, policy) == ("critical", 105.0)
+
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    recent_warn = StorageAlertDispatchState(
+        last_sent_at=(now - timedelta(hours=4)).isoformat(),
+        last_level="warning",
+    )
+    assert should_send_ai_budget_alert_email("warning", policy, recent_warn, now=now) is False
+    assert should_send_ai_budget_alert_email("critical", policy, recent_warn, now=now) is True
+
+    repo = SqlDashboardRepository(SqliteExecutor(":memory:"))
+    try:
+        session = _mock_post_session(200)
+        sent1, res1 = dispatch_ai_budget_alert_email_if_needed(
+            8.5, policy, settings, repo, now=now, session=session
+        )
+        assert sent1 is True
+        assert res1 == "sent:ai-owner@example.com"
+        assert repo.get_ai_budget_alert_state().last_level == "warning"
+
+        # Eskalation warning -> critical innerhalb 24h sendet sofort erneut
+        sent2, res2 = dispatch_ai_budget_alert_email_if_needed(
+            10.2,
+            policy,
+            settings,
+            repo,
+            now=now + timedelta(hours=1),
+            session=session,
+        )
+        assert sent2 is True
+        assert res2 == "sent:ai-owner@example.com"
+        assert repo.get_ai_budget_alert_state().last_level == "critical"
+        assert session.post.call_count == 2
+
+        # Rückgang auf ok setzt Budget-Alert-State zurück
+        sent3, res3 = dispatch_ai_budget_alert_email_if_needed(
+            2.0,
+            policy,
+            settings,
+            repo,
+            now=now + timedelta(hours=2),
+            session=session,
+        )
+        assert sent3 is False
+        assert res3 == "reset"
+        assert repo.get_ai_budget_alert_state() == StorageAlertDispatchState()
+    finally:
+        repo.close()
+
+
+def test_cli_check_dispatches_storage_and_ai_budget_resend_emails() -> None:
     from src.worker.cli_check import run_cli_fleet_check
 
     spec = ManagedAppSpec(
@@ -285,17 +334,41 @@ def test_cli_check_dispatches_storage_warning_email() -> None:
     mock_coord = MagicMock()
     mock_coord.check_all_apps.return_value = [snap]
     mock_coord.check_dashboard_url.return_value = None
-    fake_smtp = _FakeSmtpClient()
+
+    mock_brain = MagicMock()
+    mock_brain.get_paid_usage_summary.return_value = MagicMock(
+        current_month_usd=9.0,
+        budget_policy=PaidBudgetPolicy(
+            paid_enabled=True,
+            monthly_limit_usd=10.0,
+            warning_threshold_pct=80,
+            email_enabled=True,
+            alert_email="budget@example.com",
+        ),
+    )
+
+    posted_payloads: list[dict[str, Any]] = []
+
+    def _fake_post(url: str, *, json: dict[str, Any], **_kw: Any) -> MagicMock:
+        assert url == "https://api.resend.com/emails"
+        posted_payloads.append(json)
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
 
     with (
-        patch("src.worker.cli_check.load_app_settings", return_value=_smtp_settings()),
+        patch("src.worker.cli_check.load_app_settings", return_value=_resend_settings()),
         patch("src.worker.cli_check.create_dashboard_repository", return_value=repo),
         patch("src.worker.cli_check.FleetCheckCoordinator", return_value=mock_coord),
-        patch("smtplib.SMTP", return_value=fake_smtp),
+        patch("src.worker.cli_check.create_dashboard_brain", return_value=mock_brain),
+        patch("requests.post", side_effect=_fake_post),
     ):
         exit_code = run_cli_fleet_check(wake_sleeping=False)
 
     assert exit_code == 0
-    assert len(fake_smtp.messages) == 1
-    assert fake_smtp.messages[0]["To"] == "owner@example.com"
-    assert "Turso Storage Warning" in fake_smtp.messages[0]["Subject"]
+    assert len(posted_payloads) == 2
+    assert posted_payloads[0]["to"] == ["owner@example.com"]
+    assert "Turso Storage Warning" in posted_payloads[0]["subject"]
+    assert posted_payloads[1]["to"] == ["budget@example.com"]
+    assert "AI Budget Warning" in posted_payloads[1]["subject"]
+    mock_brain.close.assert_called_once()

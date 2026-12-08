@@ -164,13 +164,6 @@ def render_db_view(
             render_live_status_poller(snapshots, coordinator)
         return
 
-    _, evaluation = render_storage_summary_and_controls(
-        configured,
-        repository=repository,
-        is_admin=(role == AuthRole.ADMIN),
-        settings=settings,
-    )
-
     overview_rows = []
     for s in configured:
         turso_link = _turso_url_for_snapshot(s)
@@ -190,6 +183,13 @@ def render_db_view(
     if unconfigured:
         names = ", ".join(s.spec.title for s in unconfigured)
         st.caption(f"Apps without Turso DB: {names} (`<APP_SLUG>_TURSO_URL` / `_KEY`).")
+
+    _, evaluation = render_storage_summary_and_controls(
+        configured,
+        repository=repository,
+        is_admin=(role == AuthRole.ADMIN),
+        settings=settings,
+    )
     st.divider()
 
     tab_labels = [f"{_format_app_label(s)} DB" for s in configured]

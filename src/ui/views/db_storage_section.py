@@ -1,21 +1,20 @@
-"""Speicher-KPIs, Quota-Anzeige und konfigurierbarer Limit-Warn-Expander für Turso DB."""
+"""Speicher-Quota-Anzeige und konfigurierbarer Limit-Warn-Expander für Turso DB."""
 
 from __future__ import annotations
 
 import html
-import smtplib
 
+import requests
 import streamlit as st
 
 from src.checks.email_alerts import (
     build_storage_alert_email_content,
     is_valid_email_address,
     resolve_alert_recipient,
-    send_smtp_email,
+    send_resend_email,
 )
 from src.checks.storage_limits import evaluate_storage_limit, format_storage_limit_mb
 from src.config.settings import AppSettings
-from src.domain.enums import HealthStatus
 from src.domain.exceptions import StorageError
 from src.domain.models import (
     AppFleetSnapshot,
@@ -170,15 +169,15 @@ def _send_test_alert_email(
         st.rerun()
     subject, body = build_storage_alert_email_content(evaluation, policy, is_test=True)
     try:
-        send_smtp_email(settings, recipient, subject, body)
+        send_resend_email(settings, recipient, subject, body)
         st.session_state["db_view_feedback"] = {
             "level": "success",
             "message": f"Test-E-Mail an {recipient} gesendet.",
         }
-    except (OSError, smtplib.SMTPException, ValueError) as exc:
+    except (requests.RequestException, ValueError, RuntimeError) as exc:
         st.session_state["db_view_feedback"] = {
             "level": "error",
-            "message": f"E-Mail-Versand fehlgeschlagen ({type(exc).__name__}).",
+            "message": f"E-Mail-Versand fehlgeschlagen ({exc}).",
         }
     st.rerun()
 
@@ -191,8 +190,8 @@ def _render_storage_limit_expander(
     is_admin: bool,
     settings: AppSettings | None,
 ) -> None:
-    smtp_ready = settings is not None and settings.has_alert_smtp_configured
-    default_email_hint = (settings.alert_email_to.strip() if settings else "") or "name@example.com"
+    resend_ready = settings is not None and settings.has_resend_configured
+    default_email_hint = (settings.email_to.strip() if settings else "") or "name@example.com"
     alert_state = _load_alert_state(repository)
 
     with st.expander("🛡️ Storage Limit & Alerts", expanded=False):
@@ -212,7 +211,7 @@ def _render_storage_limit_expander(
                     value=bool(policy.email_enabled),
                     key="db_storage_email_enabled",
                     disabled=not is_admin,
-                    help="Sendet bei Schwellenüberschreitung eine E-Mail (max. 1× pro 24h je Stufe).",
+                    help="Sendet bei Schwellenüberschreitung eine E-Mail via Resend (max. 1× pro 24h je Stufe).",
                 )
             c_lim, c_warn = st.columns(2)
             with c_lim:
@@ -241,7 +240,7 @@ def _render_storage_limit_expander(
                 placeholder=default_email_hint,
                 key="db_storage_alert_email",
                 disabled=not is_admin,
-                help="Leer lassen = Fallback auf `ALERT_EMAIL_TO` aus den Secrets.",
+                help="Leer lassen = Fallback auf `EMAIL_TO` aus den Secrets.",
             )
             submitted = st.form_submit_button(
                 "💾 Save Storage Rules",
@@ -259,18 +258,18 @@ def _render_storage_limit_expander(
                 alert_email=alert_email,
             )
 
-        smtp_status = (
-            f"🟢 SMTP ready (`{settings.alert_smtp_host.strip()}:{settings.alert_smtp_port}`)"
-            if smtp_ready and settings is not None
-            else "⚪ SMTP not configured (`ALERT_SMTP_HOST`, `ALERT_SMTP_USER`, `ALERT_SMTP_PASSWORD`)"
+        resend_status = (
+            "🟢 Resend ready"
+            if resend_ready
+            else "⚪ Resend not configured (`RESEND_API_KEY`)"
         )
         if alert_state.last_sent_at:
-            smtp_status += f" · Last alert: {format_iso_timestamp(alert_state.last_sent_at)}"
-        st.caption(smtp_status)
+            resend_status += f" · Last alert: {format_iso_timestamp(alert_state.last_sent_at)}"
+        st.caption(resend_status)
 
         if (
             is_admin
-            and smtp_ready
+            and resend_ready
             and settings is not None
             and st.button("📧 Send Test Email", key="db_storage_test_email_btn", width="stretch")
         ):
@@ -284,25 +283,11 @@ def render_storage_summary_and_controls(
     is_admin: bool,
     settings: AppSettings | None = None,
 ) -> tuple[DbStorageLimitPolicy, StorageLimitEvaluation]:
-    """Rendert Flotten-KPIs, Speicher-Quota-Balken, Warn-Banner & Limit-Expander."""
+    """Rendert Speicher-Quota-Balken, Warn-Banner & Limit-Expander unterhalb der Übersicht."""
     _flush_db_feedback()
     policy = load_storage_policy(repository)
     evaluation = evaluate_storage_limit(configured, policy)
-
-    online_cnt = sum(1 for s in configured if s.db_check.status == HealthStatus.ONLINE)
-    total_rows = sum(s.db_check.total_rows for s in configured)
-    total_errors = sum(s.db_check.error_count for s in configured)
     limit_lbl = format_storage_limit_mb(policy.limit_mb)
-    storage_delta = (
-        f"{evaluation.usage_pct:.1f}% of {limit_lbl}" if evaluation.level != "disabled" else None
-    )
-
-    with st.container(key="db_storage_kpi_row"):
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Turso DBs", f"{online_cnt}/{len(configured)} Online")
-        k2.metric("Total Rows", f"{total_rows:,}".replace(",", "."))
-        k3.metric("Total Storage", format_storage_size(evaluation.total_bytes), delta=storage_delta)
-        k4.metric("Open Issues", total_errors)
 
     _render_quota_bar(evaluation, limit_lbl)
     _render_storage_alert(evaluation, policy)

@@ -71,7 +71,8 @@ FLEET_STALE_BADGE_SECONDS: float = 900.0
 FAST_POLL_INTERVAL_SECONDS: int = 6
 STEADY_POLL_INTERVAL_SECONDS: int = 300
 
-# SMTP E-Mail-Benachrichtigungen für Speicherlimits
-SMTP_TIMEOUT_SECONDS: float = 15.0
-DEFAULT_SMTP_PORT: int = 587
+# Resend E-Mail-Benachrichtigungen für Speicherlimits
+RESEND_API_URL: str = "https://api.resend.com/emails"
+RESEND_TIMEOUT_SECONDS: float = 15.0
+DEFAULT_ALERT_EMAIL_FROM: str = "Holli Dashboard <onboarding@resend.dev>"
 STORAGE_ALERT_EMAIL_COOLDOWN_HOURS: int = 24

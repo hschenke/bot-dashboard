@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 from collections.abc import Callable
 
+import requests
 import streamlit as st
 from ai_brain import (
     AIWebsearchBrain,
@@ -16,6 +17,13 @@ from ai_brain import (
     compute_paid_spend_totals,
 )
 
+from src.checks.ai_budget_alerts import (
+    build_ai_budget_alert_email_content,
+    evaluate_ai_budget_level,
+    resolve_ai_budget_recipient,
+)
+from src.checks.email_alerts import is_valid_email_address, send_resend_email
+from src.config.settings import AppSettings
 from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
 
 _PERIOD_OPTIONS: tuple[str, ...] = (
@@ -167,16 +175,72 @@ def _render_status_and_kpis(summary: PaidUsageSummary) -> None:
         st.warning(f"⚠️ Monatsverbrauch bei **{pct_now}%** des Limits (${pol.monthly_limit_usd:.2f}).")
 
 
-def _render_budget_controls(brain: AIWebsearchBrain, policy: PaidBudgetPolicy, *, is_admin: bool) -> None:
+def _send_ai_budget_test_email(
+    settings: AppSettings,
+    summary: PaidUsageSummary,
+) -> None:
+    policy = summary.budget_policy
+    recipient = resolve_ai_budget_recipient(policy, settings)
+    if not recipient:
+        st.session_state["ai_brain_feedback"] = {
+            "level": "warning",
+            "message": "Bitte zuerst eine gültige Empfänger-Adresse hinterlegen.",
+            "persistent": True,
+        }
+        st.rerun()
+    level, usage_pct = evaluate_ai_budget_level(summary.current_month_usd, policy)
+    subject, body = build_ai_budget_alert_email_content(
+        summary.current_month_usd,
+        policy,
+        level,
+        usage_pct,
+        is_test=True,
+    )
+    try:
+        send_resend_email(settings, recipient, subject, body)
+        st.session_state["ai_brain_feedback"] = {
+            "level": "success",
+            "message": f"AI-Budget Test-E-Mail an {recipient} gesendet.",
+        }
+    except (requests.RequestException, ValueError, RuntimeError) as exc:
+        st.session_state["ai_brain_feedback"] = {
+            "level": "error",
+            "message": f"E-Mail-Versand fehlgeschlagen ({exc}).",
+            "persistent": True,
+        }
+    st.rerun()
+
+
+def _render_budget_controls(
+    brain: AIWebsearchBrain,
+    summary: PaidUsageSummary,
+    *,
+    is_admin: bool,
+    settings: AppSettings | None,
+) -> None:
+    policy = summary.budget_policy
+    resend_ready = settings is not None and settings.has_resend_configured
+    default_email_hint = (settings.email_to.strip() if settings else "") or "name@example.com"
+
     with st.expander("🛡️ Budget-Limit & Paid-Steuerung", expanded=False):
         with st.form("ai_usage_budget_form"):
-            paid_enabled = st.checkbox(
-                "💰 Paid-Modelle global aktiv",
-                value=bool(policy.paid_enabled),
-                key="ai_usage_paid_enabled",
-                disabled=not is_admin,
-                help="Bei Deaktivierung fallen Fast, Standard & Deep nahtlos auf Free ($0) zurück.",
-            )
+            c_paid, c_mail = st.columns(2)
+            with c_paid:
+                paid_enabled = st.checkbox(
+                    "💰 Paid-Modelle global aktiv",
+                    value=bool(policy.paid_enabled),
+                    key="ai_usage_paid_enabled",
+                    disabled=not is_admin,
+                    help="Bei Deaktivierung fallen Fast, Standard & Deep nahtlos auf Free ($0) zurück.",
+                )
+            with c_mail:
+                email_enabled = st.checkbox(
+                    "📧 Email alert enabled",
+                    value=bool(policy.email_enabled),
+                    key="ai_usage_email_enabled",
+                    disabled=not is_admin,
+                    help="Sendet bei Überschreitung der Warnschwelle eine E-Mail via Resend (max. 1× pro 24h je Stufe).",
+                )
             c_lim, c_warn = st.columns(2)
             with c_lim:
                 monthly_limit = st.number_input(
@@ -198,18 +262,36 @@ def _render_budget_controls(brain: AIWebsearchBrain, policy: PaidBudgetPolicy, *
                     key="ai_usage_warn_pct",
                     disabled=not is_admin,
                 )
+            alert_email = st.text_input(
+                "Alert Email",
+                value=policy.alert_email,
+                placeholder=default_email_hint,
+                key="ai_usage_alert_email",
+                disabled=not is_admin,
+                help="Leer lassen = Fallback auf `EMAIL_TO` aus den Secrets.",
+            )
             submitted = st.form_submit_button(
                 "💾 Budget-Regeln speichern",
                 width="stretch",
                 disabled=not is_admin,
             )
         if submitted and is_admin:
+            clean_email = (alert_email or "").strip()
+            if clean_email and not is_valid_email_address(clean_email):
+                st.session_state["ai_brain_feedback"] = {
+                    "level": "error",
+                    "message": "Bitte eine gültige E-Mail-Adresse eingeben.",
+                    "persistent": True,
+                }
+                st.rerun()
             try:
                 brain.set_paid_budget_policy(
                     PaidBudgetPolicy(
                         paid_enabled=bool(paid_enabled),
                         monthly_limit_usd=float(monthly_limit),
                         warning_threshold_pct=int(warn_pct),
+                        email_enabled=bool(email_enabled),
+                        alert_email=clean_email,
                     )
                 )
                 invalidate_ai_ui_cache()
@@ -221,8 +303,22 @@ def _render_budget_controls(brain: AIWebsearchBrain, policy: PaidBudgetPolicy, *
                 st.session_state["ai_brain_feedback"] = {
                     "level": "error",
                     "message": f"Budget-Regeln konnten nicht gespeichert werden: {exc}",
+                    "persistent": True,
                 }
             st.rerun()
+
+        st.caption(
+            "🟢 Resend ready"
+            if resend_ready
+            else "⚪ Resend not configured (`RESEND_API_KEY`)"
+        )
+        if (
+            is_admin
+            and resend_ready
+            and settings is not None
+            and st.button("📧 Send Test Email", key="ai_usage_test_email_btn", width="stretch")
+        ):
+            _send_ai_budget_test_email(settings, summary)
 
 
 def _aggregate_table(
@@ -255,6 +351,7 @@ def render_usage_tab(
     usage_daily: list[PaidUsageRow] | None = None,
     budget_policy: PaidBudgetPolicy | None = None,
     secret_statuses: list[SecretStatusEntry] | None = None,
+    settings: AppSettings | None = None,
 ) -> None:
     """Rendert den Paid-Verbrauchs- & Budget-Tab im AI-Brain."""
     st.subheader("💰 Paid-Verbrauch & Budget")
@@ -264,7 +361,7 @@ def render_usage_tab(
         summary = brain.get_paid_usage_summary()
 
     _render_status_and_kpis(summary)
-    _render_budget_controls(brain, summary.budget_policy, is_admin=is_admin)
+    _render_budget_controls(brain, summary, is_admin=is_admin, settings=settings)
 
     period = st.radio(
         "Zeitraum",

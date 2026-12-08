@@ -254,6 +254,7 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 usage_daily=ui_state.usage_daily,
                 budget_policy=ui_state.paid_budget_policy,
                 secret_statuses=secret_statuses,
+                settings=settings,
             )
         with tab_vault:
             render_vault_tab(

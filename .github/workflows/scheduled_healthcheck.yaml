@@ -33,13 +33,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GH_FLEET_TOKEN }}
           TURSO_URL: ${{ secrets.TURSO_URL }}
           TURSO_KEY: ${{ secrets.TURSO_KEY }}
+          BRAIN_TURSO_URL: ${{ secrets.BRAIN_TURSO_URL }}
+          BRAIN_TURSO_KEY: ${{ secrets.BRAIN_TURSO_KEY }}
           STREAMLIT_APP_URL: ${{ secrets.STREAMLIT_APP_URL }}
           STREAMLIT_CLOUD_USER: ${{ secrets.STREAMLIT_CLOUD_USER || github.repository_owner }}
-          ALERT_SMTP_HOST: ${{ secrets.ALERT_SMTP_HOST }}
-          ALERT_SMTP_PORT: ${{ secrets.ALERT_SMTP_PORT }}
-          ALERT_SMTP_USER: ${{ secrets.ALERT_SMTP_USER }}
-          ALERT_SMTP_PASSWORD: ${{ secrets.ALERT_SMTP_PASSWORD }}
-          ALERT_EMAIL_FROM: ${{ secrets.ALERT_EMAIL_FROM }}
-          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
-          ALERT_SMTP_USE_SSL: ${{ secrets.ALERT_SMTP_USE_SSL }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
         run: python -m src.worker.cli_check --wake

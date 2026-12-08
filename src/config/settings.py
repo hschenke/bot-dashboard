@@ -15,8 +15,8 @@ import yaml
 from dotenv import load_dotenv
 
 from src.config.constants import (
+    DEFAULT_ALERT_EMAIL_FROM,
     DEFAULT_BRAIN_SQLITE_REL_PATH,
-    DEFAULT_SMTP_PORT,
     DEFAULT_SQLITE_REL_PATH,
 )
 from src.domain.models import ManagedAppSpec
@@ -117,6 +117,8 @@ def _is_placeholder(val: str) -> bool:
         not clean
         or clean.startswith("your_")
         or clean.startswith("dein_")
+        or clean.startswith("re_your_")
+        or clean.startswith("re_dein_")
         or "deine-datenbank" in clean
         or val.strip() == "AIzaSy..."
     )
@@ -220,13 +222,9 @@ class AppSettings:
     excluded_apps: tuple[str, ...] = ()
     default_language: str = "de"
     managed_apps: tuple[ManagedAppSpec, ...] = ()
-    alert_smtp_host: str = ""
-    alert_smtp_port: int = DEFAULT_SMTP_PORT
-    alert_smtp_user: str = field(default="", repr=False)
-    alert_smtp_password: str = field(default="", repr=False)
-    alert_email_from: str = ""
-    alert_email_to: str = ""
-    alert_smtp_use_ssl: bool = False
+    resend_api_key: str = field(default="", repr=False)
+    email_from: str = DEFAULT_ALERT_EMAIL_FROM
+    email_to: str = ""
 
     @property
     def has_gemini_configured(self) -> bool:
@@ -263,30 +261,14 @@ class AppSettings:
         return not _is_placeholder(self.turso_url) and not _is_placeholder(self.turso_auth_token)
 
     @property
-    def has_alert_smtp_configured(self) -> bool:
-        return bool(
-            self.alert_smtp_host.strip()
-            and self.alert_smtp_user.strip()
-            and self.alert_smtp_password.strip()
-        )
+    def has_resend_configured(self) -> bool:
+        return bool(self.resend_api_key.strip())
 
     def get_app_spec(self, app_id: str) -> ManagedAppSpec:
         for spec in self.managed_apps:
             if spec.app_id == app_id:
                 return spec
         raise KeyError(f"Unbekannte App-ID: {app_id}")
-
-
-def _parse_smtp_port(raw_port: str) -> int:
-    try:
-        parsed = int((raw_port or "").strip())
-    except ValueError:
-        return DEFAULT_SMTP_PORT
-    return parsed if 1 <= parsed <= 65535 else DEFAULT_SMTP_PORT
-
-
-def _parse_bool_flag(raw: str) -> bool:
-    return (raw or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def load_app_settings(
@@ -355,15 +337,9 @@ def load_app_settings(
         dashboard_repo=dashboard_repo,
         excluded_apps=_parse_excluded_apps(data, local_secrets),
         default_language=str(data.get("default_language", "de")),
-        alert_smtp_host=get_secret_or_env("ALERT_SMTP_HOST", local_secrets=local_secrets),
-        alert_smtp_port=_parse_smtp_port(
-            get_secret_or_env("ALERT_SMTP_PORT", local_secrets=local_secrets)
+        resend_api_key=_clean_secret("RESEND_API_KEY", local_secrets),
+        email_from=get_secret_or_env(
+            "EMAIL_FROM", DEFAULT_ALERT_EMAIL_FROM, local_secrets=local_secrets
         ),
-        alert_smtp_user=_clean_secret("ALERT_SMTP_USER", local_secrets),
-        alert_smtp_password=_clean_secret("ALERT_SMTP_PASSWORD", local_secrets),
-        alert_email_from=get_secret_or_env("ALERT_EMAIL_FROM", local_secrets=local_secrets),
-        alert_email_to=get_secret_or_env("ALERT_EMAIL_TO", local_secrets=local_secrets),
-        alert_smtp_use_ssl=_parse_bool_flag(
-            get_secret_or_env("ALERT_SMTP_USE_SSL", local_secrets=local_secrets)
-        ),
+        email_to=get_secret_or_env("EMAIL_TO", local_secrets=local_secrets),
     )

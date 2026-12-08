@@ -568,6 +568,8 @@ class PaidBudgetPolicy(BaseModel):
     paid_enabled: bool = True
     monthly_limit_usd: float = Field(default=0.0, ge=0.0, le=100_000.0)
     warning_threshold_pct: int = Field(default=80, ge=10, le=100)
+    email_enabled: bool = False
+    alert_email: str = ""
     updated_at: str = ""
 
 

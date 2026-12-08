@@ -32,6 +32,7 @@ _INITIALIZED_BACKENDS: set[str] = set()
 _INIT_LOCK = threading.Lock()
 _STORAGE_POLICY_SETTING_KEY = "turso_storage_limit_policy"
 _STORAGE_ALERT_STATE_KEY = "turso_storage_alert_state"
+_AI_BUDGET_ALERT_STATE_KEY = "ai_budget_alert_state"
 
 
 def _sanitize_email_value(raw: object) -> str:
@@ -258,9 +259,8 @@ class SqlDashboardRepository:
         )
         return normalized
 
-    def get_storage_alert_state(self) -> StorageAlertDispatchState:
-        """Lädt den zuletzt gespeicherten E-Mail-Warnzustand für Cooldown-Prüfungen."""
-        payload = self._get_json_setting(_STORAGE_ALERT_STATE_KEY)
+    def _get_alert_state(self, setting_key: str) -> StorageAlertDispatchState:
+        payload = self._get_json_setting(setting_key)
         if not payload:
             return StorageAlertDispatchState()
         return StorageAlertDispatchState(
@@ -268,15 +268,30 @@ class SqlDashboardRepository:
             last_level=str(payload.get("last_level", "") or "").strip().lower(),
         )
 
-    def set_storage_alert_state(self, state: StorageAlertDispatchState) -> None:
-        """Speichert Zeitstempel & Warnstufe des letzten E-Mail-Versands."""
+    def _set_alert_state(self, setting_key: str, state: StorageAlertDispatchState) -> None:
         self._set_json_setting(
-            _STORAGE_ALERT_STATE_KEY,
+            setting_key,
             {
                 "last_sent_at": (state.last_sent_at or "").strip(),
                 "last_level": (state.last_level or "").strip().lower(),
             },
         )
+
+    def get_storage_alert_state(self) -> StorageAlertDispatchState:
+        """Lädt den zuletzt gespeicherten E-Mail-Warnzustand für Turso-Speicherlimits."""
+        return self._get_alert_state(_STORAGE_ALERT_STATE_KEY)
+
+    def set_storage_alert_state(self, state: StorageAlertDispatchState) -> None:
+        """Speichert Zeitstempel & Warnstufe des letzten Turso-E-Mail-Versands."""
+        self._set_alert_state(_STORAGE_ALERT_STATE_KEY, state)
+
+    def get_ai_budget_alert_state(self) -> StorageAlertDispatchState:
+        """Lädt den zuletzt gespeicherten E-Mail-Warnzustand für AI-Budgetlimits."""
+        return self._get_alert_state(_AI_BUDGET_ALERT_STATE_KEY)
+
+    def set_ai_budget_alert_state(self, state: StorageAlertDispatchState) -> None:
+        """Speichert Zeitstempel & Warnstufe des letzten AI-Budget-E-Mail-Versands."""
+        self._set_alert_state(_AI_BUDGET_ALERT_STATE_KEY, state)
 
     def close(self) -> None:
         self._executor.close()
