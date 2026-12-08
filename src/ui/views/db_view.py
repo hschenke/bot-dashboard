@@ -188,7 +188,6 @@ def render_db_view(
         configured,
         repository=repository,
         is_admin=(role == AuthRole.ADMIN),
-        settings=settings,
     )
     st.divider()
 

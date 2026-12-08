@@ -1099,11 +1099,15 @@ def test_apptest_turso_db_storage_alerts_and_limit_expander(
     assert "Turso Storage Warning" in at.warning[0].value
     assert "Heavy Bot" in at.warning[0].value
 
+    # Sicherstellen, dass keine überflüssigen Alert-Email / Resend-Ready / Test-Email-Elemente gerendert werden
+    assert len(at.text_input) == 0
+    assert not any("Send Test Email" in b.label for b in at.button)
+    assert not any("Resend ready" in c.value for c in at.caption)
+
     # Limit & E-Mail-Warnung im Expander via Form setzen -> Warnung verschwindet
     at.number_input(key="db_storage_limit_mb").set_value(4096.0)
     at.number_input(key="db_storage_warn_pct").set_value(85)
     at.checkbox(key="db_storage_email_enabled").set_value(True)
-    at.text_input(key="db_storage_alert_email").set_value("owner@example.com")
     submit_btn = next(b for b in at.button if "Save Storage Rules" in b.label)
     at = submit_btn.click().run(timeout=15)
     assert not at.exception
@@ -1115,28 +1119,8 @@ def test_apptest_turso_db_storage_alerts_and_limit_expander(
         assert saved.limit_mb == 4096.0
         assert saved.warning_threshold_pct == 85
         assert saved.email_enabled is True
-        assert saved.alert_email == "owner@example.com"
+        assert saved.alert_email == ""
     finally:
         verify_repo.close()
-
-    # Test-E-Mail-Button im Expander versendet Test-E-Mail via Resend
-    import requests
-
-    sent_calls: list[dict[str, Any]] = []
-
-    def _fake_post(url: str, *, json: dict[str, Any], **_kw: Any) -> MagicMock:
-        assert url == "https://api.resend.com/emails"
-        sent_calls.append(json)
-        resp = MagicMock()
-        resp.status_code = 200
-        return resp
-
-    monkeypatch.setattr(requests, "post", _fake_post)
-    test_email_btn = next(b for b in at.button if "Send Test Email" in b.label)
-    at = test_email_btn.click().run(timeout=15)
-    assert not at.exception
-    assert len(sent_calls) == 1
-    assert sent_calls[0]["to"] == ["owner@example.com"]
-    assert "Test Alert" in sent_calls[0]["subject"]
 
 
