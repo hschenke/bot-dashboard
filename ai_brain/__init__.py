@@ -64,6 +64,7 @@ from ai_brain.models import (
 )
 from ai_brain.pricing import (
     DEEP_CHEAP_PAID_MIN_CAPABILITY,
+    DEFAULT_MAX_COST_PER_QUERY_USD,
     TYPICAL_QUERY_INPUT_TOKENS,
     TYPICAL_QUERY_OUTPUT_TOKENS,
     compute_cost_score,
@@ -81,6 +82,7 @@ from ai_brain.pricing import (
     estimate_cost_per_query_usd,
     estimate_dual_query_cost_usd,
     estimate_model_capability,
+    exceeds_query_cost_limit,
     format_cost_per_query,
     format_model_budget_label,
     infer_model_is_free,
@@ -109,7 +111,7 @@ from ai_brain.thinking import (
 from ai_brain.unblock import UnblockSummary
 from ai_brain.video import VIDEO_QUOTA_COOLDOWN_SECONDS, preview_video_sequences
 
-__version__ = "0.41.1"
+__version__ = "0.42.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -146,6 +148,7 @@ __all__ = [
     "BrainVideoResult",
     "CONNECTION_KEY_ENV",
     "DEEP_CHEAP_PAID_MIN_CAPABILITY",
+    "DEFAULT_MAX_COST_PER_QUERY_USD",
     "DiscoverySummary",
     "FLEET_CLIENT_ID",
     "FleetAccessStatus",
@@ -195,6 +198,7 @@ __all__ = [
     "estimate_cost_per_query_usd",
     "estimate_dual_query_cost_usd",
     "estimate_model_capability",
+    "exceeds_query_cost_limit",
     "evaluate_model_quota",
     "evaluate_tool_quota",
     "format_cost_per_query",

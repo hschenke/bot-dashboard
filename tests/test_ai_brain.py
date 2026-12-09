@@ -16,6 +16,7 @@ from ai_brain import (
     BrainTier,
     BrainValidationError,
     ModelProvider,
+    PaidBudgetPolicy,
     ProbeStatus,
     ToolCategory,
     ToolSpec,
@@ -64,9 +65,7 @@ def test_default_catalog_contains_research_and_alert_bot_models_and_tools(tmp_pa
 
     model_ids = {m.id for m in brain.list_models()}
     for expected in (
-        "gemini-4-carbon",
         "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
@@ -77,12 +76,13 @@ def test_default_catalog_contains_research_and_alert_bot_models_and_tools(tmp_pa
         "gemma-4-26b-a4b-it",
     ):
         assert expected in model_ids
+    assert "gemini-4-carbon" not in model_ids
+    assert "gemini-4-argon" not in model_ids
     assert "deep-research-preview-04-2026" not in model_ids
     assert "gemini-2.0-flash" not in model_ids
     assert "gemini-2.5-flash" not in model_ids
-    for paid_id in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-argon"):
-        spec = brain.get_model(paid_id)
-        assert spec is not None and spec.is_free is False
+    neon_spec = brain.get_model("gemini-4-neon")
+    assert neon_spec is not None and neon_spec.is_free is False
     gemma_spec = brain.get_model("gemma-4-31b-it")
     assert gemma_spec is not None and gemma_spec.is_free is True and gemma_spec.supports_google_search is False
 
@@ -942,6 +942,7 @@ def test_discover_recovers_quota_429_and_paid_models_without_readding_previews(
     )
 
     brain = AIWebsearchBrain.for_dashboard(repo, BrainSecrets(gemini_api_key="AIzaSyPaidKey999"), genai_client=mock_client)
+    brain.set_paid_budget_policy(PaidBudgetPolicy(max_cost_per_query_usd=0.05))
 
     # Ausgangszustand analog Nutzer-Screenshot: bestehende Quota-429-Modelle, Deep-Research-Previews & Excluded-IDs
     for mid in ("gemini-3.5-flash-lite", "gemini-4-hydrogen"):
@@ -1640,9 +1641,9 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
 
     brain = AIWebsearchBrain.for_dashboard(repo, BrainSecrets(gemini_api_key="AIzaSyTestKey123"), genai_client=mock_client)
     paid_model = AIModelSpec(
-        id="gemini-4-argon",
-        name="Gemini 4 Argon",
-        model_id="gemini-4-argon",
+        id="gemini-4-neon",
+        name="Gemini 4 Neon",
+        model_id="gemini-4-neon",
         tier_hint=BrainTier.DEEP,
         is_free=False,
         free_quota_period="none",
@@ -1669,10 +1670,10 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
             update={
                 "search_tool_sequence": ["paid_premium_api", "gemini_google_search", "wikipedia_api"],
                 "paid_search_tool_sequence": ["paid_premium_api", "gemini_google_search", "wikipedia_api"],
-                "model_sequence": ["gemini-4-argon", "deep-research-preview-04-2026", "gemini-3.8-flash"],
-                "paid_model_sequence": ["gemini-4-argon", "deep-research-preview-04-2026", "gemini-3.8-flash"],
-                "slot1_model_sequence": ["gemini-4-argon", "deep-research-preview-04-2026", "gemini-3.8-flash"],
-                "slot2_model_sequence": ["gemini-4-argon", "deep-research-preview-04-2026", "gemini-3.8-flash"],
+                "model_sequence": ["gemini-4-neon", "deep-research-preview-04-2026", "gemini-3.8-flash"],
+                "paid_model_sequence": ["gemini-4-neon", "deep-research-preview-04-2026", "gemini-3.8-flash"],
+                "slot1_model_sequence": ["gemini-4-neon", "deep-research-preview-04-2026", "gemini-3.8-flash"],
+                "slot2_model_sequence": ["gemini-4-neon", "deep-research-preview-04-2026", "gemini-3.8-flash"],
                 "enable_page_scraping": False,
                 "manual_override": True,
             }
@@ -1692,7 +1693,7 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
         lambda tool, url, **_kw: SimpleNamespace(text_content="Volltext Inhalt " * 20),
     )
 
-    # 1. Strikter 0%-Modus via free_only=True (oder ohne Paid-Key): Paid-Only Argon, Deep-Agent & Paid-Tool bleiben außen vor
+    # 1. Strikter 0%-Modus via free_only=True (oder ohne Paid-Key): Paid-Only Neon, Deep-Agent & Paid-Tool bleiben außen vor
     res_search_free = brain.search("KI Sicherheit", tier=BrainTier.DEEP, free_only=True)
     assert "paid_premium_api" not in res_search_free.tools_executed
     assert "wikipedia_api" in res_search_free.tools_executed
@@ -1707,13 +1708,13 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
     res_ask_free = brain.ask("KI Trends", tier=BrainTier.DEEP, free_only=True)
     assert "gemini-3.8-flash" in res_ask_free.model_used
     assert res_ask_free.estimated_cost_usd == 0.0
-    assert "gemini-4-argon" not in called_models
+    assert "gemini-4-neon" not in called_models
     assert "deep-research-preview-04-2026" not in called_models
 
     # 2. Tools bleiben auch mit Paid-Key Free-First; Paid-LLMs greifen erst mit explizitem *_PAID_API_KEY automatisch
     res_ask_still_free = brain.ask("KI Trends", tier=BrainTier.DEEP, allow_paid=True)
     assert "paid_premium_api" not in res_ask_still_free.tools_executed
-    assert "gemini-4-argon" not in called_models
+    assert "gemini-4-neon" not in called_models
 
     brain_paid = AIWebsearchBrain.for_dashboard(
         repo,
@@ -1722,8 +1723,8 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
     )
     res_ask_paid = brain_paid.ask("KI Trends", tier=BrainTier.DEEP)
     assert "paid_premium_api" not in res_ask_paid.tools_executed  # Tools bleiben strikt Free-First
-    assert "gemini-4-argon" in res_ask_paid.model_used
-    assert "gemini-4-argon" in called_models
+    assert "gemini-4-neon" in res_ask_paid.model_used
+    assert "gemini-4-neon" in called_models
 
     # 3. Free-Kontingent erschöpfen (5.000/5.000) -> 0%-Sperre bis Periodenwechsel oder Reset
     record_quota_usage(repo, tool_counts={"gemini_google_search": 5000})
@@ -1748,19 +1749,19 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
     # 4. Benchmark im 0%-Modus schützt vor kostenpflichtigen Probes, ohne Status zu zerstören (kein Löschen bei Prune Failing)
     called_models.clear()
     bench_report = brain.run_benchmark(force_overwrite_sequences=True, include_paid=False)
-    assert "gemini-4-argon" not in called_models
-    argon_after = brain.get_model("gemini-4-argon")
+    assert "gemini-4-neon" not in called_models
+    neon_after = brain.get_model("gemini-4-neon")
     gg_after = brain.get_tool("gemini_google_search")
-    assert argon_after is not None and argon_after.last_status == ProbeStatus.OK
+    assert neon_after is not None and neon_after.last_status == ProbeStatus.OK
     assert gg_after is not None and gg_after.last_status != ProbeStatus.QUOTA_LIMITED
     deep_opt = bench_report.sequences[BrainTier.DEEP.value]
     assert "gemini_google_search" not in deep_opt.search_tool_sequence
     assert "gemini_google_search" in deep_opt.paid_search_tool_sequence
-    assert "gemini-4-argon" not in deep_opt.model_sequence
-    assert "gemini-4-argon" in deep_opt.paid_model_sequence
+    assert "gemini-4-neon" not in deep_opt.model_sequence
+    assert "gemini-4-neon" in deep_opt.paid_model_sequence
 
     rem_m, rem_t = brain.cleanup_unhealthy_items()
-    assert "gemini-4-argon" not in rem_m and "gemini_google_search" not in rem_t
+    assert "gemini-4-neon" not in rem_m and "gemini_google_search" not in rem_t
 
     # 5. Kontingent-Reset gibt Tool wieder für 0%-Sequenz frei
     brain.reset_usage_quotas()
@@ -2272,6 +2273,13 @@ def test_paid_benchmark_keeps_free_models_and_tools_on_free_key_and_blocks_disco
     )
 
     # 1. Discover mit vorhandenem Paid-Key darf KEINEN einzigen Call über den Paid-Key auslösen (Falle-2-Fix!)
+    #    Mit Standard-Kostenlimit ($0.025) werden teure Modelle (> $0.025) bereits bei Discover übersprungen.
+    sync_default = brain.auto_sync(verify_discovered=True)
+    assert {"gemini-4-argon", "gemini-4.5-pro"} <= set(sync_default.skipped_too_expensive)
+    assert not any(key == "AIzaSyStrictPaidKey" for key, _ in calls_by_key)
+
+    # Mit angehobenem Kostenlimit werden die Paid-Modelle aufgenommen (weiterhin ohne Paid-Probes beim Discover)
+    brain.set_paid_budget_policy(PaidBudgetPolicy(max_cost_per_query_usd=0.05))
     sync_res = brain.auto_sync(verify_discovered=True)
     assert "gemini-4.5-pro" in set(sync_res.added_models)
     assert "gemini-2.5-pro" not in set(sync_res.added_models)  # Deprecated/Rerouted
@@ -2284,7 +2292,7 @@ def test_paid_benchmark_keeps_free_models_and_tools_on_free_key_and_blocks_disco
     brain.run_benchmark(include_paid=True, include_quota_tools=True)
     paid_models_called = {mid for key, mid in calls_by_key if key == "AIzaSyStrictPaidKey"}
     free_models_called = {mid for key, mid in calls_by_key if key == "AIzaSyStrictFreeKey"}
-    expected_paid_only = {"gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-4.5-pro"}
+    expected_paid_only = {"gemini-4-neon", "gemini-4-argon", "gemini-4.5-pro"}
     assert paid_models_called == expected_paid_only
     assert "gemini-3.5-flash-lite" in free_models_called
     assert "gemini-4-hydrogen" in free_models_called
@@ -2989,25 +2997,22 @@ def test_paid_power_first_sequencing_and_untested_frontier_not_buried() -> None:
 
     # Free-Sequenzen dürfen NIEMALS Paid-Only-Modelle enthalten
     for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
-        assert not ({"gemini-4-carbon", "gemini-4-neon", "gemini-4-argon"} & set(seqs[tier].model_sequence))
+        assert "gemini-4-neon" not in set(seqs[tier].model_sequence)
 
-    # Paid Fast: Bestes P/L -> Gemini 3.8 Flash ($1.50/1M) #1 vor teurem Hydrogen ($3) & Carbon ($8)
+    # Paid Fast: Bestes P/L -> Gemini 3.8 Flash ($1.50/1M) #1 vor teurem Hydrogen ($3) & Neon ($6)
     assert seqs[BrainTier.FAST].paid_model_sequence[0] == "gemini-3.8-flash"
     assert seqs[BrainTier.FAST].paid_model_sequence.index("gemini-3.8-flash") < seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-hydrogen")
-    assert seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-hydrogen") < seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-carbon")
+    assert seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-hydrogen") < seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-neon")
 
-    # Paid Standard: Bestes P/L -> Hydrogen ($3) & Neon ($6) vor teurem Carbon ($8) & Argon ($8) (UNTESTED Paid-Only wird nicht begraben!)
+    # Paid Standard: Bestes P/L -> Hydrogen ($3) & Neon ($6) vorne (UNTESTED Paid-Only wird nicht begraben!)
     paid_std = seqs[BrainTier.STANDARD].paid_model_sequence
     assert paid_std[:2] == ["gemini-4-hydrogen", "gemini-4-neon"]
-    assert paid_std.index("gemini-4-neon") < paid_std.index("gemini-4-carbon")
-    assert paid_std.index("gemini-4-carbon") < paid_std.index("gemini-4-argon")
 
-    # Paid Deep: Frontier Best-P/L -> Neon ($6, xhigh) #1, Carbon ($8) #2, Hydrogen ($3, xhigh) #3, Argon ($8) #4
-    assert seqs[BrainTier.DEEP].paid_model_sequence[:4] == [
+    # Paid Deep: Frontier Best-P/L -> Neon ($6, xhigh) #1 vor Hydrogen ($3, xhigh) & 3.8 Flash
+    assert seqs[BrainTier.DEEP].paid_model_sequence[:3] == [
         "gemini-4-neon",
-        "gemini-4-carbon",
         "gemini-4-hydrogen",
-        "gemini-4-argon",
+        "gemini-3.8-flash",
     ]
 
     # Paid Search (bei freiem Google-Kontingent): Google Search ($0) & Serper ($1/1k) vor Scrapern; Extraktor: Jina ($0.50/1k) vor Firecrawl ($5/1k)
@@ -3035,9 +3040,7 @@ def test_catalog_v2_auto_healing_restores_errored_builtins_and_keeps_manual_excl
 
     # Simuliere beschädigte Pre-v0.24.0-DB: nur 2 Flash-Lite-Modelle übrig, Rest wegen altem Probe-Bug gelöscht/ausgeschlossen
     for mid in (
-        "gemini-4-carbon",
         "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
@@ -3057,9 +3060,7 @@ def test_catalog_v2_auto_healing_restores_errored_builtins_and_keeps_manual_excl
     healed_repo = create_brain_repository(sqlite_path=db_file)
     restored_ids = {m.id for m in healed_repo.list_models()}
     for expected in (
-        "gemini-4-carbon",
         "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
@@ -3167,23 +3168,23 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
         )
     )
 
-    # 1. Einzel-Modell-Test für Paid-Only Gemini 4 Carbon (nutzt automatisch Paid-Key & thinking_level='low' + 1024 Headroom)
-    entry = brain.probe_single_model("gemini-4-carbon")
+    # 1. Einzel-Modell-Test für Paid-Only Gemini 4 Neon (nutzt automatisch Paid-Key & thinking_level='low' + 1024 Headroom)
+    entry = brain.probe_single_model("gemini-4-neon")
     assert entry.status == ProbeStatus.OK
     assert calls[-1]["api_key"] == "AIzaSyPaidFrontierKey"
-    assert calls[-1]["model"] == "gemini-4-carbon"
+    assert calls[-1]["model"] == "gemini-4-neon"
     assert calls[-1]["generation_config"] == {"max_output_tokens": 1024, "thinking_level": "low"}
 
-    # 2. Deep Hybrid Ask: Slot 1 (starkes günstiges Paid) + Slot 2 (Frontier Carbon) + Merge + Multi-Round Follow-up
+    # 2. Deep Hybrid Ask: Slot 1 (starkes günstiges Paid) + Slot 2 (Frontier Neon) + Merge + Multi-Round Follow-up
     calls.clear()
     searched_queries.clear()
     res_deep_paid = brain.ask("Vergleiche KI-Agenten 2026", tier=BrainTier.DEEP)
-    assert res_deep_paid.model_used == "gemini-3.8-flash + gemini-4-carbon"
+    assert res_deep_paid.model_used == "gemini-3.8-flash + gemini-4-neon"
     assert res_deep_paid.merge_strategy == "dual_merged"
     assert res_deep_paid.budget_mode == "paid"
     assert any("KI Agenten Benchmarks 2026 Vergleich" in q for q in searched_queries)
-    carbon_calls = [c for c in calls if c.get("model") == "gemini-4-carbon"]
-    assert carbon_calls and carbon_calls[-1]["api_key"] == "AIzaSyPaidFrontierKey"
+    neon_calls = [c for c in calls if c.get("model") == "gemini-4-neon"]
+    assert neon_calls and neon_calls[-1]["api_key"] == "AIzaSyPaidFrontierKey"
 
     # 2b. Standard Hybrid: Slot 1 (Free) + Slot 2 (Paid != Slot 1 durch aktive Diversität, mit nativem google_search-Grounding)
     std_seq = brain.get_sequence(BrainTier.STANDARD)
@@ -3218,7 +3219,7 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
     res_paid = brain.ask("Aktuelle KI Entwicklungen", tier=BrainTier.DEEP)
     assert "gemini-4-hydrogen" in res_free.model_used
     assert res_free.estimated_cost_usd == 0.0
-    assert res_paid.model_used == "gemini-3.8-flash + gemini-4-carbon"
+    assert res_paid.model_used == "gemini-3.8-flash + gemini-4-neon"
     assert res_paid.budget_mode == "paid"
     assert "AIzaSyFreeTestKey" in res_free.text or res_free.merge_strategy == "dual_merged"
     assert "AIzaSyPaidFrontierKey" in res_paid.text or res_paid.merge_strategy == "dual_merged"
@@ -3752,7 +3753,7 @@ def test_v026_all_app_variants_hardening_matrix(
         tier="DEEP",  # Großbuchstaben-Tier wird sauber normalisiert
         on_action=actions_seen.append,
     )
-    assert ask_paid.model_used == "gemini-3.8-flash + gemini-4-carbon"
+    assert ask_paid.model_used == "gemini-3.8-flash + gemini-4-neon"
     assert ask_paid.input_tokens >= 3000
     assert ask_paid.estimated_cost_usd > 0.01
     assert len(actions_seen) >= 2
@@ -4394,9 +4395,8 @@ def test_v033_video_priority_cooldown_thinking_budget_and_details_telemetry(
             now=now,
         )
     ]
-    assert paid_deep_ids[:4] == [
+    assert paid_deep_ids[:3] == [
         "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
     ]
@@ -5159,17 +5159,21 @@ def test_retired_model_marked_retired_and_skipped_on_paid_retry(tmp_path: Path) 
     brain = AIWebsearchBrain.for_dashboard(
         create_brain_repository(sqlite_path=tmp_path / "retired_prune.db"), BrainSecrets()
     )
-    argon = brain.get_model("gemini-4-argon")
-    assert argon is not None
-    brain.repository.upsert_model(
-        argon.model_copy(
-            update={
-                "last_status": ProbeStatus.ERROR,
-                "paid_status": ProbeStatus.ERROR,
-                "last_error": "404 NOT_FOUND: model retired",
-            }
-        )
+    retired_custom = AIModelSpec(
+        id="gemini-4-retired-test",
+        name="Gemini 4 Retired Test",
+        model_id="gemini-4-retired-test",
+        tier_hint=BrainTier.DEEP,
+        is_free=False,
+        free_quota_period="none",
+        paid_api_key_env="GEMINI_PAID_API_KEY",
+        input_cost_per_1m=1.0,
+        output_cost_per_1m=5.0,
+        last_status=ProbeStatus.ERROR,
+        paid_status=ProbeStatus.ERROR,
+        last_error="404 NOT_FOUND: model retired",
     )
+    brain.repository.upsert_model(retired_custom)
     # Simuliere ein zweites Paid-Modell mit temporärem/normalem Fehler (nicht retired)
     neon = brain.get_model("gemini-4-neon")
     assert neon is not None
@@ -5185,11 +5189,11 @@ def test_retired_model_marked_retired_and_skipped_on_paid_retry(tmp_path: Path) 
 
     removed_models, _ = brain.cleanup_unhealthy_items_with_status()
     removed_ids = {mid for mid, _ in removed_models}
-    assert "gemini-4-argon" in removed_ids
-    assert brain.get_model("gemini-4-argon") is None
+    assert "gemini-4-retired-test" in removed_ids
+    assert brain.get_model("gemini-4-retired-test") is None
 
     excluded_m_reasons, _ = brain.repository.list_excluded_reasons()
-    assert excluded_m_reasons.get("gemini-4-argon") == "retired"
+    assert excluded_m_reasons.get("gemini-4-retired-test") == "retired"
 
     excluded_models, _ = brain.repository.list_excluded_ids()
     retry_ids = _resolve_retry_model_ids(
@@ -5198,7 +5202,7 @@ def test_retired_model_marked_retired_and_skipped_on_paid_retry(tmp_path: Path) 
         quota_recovered=True,
         include_paid=True,
     )
-    assert "gemini-4-argon" not in retry_ids
+    assert "gemini-4-retired-test" not in retry_ids
     if "gemini-4-neon" in excluded_models:
         assert excluded_m_reasons.get("gemini-4-neon") == "error"
         assert "gemini-4-neon" in retry_ids
@@ -5281,4 +5285,117 @@ def test_basic_check_hybrid_uses_low_cost_probe_mode(
 
     ask_scrapes = [u for u in scraped_urls if "example.org/hit-" in u]
     assert len(ask_scrapes) <= 1
+    brain.close()
+
+
+def test_v042_cost_cap_pruning_discovery_migration_and_basic_test_only_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifiziert v0.42.0: Max-Kosten-Limit ($0.025), DB-Migration, Discovery-Filter & Basic-Test-Einzelschritt."""
+    from ai_brain import (
+        DEFAULT_MAX_COST_PER_QUERY_USD,
+        exceeds_query_cost_limit,
+    )
+    from ai_brain.models import BrainCitation, BrainFetchedPage
+
+    assert DEFAULT_MAX_COST_PER_QUERY_USD == 0.025
+
+    carbon = AIModelSpec(
+        id="gemini-4-carbon",
+        name="Gemini 4 Carbon",
+        provider=ModelProvider.GOOGLE_GEMINI,
+        model_id="gemini-4-carbon",
+        tier_hint=BrainTier.DEEP,
+        is_free=False,
+    )
+    neon = AIModelSpec(
+        id="gemini-4-neon",
+        name="Gemini 4 Neon",
+        provider=ModelProvider.GOOGLE_GEMINI,
+        model_id="gemini-4-neon",
+        tier_hint=BrainTier.DEEP,
+        is_free=False,
+    )
+    hydro = AIModelSpec(
+        id="gemini-4-hydrogen",
+        name="Gemini 4 Hydrogen",
+        provider=ModelProvider.GOOGLE_GEMINI,
+        model_id="gemini-4-hydrogen",
+        tier_hint=BrainTier.STANDARD,
+        is_free=True,
+    )
+    assert exceeds_query_cost_limit(carbon, 0.025) is True
+    assert exceeds_query_cost_limit(neon, 0.025) is False
+    assert exceeds_query_cost_limit(hydro, 0.025) is False
+    assert exceeds_query_cost_limit(carbon, 0.0) is False
+
+    # 1. Bestehende DB mit Altdaten (> $0.025) & Sequenz-Referenzen wird beim Öffnen automatisch bereinigt
+    db_file = tmp_path / "cost_cap_migrate.db"
+    repo = create_brain_repository(sqlite_path=db_file)
+    repo.upsert_model(carbon)
+    deep_seq = repo.get_sequence(BrainTier.DEEP)
+    repo.upsert_sequence(
+        deep_seq.model_copy(
+            update={
+                "paid_model_sequence": ["gemini-4-carbon", "gemini-4-neon"],
+                "slot2_model_sequence": ["gemini-4-carbon", "gemini-4-neon"],
+                "merge_model_sequence": ["gemini-4-carbon", "gemini-4-neon"],
+            }
+        )
+    )
+    repo.set_meta("cost_cap_v1_pruned", "")
+    repo.close()
+
+    migrated_repo = create_brain_repository(sqlite_path=db_file)
+    assert migrated_repo.get_meta("cost_cap_v1_pruned") == "1"
+    assert migrated_repo.get_model("gemini-4-carbon") is None
+    assert migrated_repo.get_model("gemini-4-neon") is not None
+    m_reasons, _ = migrated_repo.list_excluded_reasons()
+    assert m_reasons.get("gemini-4-carbon") == "too_expensive"
+    deep_after = migrated_repo.get_sequence(BrainTier.DEEP)
+    assert "gemini-4-carbon" not in deep_after.paid_model_sequence
+    assert "gemini-4-carbon" not in deep_after.slot2_model_sequence
+    assert "gemini-4-carbon" not in deep_after.merge_model_sequence
+
+    # 2. run_full_pipeline nur mit Basic Test + dynamischem Kostenlimit ($0.015 entfernt auch Neon $0.024)
+    class _PipeClient:
+        def __init__(self, **_kw: object) -> None:
+            self.interactions = SimpleNamespace(
+                create=lambda **ckw: SimpleNamespace(
+                    status="completed",
+                    output_text='{"status": "ok", "ok": true}' if ckw.get("response_format") else "OK",
+                    steps=[],
+                )
+            )
+            self.models = SimpleNamespace(list=lambda: [])
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _PipeClient)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_search_tool",
+        lambda tool, q, **_kw: [
+            BrainCitation(title="Hit", url="https://example.org/a", snippet="Info", source_tool=tool.id)
+        ],
+    )
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_extractor_tool",
+        lambda tool, url, **_kw: BrainFetchedPage(
+            url=url, title="T", text_content="Text " * 30, extractor_used=tool.id, latency_ms=20
+        ),
+    )
+
+    brain = AIWebsearchBrain.for_dashboard(migrated_repo, BrainSecrets(gemini_free_api_key="AIzaSyFreeTest"))
+    summary = brain.run_full_pipeline(
+        run_discover=False,
+        run_benchmark=False,
+        run_unblock=False,
+        run_prune=False,
+        run_basic_check=True,
+        max_cost_per_query_usd=0.015,
+    )
+    assert summary.executed_steps == ("basic_check",)
+    assert summary.basic_check is not None and summary.basic_check.passed_count >= 1
+    assert any(mid == "gemini-4-neon" for mid, _ in summary.pruned_models)
+    assert brain.get_model("gemini-4-neon") is None
+    assert brain.get_model("gemini-4-hydrogen") is not None
+    assert abs(brain.get_paid_budget_policy().max_cost_per_query_usd - 0.015) < 1e-6
     brain.close()

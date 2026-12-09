@@ -66,9 +66,11 @@ _PAID_ONLY_MARKERS = ("deep-research", "argon", "carbon", "neon", "ultra")
 TYPICAL_QUERY_INPUT_TOKENS = 3000
 TYPICAL_QUERY_OUTPUT_TOKENS = 1000
 DEEP_CHEAP_PAID_MIN_CAPABILITY = 82.0
+DEFAULT_MAX_COST_PER_QUERY_USD = 0.025
 
 __all__ = [
     "DEEP_CHEAP_PAID_MIN_CAPABILITY",
+    "DEFAULT_MAX_COST_PER_QUERY_USD",
     "TYPICAL_QUERY_INPUT_TOKENS",
     "TYPICAL_QUERY_OUTPUT_TOKENS",
     "compute_capability_adjustment",
@@ -86,6 +88,7 @@ __all__ = [
     "estimate_cost_per_query_usd",
     "estimate_dual_query_cost_usd",
     "estimate_model_capability",
+    "exceeds_query_cost_limit",
     "format_cost_per_query",
     "format_model_budget_label",
     "infer_model_is_free",
@@ -168,6 +171,16 @@ def estimate_cost_per_query_usd(
     in_cost, out_cost = resolve_model_token_costs(model)
     usd = (max(0, input_tokens) * in_cost + max(0, output_tokens) * out_cost) / 1_000_000.0
     return round(usd, 6)
+
+
+def exceeds_query_cost_limit(
+    model: AIModelSpec,
+    max_cost_per_query_usd: float | None,
+) -> bool:
+    """Prüft, ob die geschätzten Paid-Kosten je Abfrage das Kostenlimit überschreiten."""
+    if max_cost_per_query_usd is None or max_cost_per_query_usd <= 0.0:
+        return False
+    return estimate_cost_per_query_usd(model) > float(max_cost_per_query_usd)
 
 
 def estimate_cost_per_query_cents(

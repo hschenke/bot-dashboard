@@ -9,20 +9,7 @@ from ai_brain.models import AIModelSpec, TierSequenceConfig, ToolSpec
 def build_default_models() -> list[AIModelSpec]:
     """Liefert alle aktiven stabilen Google Gemini 4/3 & Gemma 4 Modelle (Free-Tier + Paid Frontier)."""
     return [
-        # --- Paid-Only Gemini 4 Frontier (maximal starke Reasoning- & Analyse-Modelle) ---
-        AIModelSpec(
-            id="gemini-4-carbon",
-            name="Gemini 4 Carbon",
-            provider=ModelProvider.GOOGLE_GEMINI,
-            model_id="gemini-4-carbon",
-            tier_hint=BrainTier.DEEP,
-            is_free=False,
-            free_quota_period="none",
-            paid_api_key_env="GEMINI_PAID_API_KEY",
-            max_rpm=60,
-            origin_apps=["gemini-4-frontier"],
-            notes="Stärkstes Google Frontier-Reasoning-Modell für Deep Research, komplexe Analyse & Verifikation (Paid-Only).",
-        ),
+        # --- Paid-Only Gemini 4 Frontier (maximal starke Reasoning- & Analyse-Modelle <= $0.025/Abfrage) ---
         AIModelSpec(
             id="gemini-4-neon",
             name="Gemini 4 Neon",
@@ -34,20 +21,7 @@ def build_default_models() -> list[AIModelSpec]:
             paid_api_key_env="GEMINI_PAID_API_KEY",
             max_rpm=60,
             origin_apps=["gemini-4-frontier"],
-            notes="Schnelles Gemini 4 Frontier-Modell mit xhigh-Thinking zwischen Hydrogen & Carbon (Paid-Only).",
-        ),
-        AIModelSpec(
-            id="gemini-4-argon",
-            name="Gemini 4 Argon",
-            provider=ModelProvider.GOOGLE_GEMINI,
-            model_id="gemini-4-argon",
-            tier_hint=BrainTier.DEEP,
-            is_free=False,
-            free_quota_period="none",
-            paid_api_key_env="GEMINI_PAID_API_KEY",
-            max_rpm=60,
-            origin_apps=["gemini-4-frontier"],
-            notes="Token-effizientes Gemini 4 Frontier-Reasoning-Modell (Paid-Only).",
+            notes="Schnelles Gemini 4 Frontier-Modell mit xhigh-Thinking (Paid-Only).",
         ),
         # --- Free-Tier & Paid-Tier Gemini 4 & 3 ---
         AIModelSpec(
@@ -604,9 +578,7 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
                 "gemini-4-hydrogen",
                 "gemini-4-neon",
                 "gemini-3.8-flash",
-                "gemini-4-carbon",
                 "gemini-3.6-flash",
-                "gemini-4-argon",
             ],
             slot1_model_sequence=[
                 "gemini-4-hydrogen",
@@ -619,10 +591,8 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
             slot2_model_sequence=[
                 "gemini-3.8-flash",
                 "gemini-4-neon",
-                "gemini-4-carbon",
                 "gemini-4-hydrogen",
                 "gemini-3.6-flash",
-                "gemini-4-argon",
             ],
             merge_model_sequence=[
                 "gemini-4-hydrogen",
@@ -680,9 +650,7 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
             paid_extractor_tool_sequence=["jina_reader", "firecrawl_scrape", "direct_http_fetch", "browserbase_fetch"],
             paid_model_sequence=[
                 "gemini-4-neon",
-                "gemini-4-carbon",
                 "gemini-4-hydrogen",
-                "gemini-4-argon",
                 "gemini-3.8-flash",
                 "gemini-3.6-flash",
             ],
@@ -691,21 +659,15 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
                 "gemini-3.6-flash",
                 "gemini-4-hydrogen",
                 "gemini-4-neon",
-                "gemini-4-argon",
-                "gemini-4-carbon",
             ],
             slot2_model_sequence=[
-                "gemini-4-carbon",
                 "gemini-4-neon",
-                "gemini-4-argon",
                 "gemini-4-hydrogen",
                 "gemini-3.8-flash",
                 "gemini-3.6-flash",
             ],
             merge_model_sequence=[
-                "gemini-4-carbon",
                 "gemini-4-neon",
-                "gemini-4-argon",
                 "gemini-4-hydrogen",
                 "gemini-3.8-flash",
             ],
@@ -718,6 +680,6 @@ def build_default_sequences() -> dict[BrainTier, TierSequenceConfig]:
             single_pass=False,
             use_deep_agent=False,
             paid_use_deep_agent=False,
-            optimization_rationale="[DEEP] Slot 1: gemini-3.8-flash + Slot 2: gemini-4-carbon → Merge: gemini-4-carbon",
+            optimization_rationale="[DEEP] Slot 1: gemini-3.8-flash + Slot 2: gemini-4-neon → Merge: gemini-4-neon",
         ),
     }

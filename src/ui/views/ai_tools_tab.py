@@ -88,7 +88,7 @@ def render_tools_tab(
             ),
         },
     )
-    st.caption("ℹ️ Kontingent-Tools werden im Benchmark geschont und im Echtbetrieb passiv mitgezählt.")
+    st.caption("ℹ️ Kontingent-Tools werden bei Sync & Optimize standardmäßig mitgetestet und im Echtbetrieb passiv mitgezählt.")
 
     if any(t.last_status == ProbeStatus.AUTH_MISSING for t in resolved):
         st.caption("ℹ️ Fehlende Tool API-Keys werden im Tab **🔐 Vault** verwaltet.")

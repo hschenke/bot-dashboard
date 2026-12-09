@@ -78,7 +78,7 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "ai_top_btn_pipeline" in pipeline_btn.proto.id
     assert pipeline_btn.proto.type == "secondary"
 
-    # Ablauf-Optionen im eingeklappten Expander: Preview-Checkbox entfernt, Kontingent- & Paid-Option standardmäßig AUS
+    # Ablauf-Optionen im eingeklappten Expander: 5 Schritte (inkl. Basic Test), Kontingent-Checkbox entfernt (immer aktiv), Max. Kosten pro Abfrage ($)
     options_exp = next(e for e in at.expander if "Ablauf-Optionen" in e.label)
     assert options_exp.proto.expanded is False
     exp_cb_labels = [c.label for c in options_exp.checkbox]
@@ -87,10 +87,12 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "🚀 Benchmark" in exp_cb_labels
     assert "🔓 Unblock" in exp_cb_labels
     assert "🧹 Prune Failing" in exp_cb_labels
-    quota_cb = next(c for c in options_exp.checkbox if c.key == "ai_opt_include_quota_tools")
-    assert quota_cb.value is False
+    assert "🧪 Basic Test" in exp_cb_labels
+    assert not any(c.key == "ai_opt_include_quota_tools" for c in options_exp.checkbox)
     free_sync_cb = next(c for c in options_exp.checkbox if c.key == "ai_opt_free_only_sync")
     assert free_sync_cb.value is False
+    max_cost_inp = next(n for n in options_exp.number_input if n.key == "ai_opt_max_cost_per_query")
+    assert abs(float(max_cost_inp.value) - 0.025) < 1e-6
     assert not any("Ausgeschlossene Modelle erneut prüfen" in c.label for c in at.checkbox)
 
     # 6 zustandslose Tabs (0-ms Client-Wechsel, F5-Persistenz via `?tab=...`): Sequencing (0), AI (1), Tools (2), Vault (3), Verbrauch (4), Logs (5)
@@ -152,10 +154,9 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     for non_vault_idx in (0, 1, 2, 4, 5):
         assert not any("Missing Key" in b.label for b in at.tabs[non_vault_idx].button)
 
-    # Free- & Paid-Tier API-Key-Felder im manuellen Modell-Formular (Tab 1) vorbereitet
-    model_inputs = [t.label for t in at.tabs[1].text_input]
-    assert "Free-Tier API-Key Env" in model_inputs
-    assert "Paid-Tier API-Key Env (optional)" in model_inputs
+    # Manuelles Modell-Anlage-Formular im AI-Tab entfernt (Discovery + Schnellsteuerung bleiben aktiv)
+    assert len(at.tabs[1].text_input) == 0
+    assert not any("Neues AI-Modell" in e.label for e in at.tabs[1].expander)
 
     # Tab 3 (Vault): kompakt ohne Modell-Auflistungen, mit Free/Paid/Tool-Keys & 1 Flotten-Key
     vault_btn_keys = [b.key for b in at.tabs[3].button]
@@ -267,6 +268,8 @@ def test_ai_brain_unified_pipeline_button_runs_overlay_outside_columns(tmp_path:
 
     brain.run_full_pipeline.assert_called_once()
     assert brain.run_full_pipeline.call_args.kwargs["run_basic_check"] is True
+    assert brain.run_full_pipeline.call_args.kwargs["include_quota_tools"] is True
+    assert abs(brain.run_full_pipeline.call_args.kwargs["max_cost_per_query_usd"] - 0.025) < 1e-6
     assert spinner_depths == [0]
     assert session_state["ai_brain_feedback"]["level"] == "success"
     assert "run999" in session_state["ai_brain_feedback"]["message"]
@@ -302,7 +305,9 @@ def test_ai_brain_sequences_auto_managed_with_expandable_overflow_details(
     assert '<details class="ai-seq-inline">' in seq_html
     assert "#5 " in seq_html
     assert "gemini-3.6-flash" in seq_html
-    assert "gemini-4-argon" in seq_html
+    assert "gemini-4-neon" in seq_html
+    assert "gemini-4-argon" not in seq_html
+    assert "gemini-4-carbon" not in seq_html
 
 
 def test_ai_vault_tab_secret_dialog_and_three_app_token_management(
@@ -733,9 +738,9 @@ def test_ai_view_v024_models_filter_single_probe_and_paid_sequences(
     assert '<details class="ai-seq-more">' in seq_markdowns
     assert len(at.tabs[0].text_input) == 0
 
-    # 2. AI-Tab zeigt alle 11 Werkskatalog-Modelle inkl. Power, P/L, Kosten/Abfrage (ohne Tier- & Latenz-Spalte)
+    # 2. AI-Tab zeigt alle 9 Werkskatalog-Modelle (<= $0.025/Abfrage) inkl. Power, P/L, Kosten/Abfrage
     all_models_df = at.tabs[1].dataframe[0].value
-    assert len(all_models_df) == 11
+    assert len(all_models_df) == 9
     assert "Power" in list(all_models_df.columns)
     assert "P/L" in list(all_models_df.columns)
     assert "Kosten/Abfrage" in list(all_models_df.columns)
@@ -745,20 +750,20 @@ def test_ai_view_v024_models_filter_single_probe_and_paid_sequences(
     at = budget_radio.set_value("💰 Paid").run()
     assert not at.exception
     paid_df = at.tabs[1].dataframe[0].value
-    assert len(paid_df) == 3
-    assert set(paid_df["Name"]) == {"Gemini 4 Carbon", "Gemini 4 Neon", "Gemini 4 Argon"}
+    assert len(paid_df) == 1
+    assert set(paid_df["Name"]) == {"Gemini 4 Neon"}
 
-    # Einzel-Test für Paid-Modell gemini-4-carbon (Routine-Erfolg als Toast-Popup)
+    # Einzel-Test für Paid-Modell gemini-4-neon (Routine-Erfolg als Toast-Popup)
     model_sel = next(s for s in at.tabs[1].selectbox if s.key == "ai_model_quick_sel")
-    at = model_sel.set_value("gemini-4-carbon").run()
+    at = model_sel.set_value("gemini-4-neon").run()
     probe_btn = next(b for b in at.tabs[1].button if b.key == "ai_model_probe_btn")
     at = probe_btn.click().run()
     assert not at.exception
-    assert any("gemini-4-carbon" in t.value and "OK" in t.value for t in at.toast)
+    assert any("gemini-4-neon" in t.value and "OK" in t.value for t in at.toast)
 
     reopened = create_dashboard_brain(AppSettings(brain_sqlite_path=str(db_file)))
-    carbon = reopened.get_model("gemini-4-carbon")
-    assert carbon is not None and carbon.last_status == ProbeStatus.OK
+    neon = reopened.get_model("gemini-4-neon")
+    assert neon is not None and neon.last_status == ProbeStatus.OK
     reopened.close()
 
     # 3. Mobile-First, Streamlit-Header-Clearance & Dismissible-Alert-CSS-Selektoren sind verankert
@@ -1600,12 +1605,12 @@ def test_v041_stateless_tabs_nonblocking_swr_and_live_poller(
 
     monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _FakeProbeGenAI)
     probe_brain = create_dashboard_brain(AppSettings(brain_sqlite_path=str(probe_db)))
-    probe_entry = probe_brain.probe_single_model("gemini-4-carbon", include_paid=True)
+    probe_entry = probe_brain.probe_single_model("gemini-4-neon", include_paid=True)
     assert probe_entry.status == ProbeStatus.OK
     probe_summary = probe_brain.get_paid_usage_summary()
     assert probe_summary.total_paid_calls >= 1
     assert probe_summary.total_usd > 0.0
-    assert any(r.action == "probe" and r.model_id == "gemini-4-carbon" for r in probe_summary.rows)
+    assert any(r.action == "probe" and r.model_id == "gemini-4-neon" for r in probe_summary.rows)
     probe_brain.close()
     invalidate_ai_ui_cache()
 
@@ -1701,3 +1706,93 @@ def test_v0411_tracks_tool_use_tokens_and_failed_empty_interaction_usage() -> No
     assert snap_inc.thought_tokens == 500
     assert snap_inc.cost_usd > 0.0
     assert len(snap_inc.events) == 1
+
+
+def test_v042_ui_options_basic_test_toggle_quota_always_on_cost_cap_and_no_manual_model_form(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifiziert v0.42.0 UI: 5 Ablauf-Schritte, kein Kontingent-Schalter, Max-Kosten-Input & kein manuelles Modell-Formular."""
+    from unittest.mock import patch
+
+    from ai_brain import BasicCheckItem, BasicCheckReport
+    from src.config.settings import AppSettings
+    from src.domain.enums import AuthRole
+    from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
+    from src.ui.views.ai_view import render_ai_view
+    from streamlit.testing.v1 import AppTest
+
+    invalidate_ai_ui_cache()
+    db_file = tmp_path / "v042_ui.db"
+    monkeypatch.setenv("BRAIN_SQLITE_PATH", str(db_file))
+
+    def _app() -> None:
+        import os
+
+        from src.config.settings import AppSettings
+        from src.domain.enums import AuthRole
+        from src.ui.views.ai_view import render_ai_view
+
+        render_ai_view(AppSettings(brain_sqlite_path=os.environ["BRAIN_SQLITE_PATH"]), role=AuthRole.ADMIN)
+
+    at = AppTest.from_function(_app).run(timeout=15)
+    assert not at.exception
+
+    options_exp = next(e for e in at.expander if "Ablauf-Optionen" in e.label)
+    assert not any(c.key == "ai_opt_include_quota_tools" for c in options_exp.checkbox)
+    basic_cb = next(c for c in options_exp.checkbox if c.key == "ai_opt_basic_check")
+    assert basic_cb.value is True
+    cost_inp = next(n for n in options_exp.number_input if n.key == "ai_opt_max_cost_per_query")
+    assert abs(float(cost_inp.value) - 0.025) < 1e-6
+    assert not any("Neues AI-Modell" in e.label for e in at.tabs[1].expander)
+
+    # Nur Basic Test aktiviert, Kostenlimit auf $0.015 gesetzt -> genau diese Werte werden an run_full_pipeline übergeben
+    repo = create_brain_repository(sqlite_path=tmp_path / "v042_pipe_ui.db")
+    brain = AIWebsearchBrain.for_dashboard(repo)
+    brain.run_full_pipeline = MagicMock(  # type: ignore[method-assign]
+        return_value=PipelineSummary(
+            executed_steps=("basic_check",),
+            basic_check=BasicCheckReport(
+                checked_at="2026-12-09T12:00:00+00:00",
+                include_paid=False,
+                items=[BasicCheckItem(check_id="free_ask", label="Ask", scope="free", passed=True)],
+                passed_count=1,
+                failed_count=0,
+                skipped_count=0,
+                total_cost_usd=0.0,
+            ),
+        )
+    )
+
+    class _RerunCalled(Exception):
+        pass
+
+    checkbox_overrides = {
+        "ai_opt_discover": False,
+        "ai_opt_benchmark": False,
+        "ai_opt_unblock": False,
+        "ai_opt_prune": False,
+        "ai_opt_basic_check": True,
+        "ai_opt_free_only_sync": False,
+    }
+    session_state: dict[str, Any] = {}
+    invalidate_ai_ui_cache()
+    with (
+        patch("src.ui.views.ai_view.create_dashboard_brain", return_value=brain),
+        patch("streamlit.session_state", session_state),
+        patch("streamlit.checkbox", side_effect=lambda label, **kw: checkbox_overrides.get(kw.get("key", ""), kw.get("value", False))),
+        patch("streamlit.number_input", side_effect=lambda label, **kw: 0.015 if kw.get("key") == "ai_opt_max_cost_per_query" else kw.get("value", 0)),
+        patch("streamlit.button", side_effect=lambda label, **kw: label == "🚀 Sync & Optimize"),
+        patch("streamlit.rerun", side_effect=_RerunCalled),
+        pytest.raises(_RerunCalled),
+    ):
+        render_ai_view(AppSettings(brain_sqlite_path=str(tmp_path / "v042_pipe_ui.db")), role=AuthRole.ADMIN)
+
+    brain.run_full_pipeline.assert_called_once()
+    kw = brain.run_full_pipeline.call_args.kwargs
+    assert kw["run_discover"] is False
+    assert kw["run_benchmark"] is False
+    assert kw["run_unblock"] is False
+    assert kw["run_prune"] is False
+    assert kw["run_basic_check"] is True
+    assert kw["include_quota_tools"] is True
+    assert abs(kw["max_cost_per_query_usd"] - 0.015) < 1e-6

@@ -369,10 +369,12 @@ def format_discover_feedback(summary: DiscoverySummary, *, prefix: str = "Discov
     if summary.recovered_models:
         parts.append(f"{len(summary.recovered_models)} von Quota/Error auf OK")
     skipped = len(summary.skipped_excluded) + len(summary.skipped_unhealthy)
+    too_exp = len(summary.skipped_too_expensive)
     notes = [
         n
         for n in (
             f"{skipped} defekte/ausgeschlossene" if skipped else "",
+            f"{too_exp} zu teure" if too_exp else "",
             f"{len(summary.skipped_previews)} Preview-Modelle" if summary.skipped_previews else "",
         )
         if n

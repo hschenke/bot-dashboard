@@ -8,7 +8,6 @@ from ai_brain import (
     AIWebsearchBrain,
     BrainError,
     BrainTier,
-    ModelProvider,
     ProbeStatus,
     compute_model_power_score,
     compute_paid_value_score,
@@ -102,76 +101,6 @@ def _render_model_controls(brain: AIWebsearchBrain, resolved: list[AIModelSpec])
         st.rerun()
 
 
-def _render_model_form(brain: AIWebsearchBrain, resolved: list[AIModelSpec]) -> None:
-    model_ids = [m.id for m in resolved]
-    with st.expander("➕ Neues AI-Modell manuell eintragen oder bearbeiten", expanded=False):
-        edit_options = ["➕ Neues Modell hinzufügen", *model_ids]
-        target_mode = st.selectbox("Vorlage / Bearbeitung", options=edit_options, key="ai_model_edit_target")
-        existing = next((m for m in resolved if m.id == target_mode), None)
-
-        with st.form(f"ai_model_crud_form_{target_mode}"):
-            c1, c2 = st.columns(2)
-            with c1:
-                m_id = st.text_input("Modell-ID (eindeutig)", value=existing.id if existing else "", placeholder="z. B. gemini-4-carbon")
-                m_name = st.text_input("Anzeigename", value=existing.name if existing else "", placeholder="z. B. Gemini 4 Carbon")
-                m_provider = st.selectbox("Provider", options=list(ModelProvider), index=list(ModelProvider).index(existing.provider) if existing else 0, format_func=lambda p: p.value)
-                m_model_id = st.text_input("API Model-Slug", value=existing.model_id if existing else "", placeholder="gemini-4-carbon")
-            with c2:
-                m_tier = st.selectbox("Ziel-Stufe (Tier Hint)", options=[BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP], index=[BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP].index(existing.tier_hint) if existing else 0, format_func=lambda t: t.value.capitalize())
-                m_key_env = st.text_input("Free-Tier API-Key Env", value=existing.api_key_env if existing else "GEMINI_FREE_API_KEY")
-                m_paid_key_env = st.text_input("Paid-Tier API-Key Env (optional)", value=existing.paid_api_key_env if existing else "GEMINI_PAID_API_KEY")
-                m_base_url = st.text_input("Base-URL (für OpenAI-Compat)", value=existing.base_url if existing else "", placeholder="https://api.groq.com/openai/v1")
-            c_rpm, c_notes = st.columns([1, 2])
-            with c_rpm:
-                m_rpm = st.number_input("Max RPM", min_value=1, max_value=240, value=existing.max_rpm if existing else 15)
-            with c_notes:
-                m_notes = st.text_input("Notiz", value=existing.notes if existing else "")
-            c3, c4, c5 = st.columns(3)
-            with c3:
-                m_struct = st.checkbox("Structured JSON Output", value=existing.supports_structured_output if existing else True)
-            with c4:
-                m_is_free = st.checkbox("Kostenlos im Free-Tier (ohne allow_paid)", value=existing.is_free if existing else True)
-            with c5:
-                m_enabled = st.checkbox("Aktiviert", value=existing.enabled if existing else True)
-            submitted = st.form_submit_button("💾 Modell speichern", width="stretch")
-
-        if submitted:
-            try:
-                spec = AIModelSpec(
-                    id=m_id.strip().lower(),
-                    name=m_name.strip() or m_id.strip(),
-                    provider=m_provider,
-                    model_id=m_model_id.strip() or m_id.strip(),
-                    tier_hint=m_tier,
-                    is_free=bool(m_is_free),
-                    free_quota_limit=existing.free_quota_limit if existing else 0,
-                    free_quota_period="unlimited" if m_is_free else "none",
-                    free_quota_unit=existing.free_quota_unit if existing else "requests",
-                    requires_api_key=bool(m_key_env.strip() or m_paid_key_env.strip()),
-                    api_key_env=m_key_env.strip(),
-                    paid_api_key_env=m_paid_key_env.strip(),
-                    base_url=m_base_url.strip(),
-                    supports_structured_output=bool(m_struct),
-                    supports_google_search=(m_provider == ModelProvider.GOOGLE_GEMINI and not m_model_id.lower().startswith("gemma-")),
-                    supports_url_context=(m_provider == ModelProvider.GOOGLE_GEMINI and not m_model_id.lower().startswith("gemma-")),
-                    is_deep_agent=(m_provider == ModelProvider.GEMINI_DEEP_AGENT),
-                    max_rpm=int(m_rpm),
-                    enabled=bool(m_enabled),
-                    source="custom" if existing is None else existing.source,
-                    origin_apps=existing.origin_apps if existing else ["manual"],
-                    notes=m_notes.strip(),
-                    input_cost_per_1m=existing.input_cost_per_1m if existing else None,
-                    output_cost_per_1m=existing.output_cost_per_1m if existing else None,
-                )
-                saved = brain.add_or_update_model(spec)
-                invalidate_ai_ui_cache()
-                _set_feedback("success", f"Modell '{saved.id}' gespeichert.")
-                st.rerun()
-            except (BrainError, ValueError) as exc:
-                _set_feedback("error", f"Ungültiges Modell: {exc}")
-                st.rerun()
-
-
 def render_models_tab(
     brain: AIWebsearchBrain,
     is_admin: bool,
@@ -251,4 +180,3 @@ def render_models_tab(
         return
 
     _render_model_controls(brain, visible or sorted_models)
-    _render_model_form(brain, sorted_models)

@@ -74,6 +74,7 @@ from ai_brain.models import (
     derive_tier_key_envs,
 )
 from ai_brain.optimizer import DEFAULT_TEST_QUERY, DEFAULT_TEST_URL, optimize_tier_sequences
+from ai_brain.pricing import exceeds_query_cost_limit
 from ai_brain.rate_limiter import LlmRateLimiter, get_global_rate_limiter
 from ai_brain.secrets_vault import encrypt_secret_value, validate_secret_env_name
 from ai_brain.security import validate_safe_external_url
@@ -546,15 +547,25 @@ class AIWebsearchBrain:
         *,
         include_http_202: bool = True,
         fault_tolerant: bool = True,
+        max_cost_per_query_usd: float | None = None,
     ) -> tuple[list[tuple[str, ProbeStatus]], list[tuple[str, ProbeStatus]]]:
-        """Entfernt fehlertolerant nur dauerhaft defekte/abgeschaltete Einträge & HTTP-202-Blocker (schont Builtins & 429/5xx)."""
+        """Entfernt fehlertolerant nur dauerhaft defekte/abgeschaltete Einträge, zu teure Modelle & HTTP-202-Blocker."""
         bad = set(statuses)
+        eff_max_cost = (
+            self.get_paid_budget_policy().max_cost_per_query_usd
+            if max_cost_per_query_usd is None
+            else float(max_cost_per_query_usd)
+        )
         removed_model_records = [
-            (m.id, m.last_status, m.last_error)
+            (m.id, m.last_status, m.last_error, exceeds_query_cost_limit(m, eff_max_cost))
             for m in self._repo.list_models()
-            if _should_clean_model(m, bad, fault_tolerant=fault_tolerant) and self._repo.delete_model(m.id)
+            if (
+                exceeds_query_cost_limit(m, eff_max_cost)
+                or _should_clean_model(m, bad, fault_tolerant=fault_tolerant)
+            )
+            and self._repo.delete_model(m.id)
         ]
-        removed_models = [(mid, st) for mid, st, _ in removed_model_records]
+        removed_models = [(mid, st) for mid, st, _, _ in removed_model_records]
         removed_tools = [
             (t.id, t.last_status)
             for t in self._repo.list_tools()
@@ -565,11 +576,15 @@ class AIWebsearchBrain:
             rem_t_ids = [tid for tid, _ in removed_tools]
             model_reasons = {
                 mid: (
-                    "quota_limited"
-                    if st == ProbeStatus.QUOTA_LIMITED
-                    else ("retired" if _is_permanent_retired_error(err) else "error")
+                    "too_expensive"
+                    if too_exp
+                    else (
+                        "quota_limited"
+                        if st == ProbeStatus.QUOTA_LIMITED
+                        else ("retired" if _is_permanent_retired_error(err) else "error")
+                    )
                 )
-                for mid, st, err in removed_model_records
+                for mid, st, err, too_exp in removed_model_records
             }
             tool_reasons = {
                 tid: ("quota_limited" if st == ProbeStatus.QUOTA_LIMITED else "error")
@@ -602,10 +617,14 @@ class AIWebsearchBrain:
         *,
         include_http_202: bool = True,
         fault_tolerant: bool = True,
+        max_cost_per_query_usd: float | None = None,
     ) -> tuple[list[str], list[str]]:
-        """Entfernt fehlertolerant nur dauerhaft defekte/abgeschaltete Einträge & HTTP-202-Blocker."""
+        """Entfernt fehlertolerant nur dauerhaft defekte/abgeschaltete Einträge, zu teure Modelle & HTTP-202-Blocker."""
         rem_m, rem_t = self.cleanup_unhealthy_items_with_status(
-            statuses=statuses, include_http_202=include_http_202, fault_tolerant=fault_tolerant
+            statuses=statuses,
+            include_http_202=include_http_202,
+            fault_tolerant=fault_tolerant,
+            max_cost_per_query_usd=max_cost_per_query_usd,
         )
         return [mid for mid, _ in rem_m], [tid for tid, _ in rem_t]
 
@@ -1034,9 +1053,15 @@ class AIWebsearchBrain:
         verify_discovered: bool = True,
         include_paid: bool | None = None,
         include_quota_tools: bool = False,
+        max_cost_per_query_usd: float | None = None,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> DiscoverySummary:
         eff_paid = self._resolve_paid_availability()[0] if include_paid is None else bool(include_paid)
+        eff_max_cost = (
+            self.get_paid_budget_policy().max_cost_per_query_usd
+            if max_cost_per_query_usd is None
+            else float(max_cost_per_query_usd)
+        )
         reset_usage_accumulator()
         try:
             return auto_sync_catalog(
@@ -1048,6 +1073,7 @@ class AIWebsearchBrain:
                 verify_discovered=verify_discovered,
                 include_paid=eff_paid,
                 include_quota_tools=include_quota_tools,
+                max_cost_per_query_usd=eff_max_cost,
                 on_progress=on_progress,
             )
         finally:
@@ -1109,12 +1135,23 @@ class AIWebsearchBrain:
         run_prune: bool = True,
         run_basic_check: bool = True,
         include_paid: bool | None = None,
-        include_quota_tools: bool = False,
+        include_quota_tools: bool = True,
+        max_cost_per_query_usd: float | None = None,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> PipelineSummary:
         """Führt den kombinierten AI-Brain-Ablauf aus (Discover → Benchmark → Unblock → Prune → Basic Check)."""
         self._refresh_runtime_secrets()
         eff_paid = self._resolve_paid_availability()[0] if include_paid is None else bool(include_paid)
+        policy = self.get_paid_budget_policy()
+        if max_cost_per_query_usd is not None:
+            eff_max_cost = max(0.0, float(max_cost_per_query_usd))
+            if abs(policy.max_cost_per_query_usd - eff_max_cost) > 1e-9:
+                self._repo.save_paid_budget_policy(
+                    policy.model_copy(update={"max_cost_per_query_usd": eff_max_cost})
+                )
+        else:
+            eff_max_cost = policy.max_cost_per_query_usd
+
         steps: list[tuple[str, float]] = [
             (name, weight)
             for name, enabled, weight in (
@@ -1122,13 +1159,12 @@ class AIWebsearchBrain:
                 ("benchmark", run_benchmark, 0.36),
                 ("unblock", run_unblock, 0.14),
                 ("prune", run_prune, 0.08),
+                ("basic_check", run_basic_check, 0.16),
             )
             if enabled
         ]
         if not steps:
             return PipelineSummary()
-        if run_basic_check:
-            steps.append(("basic_check", 0.16))
 
         total_w = sum(w for _, w in steps)
         total_steps = len(steps)
@@ -1138,7 +1174,10 @@ class AIWebsearchBrain:
         discovery: DiscoverySummary | None = None
         benchmark: BenchmarkReport | None = None
         unblock: UnblockSummary | None = None
-        pruned_models: list[tuple[str, ProbeStatus]] = []
+        pruned_models: list[tuple[str, ProbeStatus]] = [
+            (mid, ProbeStatus.UNTESTED)
+            for mid in self._repo.prune_models_above_cost(eff_max_cost)
+        ]
         pruned_tools: list[tuple[str, ProbeStatus]] = []
         basic_check: BasicCheckReport | None = None
 
@@ -1159,6 +1198,7 @@ class AIWebsearchBrain:
                     verify_discovered=True,
                     include_paid=eff_paid,
                     include_quota_tools=include_quota_tools,
+                    max_cost_per_query_usd=eff_max_cost,
                     on_progress=cb,
                 )
                 warnings.extend(discovery.warnings)
@@ -1180,7 +1220,10 @@ class AIWebsearchBrain:
             elif step_name == "prune":
                 cb = _slice_cb(cursor, span, f"{step_idx}/{total_steps} Prune")
                 cb(0.25, "Bereinige dauerhaft defekte & HTTP-202-Einträge...")
-                pruned_models, pruned_tools = self.cleanup_unhealthy_items_with_status()
+                extra_pruned_models, pruned_tools = self.cleanup_unhealthy_items_with_status(
+                    max_cost_per_query_usd=eff_max_cost,
+                )
+                pruned_models.extend(extra_pruned_models)
                 cb(1.0, "Bereinigung & Sequenz-Optimierung abgeschlossen.")
                 executed.append("prune")
             elif step_name == "basic_check":

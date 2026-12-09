@@ -20,7 +20,7 @@ from ai_brain.exceptions import BrainValidationError
 from ai_brain.llm_runner import UnifiedLLMRunner
 from ai_brain.models import AIModelSpec, BrainSecrets, ToolSpec
 from ai_brain.optimizer import optimize_tier_sequences
-from ai_brain.pricing import infer_model_is_free
+from ai_brain.pricing import exceeds_query_cost_limit, infer_model_is_free
 from ai_brain.quotas import is_quota_limited_tool, select_grounding_model
 from ai_brain.security import validate_identifier
 from ai_brain.storage import BrainRepository
@@ -139,6 +139,7 @@ class DiscoverySummary:
     skipped_excluded: list[str] = field(default_factory=list)
     skipped_unhealthy: list[str] = field(default_factory=list)
     skipped_previews: list[str] = field(default_factory=list)
+    skipped_too_expensive: list[str] = field(default_factory=list)
     existing_previews_count: int = 0
 
 
@@ -154,6 +155,8 @@ def _sync_new_builtins(
     excluded_tools: set[str],
     *,
     retry_model_ids: set[str] | None = None,
+    max_cost_per_query_usd: float | None = None,
+    skipped_too_expensive: list[str] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     raw_meta = repo.get_meta("known_builtin_ids", "{}")
     try:
@@ -169,6 +172,10 @@ def _sync_new_builtins(
     added_m: list[str] = []
     skipped: list[str] = []
     for m in build_default_models():
+        if exceeds_query_cost_limit(m, max_cost_per_query_usd):
+            if skipped_too_expensive is not None:
+                skipped_too_expensive.append(m.id)
+            continue
         if m.id in excluded_models:
             if m.id not in retry_set:
                 skipped.append(m.id)
@@ -594,7 +601,7 @@ def _resolve_retry_model_ids(
         retry.update(
             mid
             for mid in excluded_models
-            if excluded_reasons.get(mid, "") in {"quota_limited", "error", "legacy"}
+            if excluded_reasons.get(mid, "") in {"quota_limited", "error", "legacy", "too_expensive"}
             and not infer_model_is_free(mid)
         )
     return retry
@@ -649,6 +656,7 @@ def auto_sync_catalog(
     verify_discovered: bool = True,
     include_paid: bool = False,
     include_quota_tools: bool = False,
+    max_cost_per_query_usd: float | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> DiscoverySummary:
     """Erkennt neue/reaktivierte stabile Free- & Paid-Modelle sowie Tools (ohne Previews)."""
@@ -682,8 +690,15 @@ def auto_sync_catalog(
         quota_recovered=quota_recovered,
         include_paid=include_paid,
     )
+    skipped_too_expensive: list[str] = []
     added_models, added_tools, skipped_excluded = _sync_new_builtins(
-        repo, secrets, excluded_models, excluded_tools, retry_model_ids=retry_ids
+        repo,
+        secrets,
+        excluded_models,
+        excluded_tools,
+        retry_model_ids=retry_ids,
+        max_cost_per_query_usd=max_cost_per_query_usd,
+        skipped_too_expensive=skipped_too_expensive,
     )
     sources = ["builtins"]
     warnings: list[str] = []
@@ -719,6 +734,9 @@ def auto_sync_catalog(
             seen_candidates.add(spec.id)
             if is_preview_or_experimental_model(spec.model_id, spec.name):
                 skipped_previews.append(spec.id)
+                continue
+            if exceeds_query_cost_limit(spec, max_cost_per_query_usd):
+                skipped_too_expensive.append(spec.id)
                 continue
             if spec.id in excluded_models and spec.id not in retry_ids:
                 skipped_excluded.append(spec.id)
@@ -836,5 +854,6 @@ def auto_sync_catalog(
         skipped_excluded=skipped_excluded,
         skipped_unhealthy=skipped_unhealthy,
         skipped_previews=skipped_previews,
+        skipped_too_expensive=skipped_too_expensive,
         existing_previews_count=existing_previews_count,
     )

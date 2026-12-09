@@ -334,6 +334,10 @@ class BrainRepository:
                 self._reconcile_catalog_v2()
             elif self.get_meta("paid_value_v1") != "1" or self.get_meta("hybrid_dual_v1") != "1":
                 self._refresh_auto_sequences_for_paid_value()
+            if self.get_meta("cost_cap_v1_pruned") != "1":
+                policy = self.get_paid_budget_policy()
+                self.prune_models_above_cost(policy.max_cost_per_query_usd)
+                self.set_meta("cost_cap_v1_pruned", "1")
             if self.get_meta("usage_daily_backfilled_v1") != "1":
                 self._backfill_usage_daily_from_logs()
             self.prune_expired_access_logs()
@@ -365,6 +369,7 @@ class BrainRepository:
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("catalog_v3_resilient", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("paid_value_v1", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("hybrid_dual_v1", "1")))
+        stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("cost_cap_v1_pruned", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("usage_daily_backfilled_v1", "1")))
         self._executor.execute_batch(stmts)
 
@@ -630,6 +635,61 @@ class BrainRepository:
         clean_id = validate_identifier(model_id, "Modell-ID")
         res = self._executor.execute("DELETE FROM brain_models WHERE id = ?", (clean_id,))
         return res.affected_rows > 0
+
+    def prune_models_above_cost(self, max_cost_per_query_usd: float) -> list[str]:
+        """Entfernt Modelle oberhalb der Kostenobergrenze je Abfrage und bereinigt alle Sequenzen."""
+        from ai_brain.optimizer import optimize_tier_sequences
+        from ai_brain.pricing import exceeds_query_cost_limit
+
+        if max_cost_per_query_usd <= 0.0:
+            return []
+        removed = [
+            m.id
+            for m in self.list_models()
+            if exceeds_query_cost_limit(m, max_cost_per_query_usd) and self.delete_model(m.id)
+        ]
+        if not removed:
+            return []
+        self.add_excluded_ids(
+            model_ids=removed,
+            model_reasons={mid: "too_expensive" for mid in removed},
+        )
+        drop_set = set(removed)
+        for seq in self.list_sequences().values():
+            new_m = [mid for mid in seq.model_sequence if mid not in drop_set]
+            new_pm = [mid for mid in seq.paid_model_sequence if mid not in drop_set]
+            new_s1 = [mid for mid in seq.slot1_model_sequence if mid not in drop_set]
+            new_s2 = [mid for mid in seq.slot2_model_sequence if mid not in drop_set]
+            new_mg = [mid for mid in seq.merge_model_sequence if mid not in drop_set]
+            if (
+                new_m != seq.model_sequence
+                or new_pm != seq.paid_model_sequence
+                or new_s1 != seq.slot1_model_sequence
+                or new_s2 != seq.slot2_model_sequence
+                or new_mg != seq.merge_model_sequence
+            ):
+                self.upsert_sequence(
+                    seq.model_copy(
+                        update={
+                            "model_sequence": new_m,
+                            "paid_model_sequence": new_pm,
+                            "slot1_model_sequence": new_s1,
+                            "slot2_model_sequence": new_s2,
+                            "merge_model_sequence": new_mg,
+                        }
+                    )
+                )
+        refreshed = optimize_tier_sequences(
+            self.list_models(),
+            self.list_tools(),
+            self.list_sequences(),
+            force_overwrite=False,
+            usage_state=self.load_usage_quotas(),
+        )
+        for seq in refreshed.values():
+            if not seq.manual_override:
+                self.upsert_sequence(seq)
+        return removed
 
     def list_tools(self, enabled_only: bool = False) -> list[ToolSpec]:
         res = self._executor.execute("SELECT payload_json FROM brain_tools ORDER BY id ASC")

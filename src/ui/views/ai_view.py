@@ -136,10 +136,11 @@ def _run_pipeline_action(
     run_benchmark: bool,
     run_unblock: bool,
     run_prune: bool,
+    run_basic_check: bool,
     include_paid: bool | None,
-    include_quota_tools: bool,
+    max_cost_per_query_usd: float,
 ) -> None:
-    if not any((run_discover, run_benchmark, run_unblock, run_prune)):
+    if not any((run_discover, run_benchmark, run_unblock, run_prune, run_basic_check)):
         _flash(
             "warning",
             "Kein Ablauf-Schritt ausgewählt — bitte unter 'Ablauf-Optionen' mindestens einen Schritt aktivieren.",
@@ -149,15 +150,16 @@ def _run_pipeline_action(
     try:
         summary = run_with_task_overlay(
             "🚀 Sync & Optimize",
-            "Starte kombinierten AI-Brain-Ablauf (Discover → Benchmark → Unblock → Prune → Basic Check)...",
+            "Starte kombinierten AI-Brain-Ablauf (Discover → Benchmark → Unblock → Prune → Basic Test)...",
             lambda cb: brain.run_full_pipeline(
                 run_discover=run_discover,
                 run_benchmark=run_benchmark,
                 run_unblock=run_unblock,
                 run_prune=run_prune,
-                run_basic_check=True,
+                run_basic_check=run_basic_check,
                 include_paid=include_paid,
-                include_quota_tools=include_quota_tools,
+                include_quota_tools=True,
+                max_cost_per_query_usd=max_cost_per_query_usd,
                 on_progress=cb,
             ),
         )
@@ -200,7 +202,7 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
 
         with st.expander("⚙️ Ablauf-Optionen", expanded=False):
             with st.container(key="ai_opt_steps_row"):
-                s1, s2, s3, s4 = st.columns(4)
+                s1, s2, s3, s4, s5 = st.columns(5)
                 with s1:
                     step_discover = st.checkbox("🔎 Discover", value=True, key="ai_opt_discover", disabled=not is_admin)
                 with s2:
@@ -209,13 +211,8 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                     step_unblock = st.checkbox("🔓 Unblock", value=True, key="ai_opt_unblock", disabled=not is_admin)
                 with s4:
                     step_prune = st.checkbox("🧹 Prune Failing", value=True, key="ai_opt_prune", disabled=not is_admin)
-            include_quota_tools = st.checkbox(
-                "🎟️ Kontingent-Tools mittesten",
-                value=False,
-                key="ai_opt_include_quota_tools",
-                disabled=not is_admin,
-                help="Standardmäßig AUS zum Schonen begrenzter Free-Kontingente (Tavily, Serper, Firecrawl, Browserbase, Grounding).",
-            )
+                with s5:
+                    step_basic = st.checkbox("🧪 Basic Test", value=True, key="ai_opt_basic_check", disabled=not is_admin)
             free_only_sync = st.checkbox(
                 "🌱 Nur Free testen (Paid-Probes überspringen)",
                 value=False,
@@ -224,6 +221,24 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 help=(
                     "Standardmäßig werden konfigurierte Paid-Keys automatisch in Benchmark & Basic Check einbezogen "
                     "(Fast/Standard/Deep Dual-Merge). Aktivieren für reine $0-Probes."
+                ),
+            )
+            default_cost_cap = max(
+                0.001,
+                min(1.0, float(ui_state.paid_budget_policy.max_cost_per_query_usd or 0.025)),
+            )
+            max_cost_per_query = st.number_input(
+                "💸 Max. Kosten pro Abfrage ($)",
+                min_value=0.001,
+                max_value=1.0,
+                value=default_cost_cap,
+                step=0.005,
+                format="%.3f",
+                key="ai_opt_max_cost_per_query",
+                disabled=not is_admin,
+                help=(
+                    "Modelle mit höheren geschätzten Paid-Kosten pro Abfrage werden bei Discover ausgeschlossen "
+                    "und entfernt (Standard: $0.025)."
                 ),
             )
 
@@ -238,8 +253,9 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 run_benchmark=step_bench,
                 run_unblock=step_unblock,
                 run_prune=step_prune,
+                run_basic_check=step_basic,
                 include_paid=(False if free_only_sync else None),
-                include_quota_tools=include_quota_tools,
+                max_cost_per_query_usd=float(max_cost_per_query),
             )
 
         _render_feedback_banner()

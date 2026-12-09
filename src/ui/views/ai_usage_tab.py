@@ -207,6 +207,7 @@ def _render_budget_controls(
                     PaidBudgetPolicy(
                         paid_enabled=bool(paid_enabled),
                         monthly_limit_usd=float(monthly_limit),
+                        max_cost_per_query_usd=policy.max_cost_per_query_usd,
                         warning_threshold_pct=int(warn_pct),
                         email_enabled=bool(email_enabled),
                         alert_email="",
