@@ -384,6 +384,70 @@ def test_generic_database_inspector_handles_unconfigured_and_arbitrary_schemas()
     exec_rules.close()
 
 
+def test_generic_database_inspector_auto_resolves_run_timestamps_and_rowid_fallback() -> None:
+    inspector = BotDatabaseInspector()
+
+    # 1. Run-Tabelle mit started_at/finished_at + reason + run_id (z. B. upload_runs)
+    exec_runs = SqliteExecutor(":memory:")
+    exec_runs.execute(
+        """
+        CREATE TABLE upload_runs (
+            run_id TEXT PRIMARY KEY,
+            status TEXT,
+            reason TEXT,
+            started_at TEXT,
+            finished_at TEXT
+        )
+        """
+    )
+    exec_runs.execute(
+        """
+        INSERT INTO upload_runs VALUES
+        ('run_001', 'failed', 'YouTube API 503', '2026-12-09T10:00:00Z', '')
+        """
+    )
+    degraded = inspector.inspect_bot_database(_sample_spec("yt_app"), executor_override=exec_runs)
+    assert degraded.status == HealthStatus.DEGRADED
+    assert degraded.error_count == 1
+    assert degraded.issues[0].title == "run_001"
+    assert degraded.issues[0].detail == "YouTube API 503"
+    assert degraded.issues[0].timestamp == "2026-12-09T10:00:00Z"
+
+    exec_runs.execute(
+        """
+        INSERT INTO upload_runs VALUES
+        ('run_002', 'success', '', '2026-12-09T16:00:00Z', '2026-12-09T16:04:00Z')
+        """
+    )
+    healed = inspector.inspect_bot_database(_sample_spec("yt_app"), executor_override=exec_runs)
+    assert healed.status == HealthStatus.ONLINE
+    assert healed.error_count == 0
+    assert healed.issues == ()
+    exec_runs.close()
+
+    # 2. Tabelle ohne erkannte Zeitstempel-Spalte -> Auto-Resolution über SQLite rowid
+    exec_no_ts = SqliteExecutor(":memory:")
+    exec_no_ts.execute("CREATE TABLE custom_runs (status TEXT, details TEXT)")
+    exec_no_ts.execute("INSERT INTO custom_runs VALUES ('failed', 'Temporärer Fehler')")
+    first_err = inspector.inspect_bot_database(_sample_spec("no_ts_app"), executor_override=exec_no_ts)
+    assert first_err.status == HealthStatus.DEGRADED
+    assert first_err.error_count == 1
+    assert first_err.issues[0].detail == "Temporärer Fehler"
+
+    exec_no_ts.execute("INSERT INTO custom_runs VALUES ('success', 'OK')")
+    rowid_healed = inspector.inspect_bot_database(_sample_spec("no_ts_app"), executor_override=exec_no_ts)
+    assert rowid_healed.status == HealthStatus.ONLINE
+    assert rowid_healed.error_count == 0
+    assert rowid_healed.issues == ()
+
+    exec_no_ts.execute("INSERT INTO custom_runs VALUES ('failed', 'Neuer akuter Fehler')")
+    new_err = inspector.inspect_bot_database(_sample_spec("no_ts_app"), executor_override=exec_no_ts)
+    assert new_err.status == HealthStatus.DEGRADED
+    assert new_err.error_count == 1
+    assert new_err.issues[0].detail == "Neuer akuter Fehler"
+    exec_no_ts.close()
+
+
 def test_sql_dashboard_repository_caches_turso_schema_and_recovers_missing_table() -> None:
     from src.domain.exceptions import StorageError
     from src.storage.executor import StatementResult

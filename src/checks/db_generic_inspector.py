@@ -19,17 +19,56 @@ from src.security.sanitization import (
 )
 from src.storage.executor import SqlExecutor
 
-_TITLE_COLS = ("title", "topic", "headline", "name", "video_title", "subject", "rule_title", "briefing_date", "key", "id")
+_TITLE_COLS = (
+    "title",
+    "topic",
+    "headline",
+    "name",
+    "video_title",
+    "subject",
+    "rule_title",
+    "briefing_date",
+    "profile_name",
+    "job_name",
+    "video_id",
+    "run_id",
+    "key",
+    "id",
+)
 _STATUS_COLS = ("status", "state", "conclusion", "result")
-_ERROR_COLS = ("last_error", "error_message", "error", "error_detail")
+_ERROR_COLS = (
+    "last_error",
+    "error_message",
+    "error",
+    "error_detail",
+    "error_text",
+    "failure_reason",
+    "reason",
+    "message",
+    "details",
+    "summary",
+)
 _FAIL_COUNT_COLS = ("consecutive_failures", "failure_count", "error_count")
-_TS_COLS = ("updated_at", "completed_at", "last_checked_at", "published_at", "created_at", "timestamp")
+_TS_COLS = (
+    "updated_at",
+    "completed_at",
+    "finished_at",
+    "ended_at",
+    "last_checked_at",
+    "published_at",
+    "executed_at",
+    "run_at",
+    "started_at",
+    "created_at",
+    "logged_at",
+    "timestamp",
+)
 _SUBTITLE_COLS = ("subtitle", "source", "category", "phase", "last_value_text", "measured_display", "model_used", "description", "detector_type")
 _URL_COLS = ("url", "target_url", "source_url", "video_url", "html_url")
 _ACTIVE_STATES = ("active", "running", "queued", "pending", "scheduled")
 _INACTIVE_STATES = ("paused", "disabled", "archived", "cancelled")
 _ERROR_STATES = ("error", "failed")
-_OK_STATES = ("completed", "success", "uploaded", "published", "done")
+_OK_STATES = ("completed", "success", "succeeded", "ok", "uploaded", "published", "done", "resolved")
 
 
 @dataclass(frozen=True)
@@ -85,6 +124,59 @@ def _format_table_label(table_name: str) -> str:
     return " ".join(part.capitalize() for part in table_name.split("_") if part) or table_name
 
 
+def _find_fallback_ts_col(cols: dict[str, str], primary_ts_col: str) -> str:
+    """Findet eine sekundäre Zeitstempel-Spalte (z. B. `started_at` wenn `finished_at` leer ist)."""
+    for cand in ("started_at", "created_at", "run_at"):
+        if cand in cols and cols[cand] != primary_ts_col:
+            return cols[cand]
+    return ""
+
+
+def _build_status_error_filter(
+    executor: SqlExecutor,
+    q_tbl: str,
+    q_st: str,
+    ts_col: str,
+    fallback_ts_col: str,
+) -> tuple[str, str, tuple[object, ...]]:
+    """Erstellt WHERE/ORDER-Klausel für Status-Fehler inkl. Auto-Resolution über Zeitstempel oder rowid."""
+    err_list = ", ".join(f"'{s}'" for s in _ERROR_STATES)
+    ok_list = ", ".join(f"'{s}'" for s in _OK_STATES)
+
+    if ts_col:
+        q_ts = quote_sql_identifier(ts_col)
+        ts_expr = (
+            f"COALESCE(NULLIF({q_ts}, ''), {quote_sql_identifier(fallback_ts_col)})"
+            if fallback_ts_col
+            else f"COALESCE({q_ts}, '')"
+        )
+        ok_rows = executor.execute(
+            f"SELECT MAX({ts_expr}) AS last_ok FROM {q_tbl} WHERE LOWER(COALESCE({q_st}, '')) IN ({ok_list})"  # noqa: S608
+        ).rows
+        last_ok = str(ok_rows[0].get("last_ok", "") or "") if ok_rows else ""
+        return (
+            f"LOWER(COALESCE({q_st}, '')) IN ({err_list}) AND (? = '' OR {ts_expr} > ?)",
+            f"ORDER BY {ts_expr} DESC",
+            (last_ok, last_ok),
+        )
+
+    try:
+        ok_rows = executor.execute(
+            f"SELECT MAX(rowid) AS last_ok_rowid FROM {q_tbl} WHERE LOWER(COALESCE({q_st}, '')) IN ({ok_list})"  # noqa: S608
+        ).rows
+        last_ok_rowid = int(ok_rows[0].get("last_ok_rowid") or 0) if ok_rows else 0
+    except StorageError:
+        return f"LOWER(COALESCE({q_st}, '')) IN ({err_list})", "", ()
+
+    if last_ok_rowid > 0:
+        return (
+            f"LOWER(COALESCE({q_st}, '')) IN ({err_list}) AND rowid > ?",
+            "ORDER BY rowid DESC",
+            (last_ok_rowid,),
+        )
+    return f"LOWER(COALESCE({q_st}, '')) IN ({err_list})", "ORDER BY rowid DESC", ()
+
+
 def _collect_table_errors(
     executor: SqlExecutor,
     table_name: str,
@@ -100,6 +192,7 @@ def _collect_table_errors(
     title_col = _find_col(cols, _TITLE_COLS)
     err_col = _find_col(cols, _ERROR_COLS)
     ts_col = _find_col(cols, _TS_COLS)
+    fallback_ts_col = _find_fallback_ts_col(cols, ts_col) if ts_col else ""
     url_col = _find_col(cols, _URL_COLS)
     active_cnt = 0
 
@@ -111,7 +204,9 @@ def _collect_table_errors(
         ).rows
         active_cnt = int(res[0].get("cnt", 0) or 0) if res else 0
 
-    select_cols = [c for c in dict.fromkeys((title_col, status_col, err_col, fail_col, ts_col, url_col)) if c]
+    select_cols = [
+        c for c in dict.fromkeys((title_col, status_col, err_col, fail_col, ts_col, fallback_ts_col, url_col)) if c
+    ]
     if not select_cols:
         return active_cnt, 0, []
     q_select = ", ".join(quote_sql_identifier(c) for c in select_cols)
@@ -132,26 +227,9 @@ def _collect_table_errors(
             where = f"COALESCE({q_fail}, 0) > 0"
         order = f"ORDER BY COALESCE({q_fail}, 0) DESC"
     else:
-        q_st = quote_sql_identifier(status_col)
-        ok_list = ", ".join(f"'{s}'" for s in _OK_STATES)
-        if ts_col:
-            q_ts = quote_sql_identifier(ts_col)
-            created_col = cols.get("created_at", "")
-            ts_expr = (
-                f"COALESCE(NULLIF({q_ts}, ''), {quote_sql_identifier(created_col)})"
-                if created_col and created_col != ts_col
-                else f"COALESCE({q_ts}, '')"
-            )
-            ok_rows = executor.execute(
-                f"SELECT MAX({ts_expr}) AS last_ok FROM {q_tbl} WHERE LOWER(COALESCE({q_st}, '')) IN ({ok_list})"  # noqa: S608
-            ).rows
-            last_ok = str(ok_rows[0].get("last_ok", "") or "") if ok_rows else ""
-            where = f"LOWER(COALESCE({q_st}, '')) IN ({err_list}) AND (? = '' OR {ts_expr} > ?)"
-            params = (last_ok, last_ok)
-            order = f"ORDER BY {ts_expr} DESC"
-        else:
-            where = f"LOWER(COALESCE({q_st}, '')) IN ({err_list})"
-            order = "ORDER BY rowid DESC"
+        where, order, params = _build_status_error_filter(
+            executor, q_tbl, quote_sql_identifier(status_col), ts_col, fallback_ts_col
+        )
 
     rows = executor.execute(
         f"SELECT {q_select} FROM {q_tbl} WHERE {where} {order} LIMIT ?",  # noqa: S608
@@ -164,13 +242,16 @@ def _collect_table_errors(
         fails = int(row.get(fail_col, 0) or 0) if fail_col else 0
         status_txt = f"{raw_status} ({fails}× fehlgeschlagen)" if fails > 0 else raw_status
         detail = str(row.get(err_col, "") or "").strip()[:220] if err_col else ""
+        ts_val = str(row.get(ts_col, "") or "") if ts_col else ""
+        if not ts_val and fallback_ts_col:
+            ts_val = str(row.get(fallback_ts_col, "") or "")
         issues.append(
             DatabaseIssue(
                 source=source_lbl,
                 title=str(row.get(title_col, source_lbl) or source_lbl)[:120] if title_col else source_lbl,
                 status=status_txt,
                 detail=detail or "Fehlerhafter Datensatz in der App-Datenbank.",
-                timestamp=str(row.get(ts_col, "") or "") if ts_col else "",
+                timestamp=ts_val,
                 url=sanitize_display_url(str(row.get(url_col, "") or "")) if url_col else "#",
             )
         )
