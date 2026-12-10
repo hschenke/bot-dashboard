@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -199,6 +200,7 @@ def execute_ai_grounding_search(
     latitude: float | None = None,
     longitude: float | None = None,
     allow_paid: bool = False,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[BrainCitation]:
     """Führt Gemini Google Search oder Google Maps Grounding aus und übernimmt Detailtexte in Snippets."""
     from ai_brain.llm_runner import UnifiedLLMRunner
@@ -227,6 +229,7 @@ def execute_ai_grounding_search(
     g_gc: dict[str, Any] | None = (
         {"thinking_level": "minimal" if "minimal" in g_levels else "low"} if g_levels else None
     )
+    cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
     text, citations = active_runner.run_text(
         model,
         prompt,
@@ -234,5 +237,6 @@ def execute_ai_grounding_search(
         tools=[tool_spec],
         allow_paid=allow_paid,
         generation_config=g_gc,
+        **cancel_kw,
     )
     return enrich_grounding_citations(citations, text, executor_type=etype, query=query, max_res=max_res)

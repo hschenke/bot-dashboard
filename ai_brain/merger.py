@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
@@ -16,8 +16,11 @@ from ai_brain.llm_runner import (
     UnifiedLLMRunner,
     UsageEvent,
     UsageSnapshot,
+    check_cancelled,
+    is_cancel_exception,
     merge_usage_snapshot,
     pop_usage_snapshot,
+    reraise_if_cancelled,
     reset_usage_accumulator,
 )
 from ai_brain.models import AIModelSpec, BrainCitation
@@ -135,20 +138,35 @@ def merge_citations(*groups: Sequence[BrainCitation]) -> list[BrainCitation]:
     return merged
 
 
-def _run_worker(fn: Callable[[], SlotOutcome]) -> tuple[SlotOutcome | None, str | None, UsageSnapshot]:
+def _run_worker(
+    fn: Callable[[], SlotOutcome],
+    cancel_check: Callable[[], None] | None = None,
+) -> tuple[SlotOutcome | None, str | None, UsageSnapshot, BaseException | None]:
     reset_usage_accumulator()
     try:
+        check_cancelled(cancel_check)
         outcome = fn()
-        return outcome, None, pop_usage_snapshot()
-    except Exception as exc:  # noqa: BLE001
-        return None, str(exc), pop_usage_snapshot()
+        return outcome, None, pop_usage_snapshot(), None
+    except BaseException as exc:  # noqa: BLE001
+        snap = pop_usage_snapshot()
+        if is_cancel_exception(exc) or not isinstance(exc, Exception):
+            return None, None, snap, exc
+        if cancel_check is not None:
+            try:
+                check_cancelled(cancel_check)
+            except BaseException as cancel_exc:
+                return None, None, snap, cancel_exc
+        return None, str(exc), snap, None
 
 
 def run_parallel_slots(
     slot1_fn: Callable[[], SlotOutcome],
     slot2_fn: Callable[[], SlotOutcome] | None,
+    *,
+    cancel_check: Callable[[], None] | None = None,
 ) -> tuple[SlotOutcome | None, SlotOutcome | None, list[str]]:
     """Führt Slot 1 und optional Slot 2 parallel aus und führt Token-/Kosten-Snapshots verlustfrei zusammen."""
+    check_cancelled(cancel_check)
     warnings: list[str] = []
     if slot2_fn is None:
         try:
@@ -156,17 +174,47 @@ def run_parallel_slots(
             warnings.extend(outcome1.warnings)
             return outcome1, None, warnings
         except Exception as exc:  # noqa: BLE001
+            reraise_if_cancelled(exc, cancel_check)
             warnings.append(str(exc)[:180])
             return None, None, warnings
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut1 = pool.submit(_run_worker, slot1_fn)
-        fut2 = pool.submit(_run_worker, slot2_fn)
-        res1, err1, snap1 = fut1.result()
-        res2, err2, snap2 = fut2.result()
+    pool = ThreadPoolExecutor(max_workers=2)
+    cancelled = False
+    try:
+        fut1 = pool.submit(_run_worker, slot1_fn, cancel_check)
+        fut2 = pool.submit(_run_worker, slot2_fn, cancel_check)
+        fut_to_slot: dict[
+            Future[tuple[SlotOutcome | None, str | None, UsageSnapshot, BaseException | None]],
+            int,
+        ] = {fut1: 1, fut2: 2}
+        results: dict[int, tuple[SlotOutcome | None, str | None]] = {}
 
-    merge_usage_snapshot(snap1)
-    merge_usage_snapshot(snap2)
+        for fut in as_completed(fut_to_slot):
+            slot_idx = fut_to_slot[fut]
+            res, err, snap, cancel_exc = fut.result()
+            merge_usage_snapshot(snap)
+            if cancel_exc is not None:
+                cancelled = True
+                for other_fut in fut_to_slot:
+                    if other_fut is not fut:
+                        other_fut.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise cancel_exc
+            results[slot_idx] = (res, err)
+            try:
+                check_cancelled(cancel_check)
+            except BaseException:
+                cancelled = True
+                for other_fut in fut_to_slot:
+                    other_fut.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+    finally:
+        if not cancelled:
+            pool.shutdown(wait=True)
+
+    res1, err1 = results.get(1, (None, None))
+    res2, err2 = results.get(2, (None, None))
 
     if res1 is not None:
         warnings.extend(res1.warnings)
@@ -226,6 +274,7 @@ def merge_text_outcomes(
     prior_warnings: Sequence[str] = (),
     probe_mode: bool = False,
     on_action: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> MergedTextResult:
     """Führt zwischengespeicherte Slot-Ergebnisse per Smart-Merge oder verlustfreiem Fallback zusammen."""
     warnings = list(prior_warnings)
@@ -290,13 +339,16 @@ def merge_text_outcomes(
             warnings=warnings,
         )
 
+    check_cancelled(cancel_check)
     merge_prompt = _build_text_merge_prompt(
         original_prompt, slot1, slot2, preserve_citations=preserve_citations
     )
     merge_sys = system_instruction or (
         "Du bist ein präziser Redakteur. Synthetisiere aus zwei Entwürfen die beste, faktisch sauberste Antwort."
     )
+    cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
     for model, use_paid in merge_candidates:
+        check_cancelled(cancel_check)
         gen_cfg = (
             build_probe_generation_config(model)
             if probe_mode
@@ -315,6 +367,7 @@ def merge_text_outcomes(
                 strict_paid_key=use_paid,
                 generation_config=gen_cfg,
                 max_attempts=1,
+                **cancel_kw,
             )
             return MergedTextResult(
                 text=merged_text,
@@ -327,6 +380,7 @@ def merge_text_outcomes(
                 warnings=warnings,
             )
         except Exception as exc:  # noqa: BLE001
+            reraise_if_cancelled(exc, cancel_check)
             warnings.append(f"Merge ({model.id}): {str(exc)[:110]}")
 
     return MergedTextResult(
@@ -354,6 +408,7 @@ def merge_structured_outcomes(
     timeout_seconds: float = 40.0,
     prior_warnings: Sequence[str] = (),
     probe_mode: bool = False,
+    cancel_check: Callable[[], None] | None = None,
 ) -> MergedStructuredResult[ModelT]:
     """Führt zwei strukturierte Pydantic-Ergebnisse über das Schema zusammen (mit verlustfreiem Fallback)."""
     warnings = list(prior_warnings)
@@ -387,6 +442,7 @@ def merge_structured_outcomes(
             warnings=warnings,
         )
 
+    check_cancelled(cancel_check)
     merge_prompt = (
         f"Ursprüngliche Aufgabe:\n{original_prompt[:2500]}\n\n"
         f"JSON-Entwurf A ({slot1.model_id}):\n{slot1.value.model_dump_json()}\n\n"
@@ -394,7 +450,9 @@ def merge_structured_outcomes(
         "Vereine die präzisesten, vollständigsten Felder aus beiden JSON-Entwürfen gemäß Schema."
     )
     merge_sys = system_instruction or "Vereine beide JSON-Analysen exakt gemäß Schema."
+    cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
     for model, use_paid in merge_candidates:
+        check_cancelled(cancel_check)
         if not model.supports_structured_output:
             continue
         gen_cfg = (
@@ -416,6 +474,7 @@ def merge_structured_outcomes(
                 strict_paid_key=use_paid,
                 generation_config=gen_cfg,
                 max_attempts=1,
+                **cancel_kw,
             )
             return MergedStructuredResult(
                 parsed=merged_obj,
@@ -427,6 +486,7 @@ def merge_structured_outcomes(
                 warnings=warnings,
             )
         except Exception as exc:  # noqa: BLE001
+            reraise_if_cancelled(exc, cancel_check)
             warnings.append(f"Merge ({model.id}): {str(exc)[:110]}")
 
     return MergedStructuredResult(

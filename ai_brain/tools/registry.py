@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from ai_brain.enums import ToolCategory
@@ -75,6 +76,7 @@ def execute_search_tool(
     latitude: float | None = None,
     longitude: float | None = None,
     allow_paid: bool = False,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[BrainCitation]:
     """Führt ein beliebiges konfiguriertes Such- oder Custom-Tool typsicher aus."""
     sec = secrets or BrainSecrets.from_env()
@@ -84,8 +86,16 @@ def execute_search_tool(
 
     if etype in _AI_SEARCH_EXECUTORS:
         return _execute_ai_grounding_search(
-            tool, query, secrets=sec, max_res=max_res, runner=runner,
-            grounding_model=grounding_model, latitude=latitude, longitude=longitude, allow_paid=allow_paid,
+            tool,
+            query,
+            secrets=sec,
+            max_res=max_res,
+            runner=runner,
+            grounding_model=grounding_model,
+            latitude=latitude,
+            longitude=longitude,
+            allow_paid=allow_paid,
+            cancel_check=cancel_check,
         )
     if etype == "brave_search":
         return search_brave(query, secrets=sec, endpoint_url=tool.endpoint_url, max_results=max_res, timeout_seconds=tmo)

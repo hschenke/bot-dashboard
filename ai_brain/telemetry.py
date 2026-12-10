@@ -150,7 +150,7 @@ def build_access_log_entry(
         action=action[:32] or "unknown",
         tier=tier[:16],
         budget_mode=clean_mode,
-        status="Success" if status == "Success" else "Failed",
+        status=status if status in {"Success", "Cancelled", "Failed"} else "Failed",
         latency_ms=max(0, int(latency_ms)),
         model_used=model_used[:80],
         tools_used=clean_tools,

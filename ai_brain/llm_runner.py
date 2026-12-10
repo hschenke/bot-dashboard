@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -26,7 +28,40 @@ from ai_brain.tools.http_utils import API_HEADERS, safe_http_request
 ModelT = TypeVar("ModelT", bound=BaseModel)
 _GROUNDING_LOCAL = threading.local()
 _USAGE_LOCAL = threading.local()
+_CANCEL_LOCK = threading.Lock()
+_CANCEL_EXCEPTIONS: weakref.WeakSet[BaseException] = weakref.WeakSet()
+_DEEP_AGENT_POLL_STEP_SECONDS = 0.5
+_DEEP_AGENT_POLL_STEPS = 6
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
+def check_cancelled(cancel_check: Callable[[], None] | None) -> None:
+    """Prüft `cancel_check()` und markiert geworfene Abbruch-Exceptions für sofortiges Durchreichen."""
+    if cancel_check is None:
+        return
+    try:
+        cancel_check()
+    except BaseException as exc:
+        with _CANCEL_LOCK:
+            _CANCEL_EXCEPTIONS.add(exc)
+        raise
+
+
+def is_cancel_exception(exc: BaseException) -> bool:
+    """Prüft, ob `exc` direkt aus einem `cancel_check()`-Aufruf stammt."""
+    with _CANCEL_LOCK:
+        return exc in _CANCEL_EXCEPTIONS
+
+
+def reraise_if_cancelled(
+    exc: BaseException,
+    cancel_check: Callable[[], None] | None = None,
+) -> None:
+    """Reicht Abbruch-Exceptions in `except`-Blöcken unverändert weiter (ohne Fallback/Retry)."""
+    if is_cancel_exception(exc) or not isinstance(exc, Exception):
+        raise exc
+    if cancel_check is not None:
+        check_cancelled(cancel_check)
 _LONG_CONTEXT_THRESHOLD_TOKENS = 200_000
 _QUOTA_MARKERS = ("429", "quota", "resource_exhausted", "too_many_requests", "ratelimit")
 _PERMANENT_ERROR_MARKERS = (
@@ -555,16 +590,20 @@ class UnifiedLLMRunner:
     ) -> Any:
         limiter = self._limiter_for(paid=paid)
         in_pytest = "PYTEST_CURRENT_TEST" in os.environ
+        guarded_cancel = (lambda: check_cancelled(cancel_check)) if cancel_check is not None else None
         last_exc: Exception | None = None
         for attempt in range(max_attempts):
+            check_cancelled(cancel_check)
             if attempt > 0:
                 delay = 0.0 if in_pytest else min(2.0, (0.4 if paid else 0.8) * attempt)
                 if delay > 0:
                     time.sleep(delay)
-                limiter.acquire(cancel_check)
+                    check_cancelled(cancel_check)
+                limiter.acquire(guarded_cancel)
             try:
                 return fn()
             except Exception as exc:
+                reraise_if_cancelled(exc, cancel_check)
                 last_exc = exc
                 if is_quota_error(exc):
                     limiter.notify_rate_limit(2.0 if paid else 5.0)
@@ -615,12 +654,14 @@ class UnifiedLLMRunner:
     ) -> tuple[str, list[BrainCitation]]:
         """Führt eine Text- oder Agenten-Anfrage gegen genau ein Modell aus (tier-getrennte Keys & Limiter)."""
         _GROUNDING_LOCAL.counts = {}
+        check_cancelled(cancel_check)
         effective_paid = bool(allow_paid or not model.is_free)
+        guarded_cancel = (lambda: check_cancelled(cancel_check)) if cancel_check is not None else None
         if model.provider == ModelProvider.OPENAI_COMPATIBLE:
-            if cancel_check is not None:
-                cancel_check()
+            check_cancelled(cancel_check)
 
             def _invoke_oai() -> tuple[str, list[BrainCitation]]:
+                check_cancelled(cancel_check)
                 return (
                     self._call_openai_compat(
                         model,
@@ -639,7 +680,7 @@ class UnifiedLLMRunner:
                 cancel_check=cancel_check,
                 max_attempts=max(1, int(max_attempts)),
             )
-        self._limiter_for(paid=effective_paid).acquire(cancel_check)
+        self._limiter_for(paid=effective_paid).acquire(guarded_cancel)
         if model.provider == ModelProvider.GEMINI_DEEP_AGENT or model.is_deep_agent:
             return self._call_gemini_deep_agent(
                 model,
@@ -673,6 +714,7 @@ class UnifiedLLMRunner:
             text = extract_interaction_text(interaction)
             if not text and isinstance(kwargs.get("generation_config"), dict) and "max_output_tokens" in kwargs["generation_config"]:
                 _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
+                check_cancelled(cancel_check)
                 # Falls Thinking-Tokens das Probe-Budget erschöpft haben: einmalig ohne max_output_tokens wiederholen
                 uncapped_gc = {k: v for k, v in kwargs["generation_config"].items() if k != "max_output_tokens"}
                 retry_kwargs = {k: v for k, v in kwargs.items() if k != "generation_config"}
@@ -716,15 +758,19 @@ class UnifiedLLMRunner:
         strict_paid_key: bool = False,
         generation_config: dict[str, Any] | None = None,
         max_attempts: int = 3,
+        cancel_check: Callable[[], None] | None = None,
     ) -> ModelT:
         """Erzwingt gültiges Pydantic-JSON vom gewählten Modell (tier-getrennte Keys & Thinking)."""
+        check_cancelled(cancel_check)
         effective_paid = bool(allow_paid or not model.is_free)
         eff_attempts = max(1, int(max_attempts))
+        guarded_cancel = (lambda: check_cancelled(cancel_check)) if cancel_check is not None else None
         if model.provider == ModelProvider.OPENAI_COMPATIBLE:
             schema_hint = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
             sys_txt = f"{system_instruction}\nGib ausschließlich valides JSON gemäß Schema zurück:\n{schema_hint}".strip()
 
             def _invoke_oai_struct() -> ModelT:
+                check_cancelled(cancel_check)
                 try:
                     raw = self._call_openai_compat(
                         model,
@@ -738,6 +784,7 @@ class UnifiedLLMRunner:
                 except BrainProviderError as exc:
                     if "http 400" not in str(exc).lower():
                         raise
+                    check_cancelled(cancel_check)
                     raw = self._call_openai_compat(
                         model,
                         prompt,
@@ -749,8 +796,13 @@ class UnifiedLLMRunner:
                     )
                 return schema_cls.model_validate_json(extract_json_object(raw))
 
-            return self._run_with_transient_retry(_invoke_oai_struct, paid=effective_paid, max_attempts=eff_attempts)
-        self._limiter_for(paid=effective_paid).acquire()
+            return self._run_with_transient_retry(
+                _invoke_oai_struct,
+                paid=effective_paid,
+                cancel_check=cancel_check,
+                max_attempts=eff_attempts,
+            )
+        self._limiter_for(paid=effective_paid).acquire(guarded_cancel)
 
         client = self._get_genai_client(
             timeout_seconds=timeout_seconds,
@@ -791,7 +843,12 @@ class UnifiedLLMRunner:
             )
             return schema_cls.model_validate_json(raw_json)
 
-        return self._run_with_transient_retry(_invoke, paid=effective_paid, max_attempts=eff_attempts)
+        return self._run_with_transient_retry(
+            _invoke,
+            paid=effective_paid,
+            cancel_check=cancel_check,
+            max_attempts=eff_attempts,
+        )
 
     def get_genai_client(
         self,
@@ -822,11 +879,14 @@ class UnifiedLLMRunner:
         generation_config: dict[str, Any] | None = None,
         max_attempts: int = 3,
         fallback_prompt_text: str = "",
+        cancel_check: Callable[[], None] | None = None,
     ) -> str:
         """Führt eine multimodale Gemini-Interactions-Anfrage aus und erfasst Token/Kosten."""
+        check_cancelled(cancel_check)
         effective_paid = bool(allow_paid or not model.is_free)
         eff_attempts = max(1, int(max_attempts))
-        self._limiter_for(paid=effective_paid).acquire()
+        guarded_cancel = (lambda: check_cancelled(cancel_check)) if cancel_check is not None else None
+        self._limiter_for(paid=effective_paid).acquire(guarded_cancel)
         client = self._get_genai_client(
             timeout_seconds=timeout_seconds,
             model=model,
@@ -865,7 +925,10 @@ class UnifiedLLMRunner:
             return text
 
         return self._run_with_transient_retry(
-            _invoke, paid=effective_paid, max_attempts=eff_attempts
+            _invoke,
+            paid=effective_paid,
+            cancel_check=cancel_check,
+            max_attempts=eff_attempts,
         )
 
     def _call_gemini_deep_agent(
@@ -879,6 +942,7 @@ class UnifiedLLMRunner:
         on_poll_tick: Callable[[], None] | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> tuple[str, list[BrainCitation]]:
+        check_cancelled(cancel_check)
         client = self._get_genai_client(
             timeout_seconds=40.0,
             model=model,
@@ -888,30 +952,39 @@ class UnifiedLLMRunner:
         started = client.interactions.create(agent=model.model_id, input=prompt, background=True, timeout=30.0)
         run_id = str(getattr(started, "id", "") or "")
         deadline = time.monotonic() + timeout_seconds
-        while time.monotonic() < deadline:
-            if on_poll_tick:
-                on_poll_tick()
-            if cancel_check:
-                cancel_check()
-            current = client.interactions.get(run_id, timeout=20.0)
-            status = str(getattr(current, "status", "") or "").lower()
-            if status == "completed":
-                text = extract_interaction_text(current)
-                if not text:
+        try:
+            while time.monotonic() < deadline:
+                if on_poll_tick:
+                    on_poll_tick()
+                check_cancelled(cancel_check)
+                current = client.interactions.get(run_id, timeout=20.0)
+                status = str(getattr(current, "status", "") or "").lower()
+                if status == "completed":
+                    text = extract_interaction_text(current)
+                    if not text:
+                        _record_interaction_usage_if_present(current, model, allow_paid=allow_paid)
+                        raise BrainProviderError(f"Deep Agent '{model.model_id}' lieferte keinen Text.")
+                    _record_interaction_usage_if_present(
+                        current,
+                        model,
+                        allow_paid=allow_paid,
+                        fallback_prompt=prompt,
+                        fallback_output=text,
+                    )
+                    return text, extract_citations_from_interaction(current)
+                if status in {"failed", "cancelled", "incomplete"}:
                     _record_interaction_usage_if_present(current, model, allow_paid=allow_paid)
-                    raise BrainProviderError(f"Deep Agent '{model.model_id}' lieferte keinen Text.")
-                _record_interaction_usage_if_present(
-                    current,
-                    model,
-                    allow_paid=allow_paid,
-                    fallback_prompt=prompt,
-                    fallback_output=text,
-                )
-                return text, extract_citations_from_interaction(current)
-            if status in {"failed", "cancelled", "incomplete"}:
-                _record_interaction_usage_if_present(current, model, allow_paid=allow_paid)
-                raise BrainProviderError(f"Deep Agent '{model.model_id}' Status: {status}")
-            time.sleep(3.0)
+                    raise BrainProviderError(f"Deep Agent '{model.model_id}' Status: {status}")
+                for _ in range(_DEEP_AGENT_POLL_STEPS):
+                    check_cancelled(cancel_check)
+                    time.sleep(_DEEP_AGENT_POLL_STEP_SECONDS)
+        except BaseException as exc:
+            if run_id and (is_cancel_exception(exc) or not isinstance(exc, Exception)):
+                cancel_fn = getattr(getattr(client, "interactions", None), "cancel", None)
+                if callable(cancel_fn):
+                    with contextlib.suppress(Exception):
+                        cancel_fn(run_id)
+            raise
         raise BrainProviderError(f"Deep Agent '{model.model_id}' Zeitlimit überschritten.")
 
     def _call_openai_compat(

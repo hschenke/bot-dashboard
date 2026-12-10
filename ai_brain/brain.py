@@ -39,7 +39,8 @@ from ai_brain.execution import (
 from ai_brain.llm_runner import (
     UnifiedLLMRunner,
     UsageSnapshot,
-    pop_accumulated_usage,
+    check_cancelled,
+    is_cancel_exception,
     pop_usage_snapshot,
     reset_usage_accumulator,
 )
@@ -1460,6 +1461,7 @@ class AIWebsearchBrain:
         latitude: float | None = None,
         longitude: float | None = None,
         on_action: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], None] | None = None,
     ) -> BrainSearchResult:
         started = time.monotonic()
         tier_enum, eff_paid, eff_maps = self._resolve_call_policy(
@@ -1467,6 +1469,7 @@ class AIWebsearchBrain:
         )
         reset_usage_accumulator()
         try:
+            check_cancelled(cancel_check)
             res = execute_tiered_search(
                 self._repo,
                 self._secrets,
@@ -1480,13 +1483,14 @@ class AIWebsearchBrain:
                 latitude=latitude,
                 longitude=longitude,
                 on_action=on_action,
+                cancel_check=cancel_check,
             )
-        except Exception as exc:
+        except BaseException as exc:
             snap = pop_usage_snapshot()
             self._record_usage_from_snapshot(action="search", tier=tier_enum.value, snap=snap)
             self._record_access(
                 action="search",
-                status="Failed",
+                status="Cancelled" if is_cancel_exception(exc) else "Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
@@ -1519,6 +1523,7 @@ class AIWebsearchBrain:
         *,
         allow_paid: bool | None = None,
         free_only: bool = False,
+        cancel_check: Callable[[], None] | None = None,
     ) -> BrainFetchedPage:
         _ = (allow_paid, free_only)
         started = time.monotonic()
@@ -1528,21 +1533,30 @@ class AIWebsearchBrain:
         safe_target = sanitize_url_for_log(clean_url)
         reset_usage_accumulator()
         try:
-            res = execute_tiered_fetch_page(self._repo, self._secrets, clean_url, allow_paid=False)
-        except Exception as exc:
-            in_tok, out_tok, est_cost = pop_accumulated_usage()
+            check_cancelled(cancel_check)
+            res = execute_tiered_fetch_page(
+                self._repo,
+                self._secrets,
+                clean_url,
+                allow_paid=False,
+                cancel_check=cancel_check,
+            )
+        except BaseException as exc:
+            snap = pop_usage_snapshot()
+            self._record_usage_from_snapshot(action="fetch_page", tier="", snap=snap)
             self._record_access(
                 action="fetch_page",
-                status="Failed",
+                status="Cancelled" if is_cancel_exception(exc) else "Failed",
                 allow_paid=False,
                 latency_ms=int((time.monotonic() - started) * 1000),
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                estimated_cost_usd=est_cost,
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                estimated_cost_usd=snap.cost_usd,
                 summary=f"{safe_target} · {exc}",
             )
             raise
-        in_tok, out_tok, est_cost = pop_accumulated_usage()
+        snap = pop_usage_snapshot()
+        self._record_usage_from_snapshot(action="fetch_page", tier="", snap=snap)
         self._record_access(
             action="fetch_page",
             status="Success",
@@ -1550,9 +1564,9 @@ class AIWebsearchBrain:
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             tools_used=[res.extractor_used] if res.extractor_used else [],
             result_count=len(res.text_content),
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            estimated_cost_usd=est_cost,
+            input_tokens=snap.input_tokens,
+            output_tokens=snap.output_tokens,
+            estimated_cost_usd=snap.cost_usd,
             summary=f"{safe_target} ({len(res.text_content)} Zeichen)",
         )
         return res
@@ -1567,6 +1581,7 @@ class AIWebsearchBrain:
         free_only: bool = False,
         probe_mode: bool = False,
         on_action: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], None] | None = None,
     ) -> BrainGenerationResult:
         started = time.monotonic()
         tier_enum, eff_paid, _ = self._resolve_call_policy(
@@ -1574,6 +1589,7 @@ class AIWebsearchBrain:
         )
         reset_usage_accumulator()
         try:
+            check_cancelled(cancel_check)
             res = execute_tiered_text(
                 self._repo,
                 self._secrets,
@@ -1584,13 +1600,14 @@ class AIWebsearchBrain:
                 paid_allowed=eff_paid,
                 probe_mode=probe_mode,
                 on_action=on_action,
+                cancel_check=cancel_check,
             )
-        except Exception as exc:
+        except BaseException as exc:
             snap = pop_usage_snapshot()
             self._record_usage_from_snapshot(action="generate_text", tier=tier_enum.value, snap=snap)
             self._record_access(
                 action="generate_text",
-                status="Failed",
+                status="Cancelled" if is_cancel_exception(exc) else "Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
@@ -1628,6 +1645,7 @@ class AIWebsearchBrain:
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
+        cancel_check: Callable[[], None] | None = None,
     ) -> tuple[ModelT, str]:
         started = time.monotonic()
         tier_enum, eff_paid, _ = self._resolve_call_policy(
@@ -1636,6 +1654,7 @@ class AIWebsearchBrain:
         schema_name = getattr(schema_cls, "__name__", "Schema")
         reset_usage_accumulator()
         try:
+            check_cancelled(cancel_check)
             obj, model_used = execute_tiered_structured(
                 self._repo,
                 self._secrets,
@@ -1645,13 +1664,14 @@ class AIWebsearchBrain:
                 tier=tier_enum,
                 system_instruction=system_instruction,
                 paid_allowed=eff_paid,
+                cancel_check=cancel_check,
             )
-        except Exception as exc:
+        except BaseException as exc:
             snap = pop_usage_snapshot()
             self._record_usage_from_snapshot(action="generate_structured", tier=tier_enum.value, snap=snap)
             self._record_access(
                 action="generate_structured",
-                status="Failed",
+                status="Cancelled" if is_cancel_exception(exc) else "Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
@@ -1695,6 +1715,7 @@ class AIWebsearchBrain:
         allow_paid: bool | None = None,
         free_only: bool = False,
         probe_mode: bool = False,
+        cancel_check: Callable[[], None] | None = None,
     ) -> BrainStructuredResult[ModelT]:
         """Erzeugt strukturiertes Pydantic-JSON inkl. direkter Token-, Thinking- & Kosten-Telemetrie."""
         started = time.monotonic()
@@ -1704,6 +1725,7 @@ class AIWebsearchBrain:
         schema_name = getattr(schema_cls, "__name__", "Schema")
         reset_usage_accumulator()
         try:
+            check_cancelled(cancel_check)
             res = execute_tiered_structured_with_details(
                 self._repo,
                 self._secrets,
@@ -1714,13 +1736,14 @@ class AIWebsearchBrain:
                 system_instruction=system_instruction,
                 paid_allowed=eff_paid,
                 probe_mode=probe_mode,
+                cancel_check=cancel_check,
             )
-        except Exception as exc:
+        except BaseException as exc:
             snap = pop_usage_snapshot()
             self._record_usage_from_snapshot(action="generate_structured", tier=tier_enum.value, snap=snap)
             self._record_access(
                 action="generate_structured",
-                status="Failed",
+                status="Cancelled" if is_cancel_exception(exc) else "Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
@@ -2178,6 +2201,7 @@ class AIWebsearchBrain:
         longitude: float | None = None,
         probe_mode: bool = False,
         on_action: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], None] | None = None,
     ) -> BrainGenerationResult:
         started = time.monotonic()
         tier_enum, eff_paid, eff_maps = self._resolve_call_policy(
@@ -2185,6 +2209,7 @@ class AIWebsearchBrain:
         )
         reset_usage_accumulator()
         try:
+            check_cancelled(cancel_check)
             res = execute_tiered_ask(
                 self._repo,
                 self._secrets,
@@ -2199,13 +2224,14 @@ class AIWebsearchBrain:
                 longitude=longitude,
                 probe_mode=probe_mode,
                 on_action=on_action,
+                cancel_check=cancel_check,
             )
-        except Exception as exc:
+        except BaseException as exc:
             snap = pop_usage_snapshot()
             self._record_usage_from_snapshot(action="ask", tier=tier_enum.value, snap=snap)
             self._record_access(
                 action="ask",
-                status="Failed",
+                status="Cancelled" if is_cancel_exception(exc) else "Failed",
                 tier=tier_enum.value,
                 allow_paid=eff_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),

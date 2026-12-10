@@ -6,7 +6,7 @@ import datetime
 import logging
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field
@@ -16,12 +16,15 @@ from ai_brain.exceptions import BrainProviderError, BrainSSRFError
 from ai_brain.llm_runner import (
     UnifiedLLMRunner,
     UsageSnapshot,
+    check_cancelled,
+    is_cancel_exception,
     is_quota_error,
     merge_usage_snapshot,
     peek_usage_snapshot,
     pop_last_grounding_counts,
     pop_usage_snapshot,
     record_tool_usage_cost,
+    reraise_if_cancelled,
     reset_usage_accumulator,
 )
 from ai_brain.merger import (
@@ -267,14 +270,17 @@ def _run_single_search_tool(
     longitude: float | None,
     allow_paid: bool,
     isolate_usage: bool = False,
-) -> tuple[ToolSpec, list[BrainCitation], int, int, Exception | None, UsageSnapshot]:
+    cancel_check: Callable[[], None] | None = None,
+) -> tuple[ToolSpec, list[BrainCitation], int, int, BaseException | None, UsageSnapshot]:
     if isolate_usage:
         reset_usage_accumulator()
     etype = tool.executor_type.strip().lower()
     if etype in _AI_GROUNDING_SEARCH:
         pop_last_grounding_counts()
     t_call = time.monotonic()
+    cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
     try:
+        check_cancelled(cancel_check)
         if etype in _AI_GROUNDING_SEARCH:
             hits = execute_search_tool(
                 tool,
@@ -287,6 +293,7 @@ def _run_single_search_tool(
                 latitude=latitude,
                 longitude=longitude,
                 allow_paid=allow_paid,
+                **cancel_kw,
             )
         else:
             hits = execute_search_tool(tool, clean_q, language=language, secrets=secrets, limit=tool.max_results)
@@ -294,7 +301,7 @@ def _run_single_search_tool(
         delta = _resolve_tool_usage_delta(tool)
         usage_delta = pop_usage_snapshot() if isolate_usage else UsageSnapshot()
         return tool, hits, call_ms, delta, None, usage_delta
-    except Exception as exc:  # noqa: BLE001
+    except BaseException as exc:  # noqa: BLE001
         if etype in _AI_GROUNDING_SEARCH:
             pop_last_grounding_counts()
         call_ms = int((time.monotonic() - t_call) * 1000)
@@ -316,8 +323,10 @@ def execute_tiered_search(
     latitude: float | None = None,
     longitude: float | None = None,
     on_action: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> BrainSearchResult:
     """Durchsucht Tools parallelisiert in optimierter Sequenz (0%-Standard oder Paid Precision)."""
+    check_cancelled(cancel_check)
     t0 = time.monotonic()
     clean_q = " ".join((query or "").split())[:240]
     if not clean_q:
@@ -354,6 +363,7 @@ def execute_tiered_search(
     cursor = 0
 
     while cursor < len(eligible) and tools_with_hits < seq.max_search_tools:
+        check_cancelled(cancel_check)
         needed = seq.max_search_tools - tools_with_hits
         wave = eligible[cursor : cursor + needed]
         cursor += len(wave)
@@ -369,21 +379,56 @@ def execute_tiered_search(
                 _run_single_search_tool(
                     t_one, clean_q, language=language, secrets=secrets, runner=runner,
                     grounding_model=gm_one, latitude=latitude, longitude=longitude,
-                    allow_paid=allow_paid, isolate_usage=False,
+                    allow_paid=allow_paid, isolate_usage=False, cancel_check=cancel_check,
                 )
             ]
         else:
-            with ThreadPoolExecutor(max_workers=min(6, len(wave))) as pool:
+            pool = ThreadPoolExecutor(max_workers=min(6, len(wave)))
+            cancelled = False
+            wave_results = []
+            try:
                 futs = [
                     pool.submit(
                         _run_single_search_tool,
                         tool, clean_q, language=language, secrets=secrets, runner=runner,
                         grounding_model=gm, latitude=latitude, longitude=longitude,
-                        allow_paid=allow_paid, isolate_usage=True,
+                        allow_paid=allow_paid, isolate_usage=True, cancel_check=cancel_check,
                     )
                     for tool, gm in wave
                 ]
-                wave_results = [f.result() for f in futs]
+                for fut in as_completed(futs):
+                    res_item = fut.result()
+                    worker_exc = res_item[4]
+                    worker_usage = res_item[5]
+                    if (
+                        worker_exc is not None
+                        and (is_cancel_exception(worker_exc) or not isinstance(worker_exc, Exception))
+                    ):
+                        if (
+                            worker_usage.input_tokens
+                            or worker_usage.output_tokens
+                            or worker_usage.cost_usd > 0.0
+                            or worker_usage.events
+                        ):
+                            merge_usage_snapshot(worker_usage)
+                        cancelled = True
+                        for other in futs:
+                            if other is not fut:
+                                other.cancel()
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        raise worker_exc
+                    wave_results.append(res_item)
+                    try:
+                        check_cancelled(cancel_check)
+                    except BaseException:
+                        cancelled = True
+                        for other in futs:
+                            other.cancel()
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        raise
+            finally:
+                if not cancelled:
+                    pool.shutdown(wait=True)
 
         for tool, hits, call_ms, delta, exc, worker_usage in wave_results:
             if (
@@ -395,7 +440,10 @@ def execute_tiered_search(
                 merge_usage_snapshot(worker_usage)
             executed.append(tool.id)
             if exc is not None:
-                upd = _build_passive_tool_update(tool, ok=False, latency_ms=call_ms, exc=exc)
+                reraise_if_cancelled(exc, cancel_check)
+                upd = _build_passive_tool_update(
+                    tool, ok=False, latency_ms=call_ms, exc=exc if isinstance(exc, Exception) else None
+                )
                 if upd is not None:
                     health_updates.append(upd)
                 errors[tool.id] = str(exc)[:220]
@@ -441,8 +489,10 @@ def execute_tiered_fetch_page(
     url: str,
     *,
     allow_paid: bool = False,
+    cancel_check: Callable[[], None] | None = None,
 ) -> BrainFetchedPage:
     """Extrahiert Seiteninhalt über die priorisierte Extractor-Sequenz (Standard: 0% Kosten)."""
+    check_cancelled(cancel_check)
     seq = repo.get_sequence(BrainTier.DEEP)
     usage_state = repo.load_usage_quotas()
     candidates = _ordered_tools(
@@ -451,6 +501,7 @@ def execute_tiered_fetch_page(
     last_exc: Exception | None = None
     health_updates: list[ToolSpec] = []
     for tool in candidates:
+        check_cancelled(cancel_check)
         if tool.requires_api_key and not secrets.has_tool_key(tool, allow_paid=allow_paid):
             continue
         t_call = time.monotonic()
@@ -476,6 +527,7 @@ def execute_tiered_fetch_page(
             _persist_passive_tool_health(repo, health_updates)
             raise
         except Exception as exc:
+            reraise_if_cancelled(exc, cancel_check)
             call_ms = int((time.monotonic() - t_call) * 1000)
             upd = _build_passive_tool_update(tool, ok=False, latency_ms=call_ms, exc=exc)
             if upd is not None:
@@ -492,7 +544,9 @@ def _fetch_pages_parallel(
     *,
     allow_paid: bool = False,
     on_action: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[BrainFetchedPage]:
+    check_cancelled(cancel_check)
     clean_urls = [u for u in urls if u.strip()]
     if not clean_urls:
         return []
@@ -500,31 +554,62 @@ def _fetch_pages_parallel(
         on_action(f"📄 Extrahiere {len(clean_urls)} Quellen parallel...")
     if len(clean_urls) == 1:
         try:
-            return [execute_tiered_fetch_page(repo, secrets, clean_urls[0], allow_paid=allow_paid)]
-        except Exception:  # noqa: BLE001
+            return [
+                execute_tiered_fetch_page(
+                    repo, secrets, clean_urls[0], allow_paid=allow_paid, cancel_check=cancel_check
+                )
+            ]
+        except Exception as exc:  # noqa: BLE001
+            reraise_if_cancelled(exc, cancel_check)
             return []
 
-    def _safe_fetch(target_url: str) -> tuple[BrainFetchedPage | None, UsageSnapshot]:
+    def _safe_fetch(target_url: str) -> tuple[BrainFetchedPage | None, UsageSnapshot, BaseException | None]:
         reset_usage_accumulator()
         try:
-            page = execute_tiered_fetch_page(repo, secrets, target_url, allow_paid=allow_paid)
-            return page, pop_usage_snapshot()
-        except Exception:  # noqa: BLE001
-            return None, pop_usage_snapshot()
+            page = execute_tiered_fetch_page(
+                repo, secrets, target_url, allow_paid=allow_paid, cancel_check=cancel_check
+            )
+            return page, pop_usage_snapshot(), None
+        except BaseException as exc:  # noqa: BLE001
+            snap = pop_usage_snapshot()
+            if is_cancel_exception(exc) or not isinstance(exc, Exception):
+                return None, snap, exc
+            return None, snap, None
 
-    with ThreadPoolExecutor(max_workers=min(5, len(clean_urls))) as pool:
-        results = list(pool.map(_safe_fetch, clean_urls))
+    pool = ThreadPoolExecutor(max_workers=min(5, len(clean_urls)))
+    cancelled = False
     pages: list[BrainFetchedPage] = []
-    for page, worker_usage in results:
-        if (
-            worker_usage.input_tokens
-            or worker_usage.output_tokens
-            or worker_usage.cost_usd > 0.0
-            or worker_usage.events
-        ):
-            merge_usage_snapshot(worker_usage)
-        if page is not None:
-            pages.append(page)
+    try:
+        futs = [pool.submit(_safe_fetch, target_url) for target_url in clean_urls]
+        for fut in as_completed(futs):
+            page, worker_usage, cancel_exc = fut.result()
+            if (
+                worker_usage.input_tokens
+                or worker_usage.output_tokens
+                or worker_usage.cost_usd > 0.0
+                or worker_usage.events
+            ):
+                merge_usage_snapshot(worker_usage)
+            if cancel_exc is not None:
+                cancelled = True
+                for other in futs:
+                    if other is not fut:
+                        other.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise cancel_exc
+            if page is not None:
+                pages.append(page)
+            try:
+                check_cancelled(cancel_check)
+            except BaseException:
+                cancelled = True
+                for other in futs:
+                    other.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+    finally:
+        if not cancelled:
+            pool.shutdown(wait=True)
     return pages
 
 
@@ -805,9 +890,12 @@ def _execute_text_slot_chain(
     tools_fn: Callable[[AIModelSpec], list[dict[str, Any]] | None] | None = None,
     probe_mode: bool = False,
     on_action: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> SlotOutcome:
     warnings: list[str] = []
+    cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
     for model in candidates:
+        check_cancelled(cancel_check)
         if model.is_deep_agent and tier != BrainTier.DEEP:
             continue
         gen_cfg = (
@@ -833,9 +921,12 @@ def _execute_text_slot_chain(
                     allow_paid=use_paid,
                     strict_paid_key=use_paid,
                     generation_config=gen_cfg,
+                    **cancel_kw,
                 )
             except Exception as exc:
+                reraise_if_cancelled(exc, cancel_check)
                 if synth_tools and not is_quota_error(exc):
+                    check_cancelled(cancel_check)
                     text, citations = runner.run_text(
                         model,
                         prompt,
@@ -845,6 +936,7 @@ def _execute_text_slot_chain(
                         allow_paid=use_paid,
                         strict_paid_key=use_paid,
                         generation_config=gen_cfg,
+                        **cancel_kw,
                     )
                     synth_tools = None
                 else:
@@ -881,6 +973,7 @@ def _execute_text_slot_chain(
                 used_grounding=bool(synth_tools),
             )
         except Exception as exc:  # noqa: BLE001
+            reraise_if_cancelled(exc, cancel_check)
             kind = "Quota 429" if is_quota_error(exc) else "Fehler"
             warnings.append(f"{model.id}: {kind} ({str(exc)[:120]})")
     raise BrainProviderError(f"{slot_name} fehlgeschlagen: {'; '.join(warnings)}")
@@ -899,9 +992,12 @@ def _execute_structured_slot_chain(
     system_instruction: str,
     timeout_seconds: float,
     probe_mode: bool = False,
+    cancel_check: Callable[[], None] | None = None,
 ) -> SlotOutcome:
     warnings: list[str] = []
+    cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
     for model in candidates:
+        check_cancelled(cancel_check)
         if not model.supports_structured_output:
             continue
         gen_cfg = (
@@ -921,6 +1017,7 @@ def _execute_structured_slot_chain(
                 allow_paid=use_paid,
                 strict_paid_key=use_paid,
                 generation_config=gen_cfg,
+                **cancel_kw,
             )
             if model.free_quota_limit > 0:
                 record_quota_usage(repo, model_counts={model.id: 1})
@@ -935,6 +1032,7 @@ def _execute_structured_slot_chain(
                 warnings=tuple(warnings),
             )
         except Exception as exc:  # noqa: BLE001
+            reraise_if_cancelled(exc, cancel_check)
             warnings.append(f"{model.id}: {str(exc)[:120]}")
     raise BrainProviderError(f"{slot_name} fehlgeschlagen: {'; '.join(warnings)}")
 
@@ -951,7 +1049,9 @@ def execute_tiered_text(
     paid_allowed: bool | None = None,
     probe_mode: bool = False,
     on_action: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> BrainGenerationResult:
+    check_cancelled(cancel_check)
     t0 = time.monotonic()
     eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
     usage_state = repo.load_usage_quotas()
@@ -961,6 +1061,7 @@ def execute_tiered_text(
     if not slot1_cands and not slot2_cands:
         raise BrainProviderError(f"Alle Modelle für Tier '{tier.value}' fehlgeschlagen: Kein Modell mit API-Key.")
 
+    check_cancelled(cancel_check)
     timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
     s1_fn = lambda: _execute_text_slot_chain(  # noqa: E731
         repo,
@@ -974,6 +1075,7 @@ def execute_tiered_text(
         timeout_seconds=timeout_s,
         probe_mode=probe_mode,
         on_action=on_action,
+        cancel_check=cancel_check,
     )
     s2_fn = (
         lambda: _execute_text_slot_chain(  # noqa: E731
@@ -988,10 +1090,11 @@ def execute_tiered_text(
             timeout_seconds=timeout_s,
             probe_mode=probe_mode,
             on_action=on_action,
+            cancel_check=cancel_check,
         )
     ) if slot2_cands else None
 
-    out1, out2, prior_warnings = run_parallel_slots(s1_fn, s2_fn)
+    out1, out2, prior_warnings = run_parallel_slots(s1_fn, s2_fn, cancel_check=cancel_check)
     merged = merge_text_outcomes(
         out1,
         out2,
@@ -1004,6 +1107,7 @@ def execute_tiered_text(
         prior_warnings=prior_warnings,
         probe_mode=probe_mode,
         on_action=on_action,
+        cancel_check=cancel_check,
     )
     snap = peek_usage_snapshot()
     return BrainGenerationResult(
@@ -1037,7 +1141,9 @@ def execute_tiered_structured_with_details(
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
     probe_mode: bool = False,
+    cancel_check: Callable[[], None] | None = None,
 ) -> BrainStructuredResult[ModelT]:
+    check_cancelled(cancel_check)
     t0 = time.monotonic()
     eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
     usage_state = repo.load_usage_quotas()
@@ -1047,6 +1153,7 @@ def execute_tiered_structured_with_details(
     if not slot1_cands and not slot2_cands:
         raise BrainProviderError("Structured Output fehlgeschlagen: Kein geeignetes Modell mit API-Key.")
 
+    check_cancelled(cancel_check)
     timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
     s1_fn = lambda: _execute_structured_slot_chain(  # noqa: E731
         repo,
@@ -1060,6 +1167,7 @@ def execute_tiered_structured_with_details(
         system_instruction=system_instruction,
         timeout_seconds=timeout_s,
         probe_mode=probe_mode,
+        cancel_check=cancel_check,
     )
     s2_fn = (
         lambda: _execute_structured_slot_chain(  # noqa: E731
@@ -1074,10 +1182,11 @@ def execute_tiered_structured_with_details(
             system_instruction=system_instruction,
             timeout_seconds=timeout_s,
             probe_mode=probe_mode,
+            cancel_check=cancel_check,
         )
     ) if slot2_cands else None
 
-    out1, out2, prior_warnings = run_parallel_slots(s1_fn, s2_fn)
+    out1, out2, prior_warnings = run_parallel_slots(s1_fn, s2_fn, cancel_check=cancel_check)
     merged = merge_structured_outcomes(
         out1,
         out2,
@@ -1090,6 +1199,7 @@ def execute_tiered_structured_with_details(
         timeout_seconds=timeout_s,
         prior_warnings=prior_warnings,
         probe_mode=probe_mode,
+        cancel_check=cancel_check,
     )
     snap = peek_usage_snapshot()
     return BrainStructuredResult(
@@ -1121,6 +1231,7 @@ def execute_tiered_structured(
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> tuple[ModelT, str]:
     res = execute_tiered_structured_with_details(
         repo,
@@ -1132,6 +1243,7 @@ def execute_tiered_structured(
         system_instruction=system_instruction,
         allow_paid=allow_paid,
         paid_allowed=paid_allowed,
+        cancel_check=cancel_check,
     )
     return res.parsed, res.model_used
 
@@ -1148,8 +1260,10 @@ def _run_paid_followup_research(
     latitude: float | None,
     longitude: float | None,
     on_action: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> tuple[list[BrainCitation], list[str]]:
     """Plant und führt im Deep-Modus gezielte Follow-up-Suchen für fehlende Fakten/Zahlen aus."""
+    check_cancelled(cancel_check)
     usage_state = repo.load_usage_quotas()
     planner_candidates = [
         m
@@ -1166,6 +1280,7 @@ def _run_paid_followup_research(
         "Nenne maximal 2 kurze, präzise Folge-Suchanfragen für noch fehlende Zahlen, Daten, "
         "Gegenargumente oder Primärquellen. Falls alles bereits vollständig abgedeckt ist, gib eine leere Liste zurück."
     )
+    cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
     try:
         plan = runner.run_structured(
             planner,
@@ -1176,10 +1291,13 @@ def _run_paid_followup_research(
             allow_paid=True,
             strict_paid_key=True,
             generation_config=build_inference_generation_config(planner, BrainTier.FAST, allow_paid=True, structured=True),
+            **cancel_kw,
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        reraise_if_cancelled(exc, cancel_check)
         return [], []
 
+    check_cancelled(cancel_check)
     follow_queries = [" ".join(q.split())[:140] for q in plan.queries if q.strip() and q.strip().lower() != query.strip().lower()][:2]
     if not follow_queries:
         return [], []
@@ -1187,9 +1305,10 @@ def _run_paid_followup_research(
     if on_action:
         on_action(f"🔬 Deep Follow-up-Recherche ({len(follow_queries)} Detail-Queries)...")
 
-    def _run_q(fq: str) -> tuple[BrainSearchResult, UsageSnapshot]:
+    def _run_q(fq: str) -> tuple[BrainSearchResult, UsageSnapshot, BaseException | None]:
         reset_usage_accumulator()
         try:
+            check_cancelled(cancel_check)
             res = execute_tiered_search(
                 repo,
                 secrets,
@@ -1202,13 +1321,48 @@ def _run_paid_followup_research(
                 use_maps=use_maps,
                 latitude=latitude,
                 longitude=longitude,
+                cancel_check=cancel_check,
             )
-            return res, pop_usage_snapshot()
-        except Exception:  # noqa: BLE001
-            return BrainSearchResult(query=fq, tier=BrainTier.FAST), pop_usage_snapshot()
+            return res, pop_usage_snapshot(), None
+        except BaseException as exc:  # noqa: BLE001
+            snap = pop_usage_snapshot()
+            if is_cancel_exception(exc) or not isinstance(exc, Exception):
+                return BrainSearchResult(query=fq, tier=BrainTier.FAST), snap, exc
+            return BrainSearchResult(query=fq, tier=BrainTier.FAST), snap, None
 
-    with ThreadPoolExecutor(max_workers=len(follow_queries)) as pool:
-        follow_results = list(pool.map(_run_q, follow_queries))
+    pool = ThreadPoolExecutor(max_workers=len(follow_queries))
+    cancelled = False
+    follow_results: list[tuple[BrainSearchResult, UsageSnapshot]] = []
+    try:
+        futs = [pool.submit(_run_q, fq) for fq in follow_queries]
+        for fut in as_completed(futs):
+            res, worker_usage, cancel_exc = fut.result()
+            if cancel_exc is not None:
+                if (
+                    worker_usage.input_tokens
+                    or worker_usage.output_tokens
+                    or worker_usage.cost_usd > 0.0
+                    or worker_usage.events
+                ):
+                    merge_usage_snapshot(worker_usage)
+                cancelled = True
+                for other in futs:
+                    if other is not fut:
+                        other.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise cancel_exc
+            follow_results.append((res, worker_usage))
+            try:
+                check_cancelled(cancel_check)
+            except BaseException:
+                cancelled = True
+                for other in futs:
+                    other.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+    finally:
+        if not cancelled:
+            pool.shutdown(wait=True)
 
     extra_cites: list[BrainCitation] = []
     extra_tools: list[str] = []
@@ -1271,8 +1425,10 @@ def execute_tiered_ask(
     longitude: float | None = None,
     probe_mode: bool = False,
     on_action: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> BrainGenerationResult:
     """Vollständige Brain-Anfrage: 1x Suche & Scraping -> parallele Dual-Synthese -> Smart-Merge."""
+    check_cancelled(cancel_check)
     t0 = time.monotonic()
     eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
     seq = repo.get_sequence(tier)
@@ -1294,11 +1450,13 @@ def execute_tiered_ask(
         latitude=latitude,
         longitude=longitude,
         on_action=on_action,
+        cancel_check=cancel_check,
     )
 
     combined_citations = list(search_res.citations)
     tools_executed = list(search_res.tools_executed)
 
+    check_cancelled(cancel_check)
     if not probe_mode and eff_paid and tier == BrainTier.DEEP and seq.max_followup_rounds >= 1 and combined_citations:
         extra_cites, extra_tools = _run_paid_followup_research(
             repo,
@@ -1311,12 +1469,14 @@ def execute_tiered_ask(
             latitude=latitude,
             longitude=longitude,
             on_action=on_action,
+            cancel_check=cancel_check,
         )
         combined_citations.extend(extra_cites)
         for tid in extra_tools:
             if tid not in tools_executed:
                 tools_executed.append(tid)
 
+    check_cancelled(cancel_check)
     pages: list[BrainFetchedPage] = []
     if seq.enable_page_scraping and seq.max_pages_to_scrape > 0 and combined_citations:
         target_pages = (
@@ -1325,7 +1485,11 @@ def execute_tiered_ask(
             else (seq.max_pages_to_scrape + (1 if eff_paid and tier in {BrainTier.STANDARD, BrainTier.DEEP} else 0))
         )
         urls_to_fetch = [c.url for c in combined_citations[: min(8, target_pages)]]
-        pages = _fetch_pages_parallel(repo, secrets, urls_to_fetch, allow_paid=False, on_action=on_action)
+        pages = _fetch_pages_parallel(
+            repo, secrets, urls_to_fetch, allow_paid=False, on_action=on_action, cancel_check=cancel_check
+        )
+
+    check_cancelled(cancel_check)
 
     max_cite_lines = 3 if probe_mode else (16 if (eff_paid and tier == BrainTier.DEEP) else 12)
     page_char_budget = 600 if probe_mode else (4500 if (eff_paid and tier == BrainTier.DEEP) else (3200 if eff_paid else 2200))
@@ -1377,6 +1541,7 @@ def execute_tiered_ask(
             estimated_cost_usd=snap.cost_usd,
         )
 
+    check_cancelled(cancel_check)
     s1_fn = lambda: _execute_text_slot_chain(  # noqa: E731
         repo,
         runner,
@@ -1390,6 +1555,7 @@ def execute_tiered_ask(
         tools_fn=_tools_for_slot(slot1_paid),
         probe_mode=probe_mode,
         on_action=on_action,
+        cancel_check=cancel_check,
     )
     s2_fn = (
         lambda: _execute_text_slot_chain(  # noqa: E731
@@ -1405,10 +1571,12 @@ def execute_tiered_ask(
             tools_fn=_tools_for_slot(slot2_paid),
             probe_mode=probe_mode,
             on_action=on_action,
+            cancel_check=cancel_check,
         )
     ) if slot2_cands else None
 
-    out1, out2, slot_warnings = run_parallel_slots(s1_fn, s2_fn)
+    out1, out2, slot_warnings = run_parallel_slots(s1_fn, s2_fn, cancel_check=cancel_check)
+    check_cancelled(cancel_check)
     all_warnings = [*search_warnings, *slot_warnings]
     if out1 is None and out2 is None:
         snap = peek_usage_snapshot()
@@ -1439,6 +1607,7 @@ def execute_tiered_ask(
         prior_warnings=all_warnings,
         probe_mode=probe_mode,
         on_action=on_action,
+        cancel_check=cancel_check,
     )
     if ((out1 and out1.used_grounding) or (out2 and out2.used_grounding)) and "gemini_google_search" not in tools_executed:
         tools_executed.append("gemini_google_search")
