@@ -8,7 +8,14 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ai_brain.enums import BrainTier, MediaKind, ModelProvider, ProbeStatus, ToolCategory
+from ai_brain.enums import (
+    BrainTier,
+    MediaKind,
+    ModelProvider,
+    ProbeStatus,
+    ToolCategory,
+    normalize_brain_tier,
+)
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
@@ -309,8 +316,15 @@ class AIModelSpec(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     provider: ModelProvider = ModelProvider.GOOGLE_GEMINI
     model_id: str = Field(min_length=2, max_length=140)
-    tier_hint: BrainTier = BrainTier.FAST
+    tier_hint: BrainTier = BrainTier.FREE
     is_free: bool = True
+
+    @field_validator("tier_hint", mode="before")
+    @classmethod
+    def _normalize_tier_hint(cls, val: object) -> BrainTier:
+        if isinstance(val, BrainTier):
+            return val
+        return normalize_brain_tier(str(val or ""), default=BrainTier.FREE)
     free_quota_limit: int = Field(default=0, ge=0)
     free_quota_period: str = Field(default="unlimited", max_length=24)
     free_quota_unit: str = Field(default="requests", max_length=32)
@@ -614,7 +628,7 @@ class PaidUsageSummary(BaseModel):
 
 
 class BrainConfigSnapshot(BaseModel):
-    """Exportierbarer Gesamtzustand des Brain-Katalogs und der 3 Sequenzen."""
+    """Exportierbarer Gesamtzustand des Brain-Katalogs und der Free-/Paid-Sequenzen."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -667,14 +681,21 @@ _ALLOWED_MAPS_MODES: frozenset[str] = frozenset({"auto", "always", "off"})
 
 
 class AppBrainPolicy(BaseModel):
-    """Persistente App-Optionen für Tier-Auswahl (Fast/Standard/Deep), Maps & Free/Paid-Budget."""
+    """Persistente App-Optionen für Modus-Auswahl (Free/Paid) & Maps."""
 
     model_config = ConfigDict(frozen=True)
 
-    llm_tier: BrainTier = BrainTier.FAST
-    search_tier: BrainTier = BrainTier.FAST
+    llm_tier: BrainTier = BrainTier.FREE
+    search_tier: BrainTier = BrainTier.FREE
     allow_paid: bool = False
     maps_mode: str = "auto"
+
+    @field_validator("llm_tier", "search_tier", mode="before")
+    @classmethod
+    def _normalize_tier_field(cls, val: object) -> BrainTier:
+        if isinstance(val, BrainTier):
+            return val
+        return normalize_brain_tier(str(val or ""), default=BrainTier.FREE)
 
     @field_validator("maps_mode", mode="before")
     @classmethod
@@ -693,12 +714,8 @@ class AppBrainPolicy(BaseModel):
 
 
 def default_app_policy(app_name: str = "") -> AppBrainPolicy:
-    """Liefert sinnvolle, strikt kostenfreie (0%) Start-Optionen je App."""
+    """Liefert sinnvolle, strikt kostenfreie ($0) Start-Optionen je App."""
     key = (app_name or "").strip().lower().replace("_", "-")
-    if "alert" in key:
-        return AppBrainPolicy(llm_tier=BrainTier.FAST, search_tier=BrainTier.FAST, allow_paid=False, maps_mode="auto")
     if "news" in key:
-        return AppBrainPolicy(llm_tier=BrainTier.STANDARD, search_tier=BrainTier.FAST, allow_paid=False, maps_mode="off")
-    if "research" in key:
-        return AppBrainPolicy(llm_tier=BrainTier.DEEP, search_tier=BrainTier.STANDARD, allow_paid=False, maps_mode="auto")
-    return AppBrainPolicy(llm_tier=BrainTier.STANDARD, search_tier=BrainTier.STANDARD, allow_paid=False, maps_mode="auto")
+        return AppBrainPolicy(llm_tier=BrainTier.FREE, search_tier=BrainTier.FREE, allow_paid=False, maps_mode="off")
+    return AppBrainPolicy(llm_tier=BrainTier.FREE, search_tier=BrainTier.FREE, allow_paid=False, maps_mode="auto")

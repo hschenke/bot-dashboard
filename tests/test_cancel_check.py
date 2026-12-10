@@ -95,7 +95,7 @@ def test_ask_cancel_after_search_skips_paid_slots_merge_followup_and_preserves_u
         cancelled.set()
         return BrainSearchResult(
             query="Testfrage",
-            tier=BrainTier.DEEP,
+            tier=BrainTier.PAID,
             citations=[
                 BrainCitation(
                     title="Quelle 1",
@@ -115,7 +115,6 @@ def test_ask_cancel_after_search_skips_paid_slots_merge_followup_and_preserves_u
         return _inner
 
     monkeypatch.setattr("ai_brain.execution.execute_tiered_search", _fake_search)
-    monkeypatch.setattr("ai_brain.execution._run_paid_followup_research", _forbid_stage("followup"))
     monkeypatch.setattr("ai_brain.execution._fetch_pages_parallel", _forbid_stage("fetch_pages"))
     monkeypatch.setattr("ai_brain.execution.run_parallel_slots", _forbid_stage("slots"))
     monkeypatch.setattr("ai_brain.execution.merge_text_outcomes", _forbid_stage("merge"))
@@ -124,7 +123,7 @@ def test_ask_cancel_after_search_skips_paid_slots_merge_followup_and_preserves_u
     with pytest.raises(_UserCancelledError, match="Nutzer hat abgebrochen"):
         brain.ask(
             "Testfrage",
-            tier=BrainTier.DEEP,
+            tier=BrainTier.PAID,
             allow_paid=True,
             cancel_check=_cancel_check,
         )
@@ -219,7 +218,7 @@ def test_merge_outcomes_aborts_before_llm_call_when_cancelled() -> None:
             slot2_text,
             original_prompt="Frage",
             runner=runner,
-            tier=BrainTier.STANDARD,
+            tier=BrainTier.PAID,
             merge_candidates=[(model, True)],
             cancel_check=_always_cancel,
         )
@@ -231,7 +230,7 @@ def test_merge_outcomes_aborts_before_llm_call_when_cancelled() -> None:
             original_prompt="Frage",
             schema_cls=_DummySchema,
             runner=runner,
-            tier=BrainTier.STANDARD,
+            tier=BrainTier.PAID,
             merge_candidates=[(model, True)],
             cancel_check=_always_cancel,
         )
@@ -341,5 +340,5 @@ def test_all_public_brain_methods_accept_cancel_check_and_keep_backward_compat(
         "run_text",
         lambda *args, **kwargs: ("OK ohne cancel_check", []),
     )
-    res = brain.generate_text("hello", tier=BrainTier.FAST, free_only=True)
+    res = brain.generate_text("hello", tier=BrainTier.FREE, free_only=True)
     assert res.text == "OK ohne cancel_check"

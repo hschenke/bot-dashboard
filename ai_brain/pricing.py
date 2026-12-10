@@ -9,7 +9,6 @@ from ai_brain.capability import (
     compute_capability_adjustment,
     estimate_model_capability,
     is_deliberate_reasoning_model,
-    is_fast_class_model,
     is_frontier_fast_model,
     is_small_capacity_model,
 )
@@ -65,19 +64,14 @@ _PAID_ONLY_MARKERS = ("deep-research", "argon", "carbon", "neon", "ultra")
 # Realistische Referenzgröße pro typischer Bot-Abfrage (3.000 Input + 1.000 Output Tokens = 4k Tokens).
 TYPICAL_QUERY_INPUT_TOKENS = 3000
 TYPICAL_QUERY_OUTPUT_TOKENS = 1000
-DEEP_CHEAP_PAID_MIN_CAPABILITY = 82.0
 DEFAULT_MAX_COST_PER_QUERY_USD = 0.025
 
 __all__ = [
-    "DEEP_CHEAP_PAID_MIN_CAPABILITY",
     "DEFAULT_MAX_COST_PER_QUERY_USD",
     "TYPICAL_QUERY_INPUT_TOKENS",
     "TYPICAL_QUERY_OUTPUT_TOKENS",
     "compute_capability_adjustment",
     "compute_cost_score",
-    "compute_deep_best_paid_score",
-    "compute_deep_cheap_paid_score",
-    "compute_fast_paid_score",
     "compute_latency_adjustment",
     "compute_model_power_score",
     "compute_paid_power_score",
@@ -128,9 +122,7 @@ def resolve_model_token_costs(model: AIModelSpec) -> tuple[float, float]:
         if "70b" in slug:
             return 0.59, 0.79
 
-    if model.tier_hint == BrainTier.FAST:
-        return 0.25, 1.25
-    if model.tier_hint == BrainTier.DEEP:
+    if model.tier_hint == BrainTier.PAID:
         return 3.00, 15.00
     return 0.75, 3.75
 
@@ -259,88 +251,31 @@ def compute_value_score(model: AIModelSpec, *, price_sensitivity: float = 0.45) 
     return round(min(100.0, raw * 1.6), 1)
 
 
-def compute_paid_value_score(model: AIModelSpec, tier: BrainTier) -> float:
-    """Optimiert das Preis-Leistungs-Verhältnis je Paid-Tier (inkl. gemessener Latenz).
-
-    - Fast:     günstige, schnelle Workhorses statt teurer Flagships (Latenz stärker gewichtet).
-    - Standard: bestes P/L im oberen Segment mit ausgewogener Latenz-Gewichtung.
-    - Deep:     Frontier-Power mit Preis-Disziplin und moderater Latenz-Toleranz.
-    """
+def compute_paid_value_score(
+    model: AIModelSpec,
+    tier: BrainTier = BrainTier.PAID,
+) -> float:
+    """Optimiert das Preis-Leistungs-Verhältnis im Paid-Betrieb (bestes P/L im oberen Segment + Latenz)."""
+    _ = tier
     cap = estimate_model_capability(model)
     cost = max(0.0, estimate_blended_cost_per_1m(model))
-    slug = f"{model.id} {model.model_id}".lower()
     deliberate = is_deliberate_reasoning_model(model)
     fast_frontier = is_frontier_fast_model(model)
     paid_lat = model.paid_latency_ms or effective_model_latency_ms(model)
 
-    if tier == BrainTier.FAST:
-        cost_pen = 8.4 * math.log2(1.0 + cost / 1.1)
-        delib_pen = 14.0 if deliberate else 0.0
-        workhorse_fit = 3.2 if (cap >= 84.0 and cost <= 2.0) else 0.0
-        lat_adj = compute_latency_adjustment(
-            paid_lat, reference_ms=1500, weight=2.4, max_bonus=2.0, max_penalty=5.0
-        )
-        return round(max(10.0, min(99.5, cap + workhorse_fit + lat_adj - cost_pen - delib_pen)), 1)
-
-    if tier == BrainTier.STANDARD:
-        quality_util = cap + max(0.0, cap - 84.0) * 0.50
-        cost_pen = 8.2 * math.log2(1.0 + cost / 1.5)
-        delib_pen = 2.0 if deliberate else 0.0
-        fast_bonus = 1.5 if fast_frontier else 0.0
-        lat_adj = compute_latency_adjustment(
-            paid_lat, reference_ms=2000, weight=1.8, max_bonus=1.5, max_penalty=4.0
-        )
-        return round(max(10.0, min(99.5, (quality_util + fast_bonus + lat_adj - cost_pen - delib_pen) * 0.96)), 1)
-
-    quality_util = cap + max(0.0, cap - 85.0) * 0.90
-    cost_pen = 6.2 * math.log2(1.0 + cost / 2.0)
-    xhigh_bonus = 1.6 if ("neon" in slug or "hydrogen" in slug) else 0.0
+    quality_util = cap + max(0.0, cap - 84.0) * 0.50
+    cost_pen = 8.2 * math.log2(1.0 + cost / 1.5)
+    delib_pen = 2.0 if deliberate else 0.0
+    fast_bonus = 1.5 if fast_frontier else 0.0
     lat_adj = compute_latency_adjustment(
-        paid_lat, reference_ms=3500, weight=1.0, max_bonus=1.0, max_penalty=2.5
+        paid_lat, reference_ms=2000, weight=1.8, max_bonus=1.5, max_penalty=4.0
     )
-    return round(max(10.0, min(99.5, (quality_util + xhigh_bonus + lat_adj - cost_pen) * 0.92)), 1)
+    return round(max(10.0, min(99.5, (quality_util + fast_bonus + lat_adj - cost_pen - delib_pen) * 0.96)), 1)
 
 
-def compute_paid_power_score(model: AIModelSpec, tier: BrainTier) -> float:
+def compute_paid_power_score(model: AIModelSpec, tier: BrainTier = BrainTier.PAID) -> float:
     """Abwärtskompatibler Alias für `compute_paid_value_score` (Preis-Leistungs-optimierte Paid-Bewertung)."""
     return compute_paid_value_score(model, tier)
-
-
-def compute_fast_paid_score(model: AIModelSpec) -> float:
-    """Bewertet Paid-Modelle für Fast Slot 2 (maximal schnell & günstig, ohne träge Flagships/Minis)."""
-    cap = estimate_model_capability(model)
-    cost = max(0.0, estimate_blended_cost_per_1m(model))
-    paid_lat = model.paid_latency_ms or effective_model_latency_ms(model)
-    lat_adj = compute_latency_adjustment(paid_lat, reference_ms=1000, weight=4.0, max_bonus=4.0, max_penalty=8.0)
-    cost_pen = 10.0 * math.log2(1.0 + cost / 0.6)
-    delib_pen = 20.0 if is_deliberate_reasoning_model(model) else 0.0
-    small_pen = 12.0 if is_small_capacity_model(model) else 0.0
-    fast_bonus = 5.0 if is_fast_class_model(model) else 0.0
-    cap_util = min(cap, 88.0) * 0.65
-    return round(max(10.0, min(99.5, cap_util + fast_bonus + lat_adj - cost_pen - delib_pen - small_pen)), 1)
-
-
-def compute_deep_cheap_paid_score(model: AIModelSpec) -> float:
-    """Bewertet Paid-Modelle für Deep Slot 1 (günstigstes starkes Analyse-Modell ab Capability >= 82)."""
-    cap = estimate_model_capability(model)
-    cost = max(0.0, estimate_blended_cost_per_1m(model))
-    paid_lat = model.paid_latency_ms or effective_model_latency_ms(model)
-    lat_adj = compute_latency_adjustment(paid_lat, reference_ms=2500, weight=1.2, max_bonus=1.2, max_penalty=3.0)
-    strong_bonus = 35.0 if cap >= DEEP_CHEAP_PAID_MIN_CAPABILITY else 0.0
-    fast_pen = 12.0 if is_fast_class_model(model) else 0.0
-    delib_pen = 4.0 if is_deliberate_reasoning_model(model) else 0.0
-    cost_pen = 9.0 * math.log2(1.0 + cost / 0.8)
-    cap_util = min(cap, 93.0) * 0.45
-    return round(max(10.0, min(99.5, strong_bonus + cap_util + lat_adj - cost_pen - fast_pen - delib_pen)), 1)
-
-
-def compute_deep_best_paid_score(model: AIModelSpec) -> float:
-    """Bewertet Paid-Modelle für Deep Slot 2 (maximale Frontier-Qualität vor mildem Latenz-Tiebreaker)."""
-    cap = estimate_model_capability(model)
-    paid_lat = model.paid_latency_ms or effective_model_latency_ms(model)
-    lat_adj = compute_latency_adjustment(paid_lat, reference_ms=3500, weight=0.8, max_bonus=0.8, max_penalty=2.0)
-    small_pen = 15.0 if is_small_capacity_model(model) else 0.0
-    return round(max(10.0, min(99.5, cap + lat_adj - small_pen)), 1)
 
 
 def estimate_dual_query_cost_usd(

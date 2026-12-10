@@ -82,7 +82,7 @@ class MediaGenerationRequest(BaseModel):
 
     kind: MediaKind
     prompt: str = Field(min_length=1, max_length=4000)
-    tier: BrainTier = BrainTier.STANDARD
+    tier: BrainTier = BrainTier.FREE
     mime_type: str = Field(default="", max_length=80)
     aspect_ratio: str = Field(default="", max_length=24)
     duration_seconds: int | None = Field(default=None, ge=1, le=120)
@@ -99,7 +99,7 @@ class BrainMediaGenerationResult(BaseModel):
     mime_type: str
     data: bytes = Field(default=b"", repr=False)
     uri: str = ""
-    tier: BrainTier = BrainTier.STANDARD
+    tier: BrainTier = BrainTier.FREE
     budget_mode: str = "free"
     estimated_cost_usd: float = 0.0
     latency_ms: int = 0

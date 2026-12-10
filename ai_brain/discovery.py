@@ -51,6 +51,7 @@ _GEMINI_SKIP_PARTS = (
     "translate",
     "gemini-omni",
     "gemini-decision",
+    "deep-research",
 )
 _GEMINI_DEPRECATED_EXACT = frozenset(
     {
@@ -61,7 +62,7 @@ _GEMINI_DEPRECATED_EXACT = frozenset(
     }
 )
 _GEMINI_TEXT_SERIES_RE = re.compile(
-    r"^(?:gemini-(?:2\.5|3(?:\.[0-9]+)?|4(?:\.[0-9]+)?|5(?:\.[0-9]+)?|[3-9]-)|gemma-(?:3|4)|deep-research|learnlm)",
+    r"^(?:gemini-(?:2\.5|3(?:\.[0-9]+)?|4(?:\.[0-9]+)?|5(?:\.[0-9]+)?|[3-9]-)|gemma-(?:3|4)|learnlm)",
     re.IGNORECASE,
 )
 _PREVIEW_MARKERS = (

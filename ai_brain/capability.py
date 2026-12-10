@@ -13,9 +13,8 @@ _MOE_PARAMS_RE = re.compile(r"(?:^|[-_/: ])(\d+)x(\d+(?:\.\d+)?)b(?:$|[-_/: ])")
 _PARAM_B_RE = re.compile(r"(?:^|[-_/: ])(\d+(?:\.\d+)?)b(?:$|[-_/: ])")
 _SMALL_MODEL_RE = re.compile(r"(?:^|[-_/: ])(?:0\.\d+b|[1-9](?:\.\d+)?b|nano|micro)(?:$|[-_/: ])")
 _REASONING_RE = re.compile(r"(?:^|[-_/: ])(?:qwq|r1|thinking|reasoner|o1|o3|o4)(?:$|[-_/: ])")
-_DEEP_FLAGSHIP_TOKENS = ("deep-research", "carbon", "neon", "argon", "ultra", "opus")
+_PAID_FLAGSHIP_TOKENS = ("deep-research", "carbon", "neon", "argon", "ultra", "opus")
 _DELIBERATE_TOKENS = ("deep-research", "carbon", "argon", "opus", "o1", "o3")
-_FAST_CLASS_RE = re.compile(r"(?:^|[-_/: ])(?:lite|mini|instant|haiku)(?:$|[-_/: ])")
 _MINI_OR_SMALL_RE = re.compile(r"(?:^|[-_/: ])(?:mini|small)(?:$|[-_/: ])")
 _LARGE_WORD_RE = re.compile(r"(?:^|[-_/: ])large(?:$|[-_/: ])")
 _LITE_WORD_RE = re.compile(r"(?:^|[-_/: ])lite(?:$|[-_/: ])")
@@ -49,7 +48,7 @@ def is_deliberate_reasoning_model(model: AIModelSpec) -> bool:
 
 
 def is_frontier_fast_model(model: AIModelSpec) -> bool:
-    """Erkennt schnelle Frontier-Modelle (Neon/Hydrogen/Sonnet), ideal für Paid Standard & Fast."""
+    """Erkennt schnelle Frontier-Modelle (Neon/Hydrogen/Sonnet), ideal für Paid-Sequencing."""
     slug = _model_slug(model)
     return any(tok in slug for tok in ("neon", "hydrogen", "sonnet"))
 
@@ -157,43 +156,29 @@ def estimate_model_capability(model: AIModelSpec) -> float:
         score = 66.0
     elif _LARGE_WORD_RE.search(slug):
         score = 78.0
-    elif model.tier_hint == BrainTier.DEEP:
-        score = 82.0
-    elif model.tier_hint == BrainTier.STANDARD:
-        score = 70.0
+    elif model.tier_hint == BrainTier.PAID:
+        score = 80.0
     else:
-        score = 60.0
+        score = 68.0
 
     return round(max(20.0, min(98.0, score)), 1)
 
 
 def infer_model_tier(model_slug: str, *, is_deep_agent: bool = False) -> BrainTier:
-    """Ordnet ein Modell konsistent in Fast, Standard oder Deep ein (provider-neutral)."""
+    """Ordnet ein Modell konsistent in Free oder Paid ein (provider-neutral)."""
     low = (model_slug or "").lower()
-    if is_deep_agent or any(tok in low for tok in _DEEP_FLAGSHIP_TOKENS) or _PRO_WORD_RE.search(low):
-        return BrainTier.DEEP
-    if "llama-4-maverick" in low or "llama-4-scout" in low:
-        return BrainTier.STANDARD
-    if _SMALL_MODEL_RE.search(low) or _FAST_CLASS_RE.search(low):
-        return BrainTier.FAST
-    params_b = _extract_effective_params_b(low)
-    if params_b is not None and params_b <= 20.0:
-        return BrainTier.FAST
-    return BrainTier.STANDARD
+    if is_deep_agent or any(tok in low for tok in _PAID_FLAGSHIP_TOKENS) or _PRO_WORD_RE.search(low):
+        return BrainTier.PAID
+    return BrainTier.FREE
 
 
 def resolve_effective_tier(model: AIModelSpec) -> BrainTier:
     """Ermittelt die wirksame Modell-Stufe (respektiert manuelle `custom`-Einträge)."""
-    if model.is_deep_agent:
-        return BrainTier.DEEP
+    if model.is_deep_agent or not model.is_free:
+        return BrainTier.PAID
     if model.source == "custom":
         return model.tier_hint
     return infer_model_tier(_model_slug(model), is_deep_agent=model.is_deep_agent)
-
-
-def is_fast_class_model(model: AIModelSpec) -> bool:
-    """Prüft, ob ein Modell zur leichten/schnellen Fast-Klasse gehört."""
-    return resolve_effective_tier(model) == BrainTier.FAST
 
 
 def compute_capability_adjustment(model: AIModelSpec) -> float:

@@ -9,7 +9,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus, ToolCategory
 from ai_brain.exceptions import BrainProviderError, BrainSSRFError
@@ -68,49 +68,20 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 _AI_GROUNDING_SEARCH = frozenset({"gemini_google_search", "gemini_google_maps"})
 
 
-class _FollowupPlan(BaseModel):
-    """Kompakter Follow-up-Suchplan für Deep-Paid-Recherche."""
-
-    queries: list[str] = Field(default_factory=list, max_length=2)
-
-
 def _resolve_timeout_seconds(tier: BrainTier, *, allow_paid: bool) -> float:
-    if tier == BrainTier.FAST:
-        return 30.0 if allow_paid else 25.0
-    if tier == BrainTier.STANDARD:
-        return 75.0 if allow_paid else 45.0
-    return 120.0 if allow_paid else 65.0
+    if tier == BrainTier.PAID and allow_paid:
+        return 75.0
+    return 45.0
 
 
 def _build_default_system_instruction(tier: BrainTier, *, allow_paid: bool) -> str:
-    if tier == BrainTier.FAST:
-        if allow_paid:
-            return (
-                "Beantworte die Anfrage präzise, direkt und faktenbasiert mit den wichtigsten Kennzahlen "
-                "und verlinke relevante Quellen knapp als `[Titel](URL)`."
-            )
-        return "Beantworte die Anfrage kompakt, präzise, faktenbasiert und zitiere relevante Quellen als `[Titel](URL)`."
-    if tier == BrainTier.STANDARD:
-        if allow_paid:
-            return (
-                "Erstelle eine klar strukturierte, tiefgehende Analyse: "
-                "1) Kurzes Fazit (Executive Summary), 2) Zentrale Fakten, Zahlen & Zeitbezug, "
-                "3) Einordnung & konkrete Implikationen. Belege Aussagen inline als `[Titel](URL)`."
-            )
-        return "Beantworte die Anfrage strukturiert, präzise, faktenbasiert und zitiere relevante Quellen als `[Titel](URL)`."
-    if allow_paid:
+    if tier == BrainTier.PAID and allow_paid:
         return (
-            "Du bist ein Senior Research Analyst. Erstelle einen herausragenden, fundierten Experten-Report:\n"
-            "- **Executive Summary**: Prägnante Kernaussage in 2–4 Sätzen.\n"
-            "- **Detailanalyse**: Synthetisiere alle Primär- und Follow-up-Quellen logisch, nenne konkrete Zahlen, Daten & Fakten.\n"
-            "- **Abwägung & Risiken**: Zeige unterschiedliche Perspektiven, Widersprüche oder Wissenslücken klar auf.\n"
-            "- **Fazit & Handlungsempfehlung**: Klare, belastbare Schlussfolgerung.\n"
-            "Zitiere jede wesentliche Faktenaussage sauber inline als `[Titel](URL)`."
+            "Erstelle eine klar strukturierte, tiefgehende Analyse: "
+            "1) Kurzes Fazit (Executive Summary), 2) Zentrale Fakten, Zahlen & Zeitbezug, "
+            "3) Einordnung & konkrete Implikationen. Belege Aussagen inline als `[Titel](URL)`."
         )
-    return (
-        "Erstelle eine gründliche, gut strukturierte Multi-Source-Analyse mit Kernaussagen, "
-        "wichtigen Details und klarem Fazit. Zitiere relevante Quellen inline als `[Titel](URL)`."
-    )
+    return "Beantworte die Anfrage strukturiert, präzise, faktenbasiert und zitiere relevante Quellen als `[Titel](URL)`."
 
 
 def _build_passive_tool_update(
@@ -183,18 +154,20 @@ def _ordered_models(
     allow_paid: bool = False,
     usage_state: dict[str, Any] | None = None,
 ) -> list[AIModelSpec]:
+    eff_paid = bool(allow_paid and tier == BrainTier.PAID)
     enabled = repo.list_models(enabled_only=True)
     allowed = {
         m.id: m
         for m in enabled
-        if allow_paid or (m.is_free and evaluate_model_quota(m, usage_state).is_free_available)
+        if not m.is_deep_agent
+        and (eff_paid or (m.is_free and evaluate_model_quota(m, usage_state).is_free_available))
     }
     seq = repo.get_sequence(tier)
-    seq_ids = seq.paid_model_sequence if (allow_paid and seq.paid_model_sequence) else seq.model_sequence
+    seq_ids = seq.paid_model_sequence if (eff_paid and seq.paid_model_sequence) else seq.model_sequence
     ordered = [allowed[mid] for mid in seq_ids if mid in allowed]
     seen = {m.id for m in ordered}
     trailing = sorted(
-        (m for m in allowed.values() if m.id not in seen and (tier == BrainTier.DEEP or not m.is_deep_agent)),
+        (m for m in allowed.values() if m.id not in seen),
         key=lambda m: (_health_sort_rank(m.last_status), m.quality_score),
         reverse=True,
     )
@@ -313,7 +286,7 @@ def execute_tiered_search(
     repo: BrainRepository,
     secrets: BrainSecrets,
     query: str,
-    tier: BrainTier = BrainTier.STANDARD,
+    tier: BrainTier = BrainTier.FREE,
     *,
     language: str = "de",
     max_results: int = 8,
@@ -476,7 +449,7 @@ def execute_tiered_search(
     return BrainSearchResult(
         query=clean_q,
         tier=tier,
-        citations=citations[: max(max_results, len(citations)) if tier == BrainTier.DEEP else max_results],
+        citations=citations[:max_results],
         tools_executed=executed,
         tool_errors=errors,
         latency_ms=int((time.monotonic() - t0) * 1000),
@@ -493,7 +466,7 @@ def execute_tiered_fetch_page(
 ) -> BrainFetchedPage:
     """Extrahiert Seiteninhalt über die priorisierte Extractor-Sequenz (Standard: 0% Kosten)."""
     check_cancelled(cancel_check)
-    seq = repo.get_sequence(BrainTier.DEEP)
+    seq = repo.get_sequence(BrainTier.PAID if allow_paid else BrainTier.FREE)
     usage_state = repo.load_usage_quotas()
     candidates = _ordered_tools(
         repo, seq, is_extractor_capable, is_search=False, allow_paid=allow_paid, usage_state=usage_state
@@ -683,7 +656,6 @@ def _filter_slot_candidates(
     by_id: dict[str, AIModelSpec],
     seq_ids: list[str],
     *,
-    tier: BrainTier,
     for_paid: bool,
     paid_allowed: bool,
     secrets: BrainSecrets,
@@ -691,7 +663,7 @@ def _filter_slot_candidates(
     require_structured: bool,
 ) -> list[AIModelSpec]:
     def _eligible(m: AIModelSpec) -> bool:
-        if tier != BrainTier.DEEP and m.is_deep_agent:
+        if m.is_deep_agent:
             return False
         if require_structured and not m.supports_structured_output:
             return False
@@ -724,6 +696,8 @@ def _build_merge_candidates(
     usage_state: dict[str, Any] | None,
     require_structured: bool,
 ) -> list[tuple[AIModelSpec, bool]]:
+    if tier == BrainTier.FREE:
+        return []
     merge_ids = list(
         seq.merge_model_sequence
         or ([*seq.slot2_model_sequence, *seq.slot1_model_sequence] if paid_allowed else seq.model_sequence)
@@ -753,16 +727,12 @@ def _build_merge_candidates(
         if can_paid:
             paid_cands.append((m, True))
 
-    if tier == BrainTier.FAST:
-        return [*free_cands, *paid_cands]
-    if tier == BrainTier.STANDARD:
-        combined: list[tuple[AIModelSpec, bool]] = []
-        if free_cands:
-            combined.append(free_cands[0])
-        combined.extend(paid_cands)
-        combined.extend(free_cands[1:])
-        return combined
-    return [*paid_cands, *free_cands] if paid_allowed else free_cands
+    combined: list[tuple[AIModelSpec, bool]] = []
+    if free_cands:
+        combined.append(free_cands[0])
+    combined.extend(paid_cands)
+    combined.extend(free_cands[1:])
+    return combined
 
 
 def resolve_tier_slot_plans(
@@ -774,21 +744,24 @@ def resolve_tier_slot_plans(
     require_structured: bool = False,
     usage_state: dict[str, Any] | None = None,
 ) -> tuple[list[AIModelSpec], bool, list[AIModelSpec], bool, list[tuple[AIModelSpec, bool]]]:
-    """Löst `(slot1_models, slot1_paid, slot2_models, slot2_paid, merge_candidates)` für den Modus auf."""
+    """Löst `(slot1_models, slot1_paid, slot2_models, slot2_paid, merge_candidates)` für Free/Paid auf."""
     enabled = repo.list_models(enabled_only=True)
     by_id = {m.id: m for m in enabled}
     seq = repo.get_sequence(tier)
 
-    free_pool = _filter_slot_candidates(
+    slot1_ids = seq.slot1_model_sequence or seq.model_sequence
+    slot1 = _filter_slot_candidates(
         by_id,
-        seq.model_sequence,
-        tier=tier,
+        slot1_ids,
         for_paid=False,
-        paid_allowed=paid_allowed,
+        paid_allowed=False,
         secrets=secrets,
         usage_state=usage_state,
         require_structured=require_structured,
     )
+    if tier == BrainTier.FREE:
+        return slot1, False, [], False, []
+
     merge_cands = _build_merge_candidates(
         by_id,
         seq,
@@ -798,82 +771,24 @@ def resolve_tier_slot_plans(
         usage_state=usage_state,
         require_structured=require_structured,
     )
-
-    if tier in {BrainTier.FAST, BrainTier.STANDARD}:
-        slot1_ids = seq.slot1_model_sequence or seq.model_sequence
-        slot1 = _filter_slot_candidates(
-            by_id,
-            slot1_ids,
-            tier=tier,
-            for_paid=False,
-            paid_allowed=paid_allowed,
-            secrets=secrets,
-            usage_state=usage_state,
-            require_structured=require_structured,
-        )
-        slot2: list[AIModelSpec] = []
-        slot2_paid = False
-        if paid_allowed:
-            slot2_ids = seq.slot2_model_sequence or seq.paid_model_sequence
-            slot2_raw = _filter_slot_candidates(
-                by_id,
-                slot2_ids,
-                tier=tier,
-                for_paid=True,
-                paid_allowed=True,
-                secrets=secrets,
-                usage_state=usage_state,
-                require_structured=require_structured,
-            )
-            slot2 = _demote_duplicate_model(slot2_raw, slot1[0] if slot1 else None)
-            slot2_paid = bool(slot2)
-        if not slot1 and slot2:
-            return slot2, True, [], False, merge_cands
-        return slot1, False, slot2, slot2_paid, merge_cands
-
+    slot2: list[AIModelSpec] = []
+    slot2_paid = False
     if paid_allowed:
-        s1_ids = seq.slot1_model_sequence or seq.paid_model_sequence
-        s2_ids = seq.slot2_model_sequence or seq.paid_model_sequence
-        slot1_paid_list = _filter_slot_candidates(
+        slot2_ids = seq.slot2_model_sequence or seq.paid_model_sequence
+        slot2_raw = _filter_slot_candidates(
             by_id,
-            s1_ids,
-            tier=tier,
+            slot2_ids,
             for_paid=True,
             paid_allowed=True,
             secrets=secrets,
             usage_state=usage_state,
             require_structured=require_structured,
         )
-        slot2_paid_raw = _filter_slot_candidates(
-            by_id,
-            s2_ids,
-            tier=tier,
-            for_paid=True,
-            paid_allowed=True,
-            secrets=secrets,
-            usage_state=usage_state,
-            require_structured=require_structured,
-        )
-        if slot1_paid_list:
-            slot2_paid_list = _demote_duplicate_model(slot2_paid_raw, slot1_paid_list[0])
-            if not slot2_paid_list or (
-                len(slot2_paid_list) == 1
-                and slot2_paid_list[0].id == slot1_paid_list[0].id
-                and free_pool
-            ):
-                alt_free = _demote_duplicate_model(free_pool, slot1_paid_list[0])
-                if alt_free and alt_free[0].id != slot1_paid_list[0].id:
-                    return slot1_paid_list, True, alt_free, False, merge_cands
-            if len(slot2_paid_list) == 1 and slot2_paid_list[0].id == slot1_paid_list[0].id:
-                slot2_paid_list = []
-            return slot1_paid_list, True, slot2_paid_list, True, merge_cands
-
-    # Deep Free-Fallback: 2 verschiedene Top-Free-Modelle parallel mergen ($0 Ensemble)
-    if len(free_pool) >= 2:
-        slot2_free = _demote_duplicate_model(list(free_pool), free_pool[0])
-        if slot2_free and slot2_free[0].id != free_pool[0].id:
-            return free_pool, False, slot2_free, False, merge_cands
-    return free_pool, False, [], False, merge_cands
+        slot2 = _demote_duplicate_model(slot2_raw, slot1[0] if slot1 else None)
+        slot2_paid = bool(slot2)
+    if not slot1 and slot2:
+        return slot2, True, [], False, merge_cands
+    return slot1, False, slot2, slot2_paid, merge_cands
 
 
 def _execute_text_slot_chain(
@@ -896,7 +811,7 @@ def _execute_text_slot_chain(
     cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
     for model in candidates:
         check_cancelled(cancel_check)
-        if model.is_deep_agent and tier != BrainTier.DEEP:
+        if model.is_deep_agent:
             continue
         gen_cfg = (
             build_probe_generation_config(model)
@@ -1043,7 +958,7 @@ def execute_tiered_text(
     runner: UnifiedLLMRunner,
     prompt: str,
     *,
-    tier: BrainTier = BrainTier.FAST,
+    tier: BrainTier = BrainTier.FREE,
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
@@ -1053,7 +968,7 @@ def execute_tiered_text(
 ) -> BrainGenerationResult:
     check_cancelled(cancel_check)
     t0 = time.monotonic()
-    eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
+    eff_paid = bool((allow_paid if paid_allowed is None else paid_allowed) and tier == BrainTier.PAID)
     usage_state = repo.load_usage_quotas()
     slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
         repo, secrets, tier, paid_allowed=eff_paid, require_structured=False, usage_state=usage_state
@@ -1136,7 +1051,7 @@ def execute_tiered_structured_with_details(
     prompt: str,
     schema_cls: type[ModelT],
     *,
-    tier: BrainTier = BrainTier.FAST,
+    tier: BrainTier = BrainTier.FREE,
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
@@ -1145,7 +1060,7 @@ def execute_tiered_structured_with_details(
 ) -> BrainStructuredResult[ModelT]:
     check_cancelled(cancel_check)
     t0 = time.monotonic()
-    eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
+    eff_paid = bool((allow_paid if paid_allowed is None else paid_allowed) and tier == BrainTier.PAID)
     usage_state = repo.load_usage_quotas()
     slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
         repo, secrets, tier, paid_allowed=eff_paid, require_structured=True, usage_state=usage_state
@@ -1227,7 +1142,7 @@ def execute_tiered_structured(
     prompt: str,
     schema_cls: type[ModelT],
     *,
-    tier: BrainTier = BrainTier.FAST,
+    tier: BrainTier = BrainTier.FREE,
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
@@ -1248,143 +1163,6 @@ def execute_tiered_structured(
     return res.parsed, res.model_used
 
 
-def _run_paid_followup_research(
-    repo: BrainRepository,
-    secrets: BrainSecrets,
-    runner: UnifiedLLMRunner,
-    query: str,
-    initial_citations: list[BrainCitation],
-    *,
-    language: str,
-    use_maps: bool | None,
-    latitude: float | None,
-    longitude: float | None,
-    on_action: Callable[[str], None] | None = None,
-    cancel_check: Callable[[], None] | None = None,
-) -> tuple[list[BrainCitation], list[str]]:
-    """Plant und führt im Deep-Modus gezielte Follow-up-Suchen für fehlende Fakten/Zahlen aus."""
-    check_cancelled(cancel_check)
-    usage_state = repo.load_usage_quotas()
-    planner_candidates = [
-        m
-        for m in _ordered_models(repo, BrainTier.FAST, allow_paid=True, usage_state=usage_state)
-        if m.supports_structured_output and secrets.has_paid_only_key(m)
-    ]
-    planner = planner_candidates[0] if planner_candidates else None
-    if planner is None:
-        return [], []
-
-    brief = "\n".join(f"- {c.title}: {c.snippet[:140]}" for c in initial_citations[:6])
-    plan_prompt = (
-        f"Hauptfrage: {query}\n\nBisherige Treffer:\n{brief}\n\n"
-        "Nenne maximal 2 kurze, präzise Folge-Suchanfragen für noch fehlende Zahlen, Daten, "
-        "Gegenargumente oder Primärquellen. Falls alles bereits vollständig abgedeckt ist, gib eine leere Liste zurück."
-    )
-    cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
-    try:
-        plan = runner.run_structured(
-            planner,
-            plan_prompt,
-            _FollowupPlan,
-            system_instruction="Liefere 0–2 prägnante Web-Suchanfragen als JSON.",
-            timeout_seconds=12.0,
-            allow_paid=True,
-            strict_paid_key=True,
-            generation_config=build_inference_generation_config(planner, BrainTier.FAST, allow_paid=True, structured=True),
-            **cancel_kw,
-        )
-    except Exception as exc:  # noqa: BLE001
-        reraise_if_cancelled(exc, cancel_check)
-        return [], []
-
-    check_cancelled(cancel_check)
-    follow_queries = [" ".join(q.split())[:140] for q in plan.queries if q.strip() and q.strip().lower() != query.strip().lower()][:2]
-    if not follow_queries:
-        return [], []
-
-    if on_action:
-        on_action(f"🔬 Deep Follow-up-Recherche ({len(follow_queries)} Detail-Queries)...")
-
-    def _run_q(fq: str) -> tuple[BrainSearchResult, UsageSnapshot, BaseException | None]:
-        reset_usage_accumulator()
-        try:
-            check_cancelled(cancel_check)
-            res = execute_tiered_search(
-                repo,
-                secrets,
-                fq,
-                BrainTier.FAST,
-                language=language,
-                max_results=5,
-                runner=runner,
-                allow_paid=False,
-                use_maps=use_maps,
-                latitude=latitude,
-                longitude=longitude,
-                cancel_check=cancel_check,
-            )
-            return res, pop_usage_snapshot(), None
-        except BaseException as exc:  # noqa: BLE001
-            snap = pop_usage_snapshot()
-            if is_cancel_exception(exc) or not isinstance(exc, Exception):
-                return BrainSearchResult(query=fq, tier=BrainTier.FAST), snap, exc
-            return BrainSearchResult(query=fq, tier=BrainTier.FAST), snap, None
-
-    pool = ThreadPoolExecutor(max_workers=len(follow_queries))
-    cancelled = False
-    follow_results: list[tuple[BrainSearchResult, UsageSnapshot]] = []
-    try:
-        futs = [pool.submit(_run_q, fq) for fq in follow_queries]
-        for fut in as_completed(futs):
-            res, worker_usage, cancel_exc = fut.result()
-            if cancel_exc is not None:
-                if (
-                    worker_usage.input_tokens
-                    or worker_usage.output_tokens
-                    or worker_usage.cost_usd > 0.0
-                    or worker_usage.events
-                ):
-                    merge_usage_snapshot(worker_usage)
-                cancelled = True
-                for other in futs:
-                    if other is not fut:
-                        other.cancel()
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise cancel_exc
-            follow_results.append((res, worker_usage))
-            try:
-                check_cancelled(cancel_check)
-            except BaseException:
-                cancelled = True
-                for other in futs:
-                    other.cancel()
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
-    finally:
-        if not cancelled:
-            pool.shutdown(wait=True)
-
-    extra_cites: list[BrainCitation] = []
-    extra_tools: list[str] = []
-    seen_urls = {c.url for c in initial_citations}
-    for res, worker_usage in follow_results:
-        if (
-            worker_usage.input_tokens
-            or worker_usage.output_tokens
-            or worker_usage.cost_usd > 0.0
-            or worker_usage.events
-        ):
-            merge_usage_snapshot(worker_usage)
-        for tid in res.tools_executed:
-            if tid not in extra_tools:
-                extra_tools.append(tid)
-        for cite in res.citations:
-            if cite.url not in seen_urls:
-                seen_urls.add(cite.url)
-                extra_cites.append(cite)
-    return extra_cites, extra_tools
-
-
 def _should_attach_synthesis_grounding(
     repo: BrainRepository,
     model: AIModelSpec,
@@ -1394,8 +1172,8 @@ def _should_attach_synthesis_grounding(
     citations: list[BrainCitation],
     usage_state: dict[str, Any] | None = None,
 ) -> bool:
-    """Aktiviert natives Gemini Google-Search-Grounding kostenbewusst (bei freiem Kontingent $0; darüber nur bei Bedarf)."""
-    if not allow_paid or tier == BrainTier.FAST:
+    """Aktiviert natives Gemini Google-Search-Grounding im Paid-Modus kostenbewusst bei freiem Kontingent."""
+    if not allow_paid or tier != BrainTier.PAID:
         return False
     if model.provider != ModelProvider.GOOGLE_GEMINI or not model.supports_google_search or model.is_deep_agent:
         return False
@@ -1404,8 +1182,7 @@ def _should_attach_synthesis_grounding(
         return False
     has_google_hits = any(c.source_tool == "gemini_google_search" for c in citations)
     if gs_tool is not None and not evaluate_tool_quota(gs_tool, usage_state).is_free_available:
-        # Über 5.000/Monat kostet Google-Search-Grounding $35/1k -> nur bei Deep mit Quellenmangel auslösen!
-        return tier == BrainTier.DEEP and len(citations) < 2
+        return False
     return (not has_google_hits) or len(citations) < 3
 
 
@@ -1415,7 +1192,7 @@ def execute_tiered_ask(
     runner: UnifiedLLMRunner,
     query: str,
     *,
-    tier: BrainTier = BrainTier.STANDARD,
+    tier: BrainTier = BrainTier.FREE,
     language: str = "de",
     system_instruction: str = "",
     allow_paid: bool = False,
@@ -1427,16 +1204,12 @@ def execute_tiered_ask(
     on_action: Callable[[str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> BrainGenerationResult:
-    """Vollständige Brain-Anfrage: 1x Suche & Scraping -> parallele Dual-Synthese -> Smart-Merge."""
+    """Vollständige Brain-Anfrage: Suche & Scraping -> Free-Sequencing oder Paid Dual-Synthese + Merge."""
     check_cancelled(cancel_check)
     t0 = time.monotonic()
-    eff_paid = bool(allow_paid if paid_allowed is None else paid_allowed)
+    eff_paid = bool((allow_paid if paid_allowed is None else paid_allowed) and tier == BrainTier.PAID)
     seq = repo.get_sequence(tier)
-    max_hits = (
-        3
-        if probe_mode
-        else ((16 if eff_paid else 12) if tier == BrainTier.DEEP else ((10 if eff_paid else 8) if tier == BrainTier.STANDARD else 5))
-    )
+    max_hits = 3 if probe_mode else (10 if eff_paid else 8)
     search_res = execute_tiered_search(
         repo,
         secrets,
@@ -1457,33 +1230,9 @@ def execute_tiered_ask(
     tools_executed = list(search_res.tools_executed)
 
     check_cancelled(cancel_check)
-    if not probe_mode and eff_paid and tier == BrainTier.DEEP and seq.max_followup_rounds >= 1 and combined_citations:
-        extra_cites, extra_tools = _run_paid_followup_research(
-            repo,
-            secrets,
-            runner,
-            query,
-            combined_citations,
-            language=language,
-            use_maps=use_maps,
-            latitude=latitude,
-            longitude=longitude,
-            on_action=on_action,
-            cancel_check=cancel_check,
-        )
-        combined_citations.extend(extra_cites)
-        for tid in extra_tools:
-            if tid not in tools_executed:
-                tools_executed.append(tid)
-
-    check_cancelled(cancel_check)
     pages: list[BrainFetchedPage] = []
     if seq.enable_page_scraping and seq.max_pages_to_scrape > 0 and combined_citations:
-        target_pages = (
-            1
-            if probe_mode
-            else (seq.max_pages_to_scrape + (1 if eff_paid and tier in {BrainTier.STANDARD, BrainTier.DEEP} else 0))
-        )
+        target_pages = 1 if probe_mode else (seq.max_pages_to_scrape + (1 if eff_paid else 0))
         urls_to_fetch = [c.url for c in combined_citations[: min(8, target_pages)]]
         pages = _fetch_pages_parallel(
             repo, secrets, urls_to_fetch, allow_paid=False, on_action=on_action, cancel_check=cancel_check
@@ -1491,8 +1240,8 @@ def execute_tiered_ask(
 
     check_cancelled(cancel_check)
 
-    max_cite_lines = 3 if probe_mode else (16 if (eff_paid and tier == BrainTier.DEEP) else 12)
-    page_char_budget = 600 if probe_mode else (4500 if (eff_paid and tier == BrainTier.DEEP) else (3200 if eff_paid else 2200))
+    max_cite_lines = 3 if probe_mode else 12
+    page_char_budget = 600 if probe_mode else (3200 if eff_paid else 2200)
     sources_block = "\n".join(
         f"{i}. [{c.title}]({c.url}) ({c.source_tool}): {c.snippet}"
         for i, c in enumerate(combined_citations[:max_cite_lines], start=1)

@@ -58,7 +58,7 @@ def _check_variant_integrity(brain: AIWebsearchBrain, *, include_paid: bool) -> 
     seqs = brain.list_sequences()
     issues: list[str] = []
 
-    for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
+    for tier in (BrainTier.FREE, BrainTier.PAID):
         seq = seqs.get(tier)
         if seq is None:
             issues.append(f"Sequenz {tier.value} fehlt")
@@ -69,8 +69,12 @@ def _check_variant_integrity(brain: AIWebsearchBrain, *, include_paid: bool) -> 
                 issues.append(f"Free-{tier.value}: Modell '{mid}' fehlt/deaktiviert")
             elif not spec.is_free:
                 issues.append(f"Free-{tier.value}: Paid-Only '{mid}' in Free-Sequenz")
-            elif spec.is_deep_agent and tier != BrainTier.DEEP:
-                issues.append(f"Free-{tier.value}: Deep-Agent '{mid}' fehlplatziert")
+            elif spec.is_deep_agent:
+                issues.append(f"Free-{tier.value}: Deep-Agent '{mid}' unzulässig")
+        if tier == BrainTier.FREE and (
+            seq.slot1_uses_paid or seq.slot2_uses_paid or seq.slot2_model_sequence or seq.paid_model_sequence
+        ):
+            issues.append("Free-Sequenz darf keine Paid-Slots enthalten")
         for slot_lbl, slot_ids in (
             ("Slot 1", seq.slot1_model_sequence),
             ("Slot 2", seq.slot2_model_sequence),
@@ -80,8 +84,10 @@ def _check_variant_integrity(brain: AIWebsearchBrain, *, include_paid: bool) -> 
                 spec = models_by_id.get(mid)
                 if spec is None or not spec.enabled:
                     issues.append(f"{slot_lbl}-{tier.value}: Modell '{mid}' fehlt/deaktiviert")
-                elif spec.is_deep_agent and (tier != BrainTier.DEEP or slot_lbl == "Merge"):
-                    issues.append(f"{slot_lbl}-{tier.value}: Deep-Agent '{mid}' fehlplatziert")
+                elif spec.is_deep_agent:
+                    issues.append(f"{slot_lbl}-{tier.value}: Deep-Agent '{mid}' unzulässig")
+                elif tier == BrainTier.FREE and not spec.is_free:
+                    issues.append(f"{slot_lbl}-free: Paid-Only '{mid}' unzulässig")
         for tid in (*seq.search_tool_sequence, *seq.extractor_tool_sequence):
             tool = tools_by_id.get(tid)
             if tool is None or not tool.enabled:
@@ -93,29 +99,29 @@ def _check_variant_integrity(brain: AIWebsearchBrain, *, include_paid: bool) -> 
     brain._resolve_call_policy("auto", None, for_search=True)  # noqa: SLF001
 
     lat = int((time.monotonic() - t0) * 1000)
-    scope_txt = "Hybrid Free+Paid" if include_paid else "Free"
+    scope_txt = "Free & Paid" if include_paid else "Free"
     return BasicCheckItem(
         check_id="variant_integrity",
         label=f"Sequenzen & App-Policies ({scope_txt})",
         scope="core",
         passed=not issues,
         latency_ms=lat,
-        details="Alle 3 Modi & Dual-Slot-Ketten konsistent." if not issues else "; ".join(issues[:3]),
+        details="Alle 2 Modi (Free & Paid) & Ketten konsistent." if not issues else "; ".join(issues[:3]),
     )
 
 
 def _check_search(brain: AIWebsearchBrain, *, test_query: str) -> BasicCheckItem:
     t0 = time.monotonic()
     try:
-        res = brain.search(test_query, tier=BrainTier.FAST, max_results=3, use_maps=False)
+        res = brain.search(test_query, tier=BrainTier.FREE, max_results=3, use_maps=False)
         lat = res.latency_ms or int((time.monotonic() - t0) * 1000)
         ok = bool(res.tools_executed) and len(res.citations) > 0
         detail = f"{len(res.citations)} Treffer ({', '.join(res.tools_executed[:2])})" if ok else "Keine Suchtreffer erhalten."
         return BasicCheckItem(
             check_id="search",
-            label="Search (Fast)",
+            label="Search (Free)",
             scope="free",
-            tier="fast",
+            tier="free",
             passed=ok,
             latency_ms=lat,
             tools_used=list(res.tools_executed[:4]),
@@ -125,9 +131,9 @@ def _check_search(brain: AIWebsearchBrain, *, test_query: str) -> BasicCheckItem
     except Exception as exc:  # noqa: BLE001
         return BasicCheckItem(
             check_id="search",
-            label="Search (Fast)",
+            label="Search (Free)",
             scope="free",
-            tier="fast",
+            tier="free",
             passed=False,
             latency_ms=int((time.monotonic() - t0) * 1000),
             details=str(exc)[:180],
@@ -167,13 +173,12 @@ def _check_generate_text(
     brain: AIWebsearchBrain,
     *,
     tier: BrainTier,
-    include_paid: bool,
     has_any_key: bool,
 ) -> BasicCheckItem:
-    scope = "hybrid" if include_paid else "free"
-    tag = "Hybrid" if include_paid else "Free"
-    lbl = f"Generate Text ({tier.value.capitalize()} · {tag})"
-    cid = f"{scope}_generate_text_{tier.value}"
+    is_paid_tier = tier == BrainTier.PAID
+    scope = "paid" if is_paid_tier else "free"
+    lbl = f"Generate Text ({tier.value.capitalize()})"
+    cid = f"{scope}_generate_text"
     if not has_any_key:
         return BasicCheckItem(
             check_id=cid,
@@ -186,10 +191,10 @@ def _check_generate_text(
         )
     t0 = time.monotonic()
     try:
-        res = brain.generate_text(_BASIC_TEXT_PROMPT, tier=tier, free_only=not include_paid, probe_mode=True)
+        res = brain.generate_text(_BASIC_TEXT_PROMPT, tier=tier, free_only=not is_paid_tier, probe_mode=True)
         lat = res.latency_ms or int((time.monotonic() - t0) * 1000)
-        cost = res.estimated_cost_usd if include_paid else 0.0
-        ok = bool(res.text.strip()) and bool(res.model_used) and (include_paid or res.estimated_cost_usd == 0.0)
+        cost = res.estimated_cost_usd if is_paid_tier else 0.0
+        ok = bool(res.text.strip()) and bool(res.model_used) and (is_paid_tier or res.estimated_cost_usd == 0.0)
         return BasicCheckItem(
             check_id=cid,
             label=lbl,
@@ -216,13 +221,12 @@ def _check_generate_text(
 def _check_generate_structured(
     brain: AIWebsearchBrain,
     *,
-    include_paid: bool,
+    tier: BrainTier,
     has_any_key: bool,
 ) -> BasicCheckItem:
-    scope = "hybrid" if include_paid else "free"
-    tag = "Hybrid" if include_paid else "Free"
-    tier = BrainTier.STANDARD if include_paid else BrainTier.FAST
-    lbl = f"Structured JSON ({tier.value.capitalize()} · {tag})"
+    is_paid_tier = tier == BrainTier.PAID
+    scope = "paid" if is_paid_tier else "free"
+    lbl = f"Structured JSON ({tier.value.capitalize()})"
     if not has_any_key:
         return BasicCheckItem(
             check_id=f"{scope}_generate_structured",
@@ -239,12 +243,17 @@ def _check_generate_structured(
             _BASIC_STRUCT_PROMPT,
             _BasicProbeSchema,
             tier=tier,
-            free_only=not include_paid,
+            free_only=not is_paid_tier,
             probe_mode=True,
         )
         lat = res.latency_ms or int((time.monotonic() - t0) * 1000)
-        ok = isinstance(res.parsed, _BasicProbeSchema) and bool(res.parsed.status.strip()) and bool(res.model_used)
-        est_cost = res.estimated_cost_usd if include_paid else 0.0
+        ok = (
+            isinstance(res.parsed, _BasicProbeSchema)
+            and bool(res.parsed.status.strip())
+            and bool(res.model_used)
+            and (is_paid_tier or res.estimated_cost_usd == 0.0)
+        )
+        est_cost = res.estimated_cost_usd if is_paid_tier else 0.0
         return BasicCheckItem(
             check_id=f"{scope}_generate_structured",
             label=lbl,
@@ -271,25 +280,29 @@ def _check_generate_structured(
 def _check_ask(
     brain: AIWebsearchBrain,
     *,
-    include_paid: bool,
+    tier: BrainTier,
     has_any_key: bool,
     test_query: str,
 ) -> BasicCheckItem:
-    scope = "hybrid" if include_paid else "free"
-    tag = "Hybrid" if include_paid else "Free"
-    lbl = f"Ask E2E (Standard · {tag})"
+    is_paid_tier = tier == BrainTier.PAID
+    scope = "paid" if is_paid_tier else "free"
+    lbl = f"Ask E2E ({tier.value.capitalize()})"
     t0 = time.monotonic()
     try:
         res = brain.ask(
             f"Nenne in max. 10 Wörtern das Hauptthema zu: {test_query}",
-            tier=BrainTier.STANDARD,
-            free_only=not include_paid,
+            tier=tier,
+            free_only=not is_paid_tier,
             use_maps=False,
             probe_mode=True,
         )
         lat = res.latency_ms or int((time.monotonic() - t0) * 1000)
-        cost = res.estimated_cost_usd if include_paid else 0.0
-        ok = bool(res.text.strip()) and (not has_any_key or not res.used_heuristic_fallback) and (include_paid or res.estimated_cost_usd == 0.0)
+        cost = res.estimated_cost_usd if is_paid_tier else 0.0
+        ok = (
+            bool(res.text.strip())
+            and (not has_any_key or not res.used_heuristic_fallback)
+            and (is_paid_tier or res.estimated_cost_usd == 0.0)
+        )
         detail = (
             f"OK via {res.model_used} ({len(res.citations)} Quellen)"
             if ok
@@ -299,7 +312,7 @@ def _check_ask(
             check_id=f"{scope}_ask",
             label=lbl,
             scope=scope,
-            tier="standard",
+            tier=tier.value,
             passed=ok,
             latency_ms=lat,
             model_used=res.model_used,
@@ -312,7 +325,7 @@ def _check_ask(
             check_id=f"{scope}_ask",
             label=lbl,
             scope=scope,
-            tier="standard",
+            tier=tier.value,
             passed=False,
             latency_ms=int((time.monotonic() - t0) * 1000),
             details=str(exc)[:180],
@@ -327,24 +340,28 @@ def run_basic_function_check(
     test_url: str = DEFAULT_TEST_URL,
     on_progress: ProgressCallback | None = None,
 ) -> BasicCheckReport:
-    """Prüft alle Kernfunktionen (`search`, `fetch_page`, `generate_text`, `generate_structured`, `ask`)."""
+    """Prüft alle Kernfunktionen (`search`, `fetch_page`, `generate_text`, `generate_structured`, `ask`) für Free & optional Paid."""
     models = brain.list_models()
     free_key_ok = _has_free_llm_key(models, brain._secrets)  # noqa: SLF001
     paid_key_ok = _has_paid_llm_key(models, brain._secrets)  # noqa: SLF001
     eff_paid = bool(include_paid and paid_key_ok)
-    any_key_ok = free_key_ok or (eff_paid and paid_key_ok)
+    paid_any_key = free_key_ok or paid_key_ok
 
     plan: list[tuple[str, Callable[[], BasicCheckItem]]] = [
         ("Prüfe Sequenz- & App-Varianten-Integrität...", lambda: _check_variant_integrity(brain, include_paid=eff_paid)),
-        ("Basic Check: Search (Fast)...", lambda: _check_search(brain, test_query=test_query)),
+        ("Basic Check: Search (Free)...", lambda: _check_search(brain, test_query=test_query)),
         ("Basic Check: Fetch Page...", lambda: _check_fetch_page(brain, test_url=test_url)),
-        ("Basic Check: Generate Text (Fast)...", lambda: _check_generate_text(brain, tier=BrainTier.FAST, include_paid=eff_paid, has_any_key=any_key_ok)),
-        ("Basic Check: Structured JSON...", lambda: _check_generate_structured(brain, include_paid=eff_paid, has_any_key=any_key_ok)),
-        ("Basic Check: Ask E2E (Standard)...", lambda: _check_ask(brain, include_paid=eff_paid, has_any_key=any_key_ok, test_query=test_query)),
+        ("Basic Check: Generate Text (Free)...", lambda: _check_generate_text(brain, tier=BrainTier.FREE, has_any_key=free_key_ok)),
+        ("Basic Check: Structured JSON (Free)...", lambda: _check_generate_structured(brain, tier=BrainTier.FREE, has_any_key=free_key_ok)),
+        ("Basic Check: Ask E2E (Free)...", lambda: _check_ask(brain, tier=BrainTier.FREE, has_any_key=free_key_ok, test_query=test_query)),
     ]
     if eff_paid and paid_key_ok:
-        plan.append(
-            ("Basic Check: Deep Hybrid Dual-Merge...", lambda: _check_generate_text(brain, tier=BrainTier.DEEP, include_paid=True, has_any_key=True))
+        plan.extend(
+            [
+                ("Basic Check: Generate Text (Paid)...", lambda: _check_generate_text(brain, tier=BrainTier.PAID, has_any_key=paid_any_key)),
+                ("Basic Check: Structured JSON (Paid)...", lambda: _check_generate_structured(brain, tier=BrainTier.PAID, has_any_key=paid_any_key)),
+                ("Basic Check: Ask E2E (Paid)...", lambda: _check_ask(brain, tier=BrainTier.PAID, has_any_key=paid_any_key, test_query=test_query)),
+            ]
         )
 
     items: list[BasicCheckItem] = []

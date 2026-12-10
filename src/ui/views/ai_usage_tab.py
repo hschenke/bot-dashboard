@@ -99,7 +99,7 @@ def _render_status_and_kpis(summary: PaidUsageSummary) -> None:
     if not summary.paid_keys_configured:
         st.info(
             "⚪ **No Paid Keys** — Hinterlege einen `*_PAID_API_KEY` unter **🔐 Vault**, "
-            "um Paid in Fast/Standard/Deep zu aktivieren."
+            "um den Paid-Modus zu aktivieren."
         )
     elif not pol.paid_enabled:
         st.warning("⏸️ **Paused** — Paid-Modelle sind aktuell pausiert (alle Modi laufen kostenfrei auf Free).")
@@ -162,7 +162,7 @@ def _render_budget_controls(
                     value=bool(policy.paid_enabled),
                     key="ai_usage_paid_enabled",
                     disabled=not is_admin,
-                    help="Bei Deaktivierung fallen Fast, Standard & Deep nahtlos auf Free ($0) zurück.",
+                    help="Bei Deaktivierung fällt der Paid-Modus nahtlos auf Free ($0) zurück.",
                 )
             with c_mail:
                 email_enabled = st.checkbox(

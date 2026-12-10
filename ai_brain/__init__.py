@@ -17,6 +17,7 @@ from ai_brain.enums import (
     ModelProvider,
     ProbeStatus,
     ToolCategory,
+    normalize_brain_tier,
 )
 from ai_brain.exceptions import (
     BrainAuthError,
@@ -63,14 +64,10 @@ from ai_brain.models import (
     derive_tier_key_envs,
 )
 from ai_brain.pricing import (
-    DEEP_CHEAP_PAID_MIN_CAPABILITY,
     DEFAULT_MAX_COST_PER_QUERY_USD,
     TYPICAL_QUERY_INPUT_TOKENS,
     TYPICAL_QUERY_OUTPUT_TOKENS,
     compute_cost_score,
-    compute_deep_best_paid_score,
-    compute_deep_cheap_paid_score,
-    compute_fast_paid_score,
     compute_latency_adjustment,
     compute_model_power_score,
     compute_paid_power_score,
@@ -111,7 +108,7 @@ from ai_brain.thinking import (
 from ai_brain.unblock import UnblockSummary
 from ai_brain.video import VIDEO_QUOTA_COOLDOWN_SECONDS, preview_video_sequences
 
-__version__ = "0.43.0"
+__version__ = "0.44.0"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured
@@ -147,7 +144,6 @@ __all__ = [
     "BrainValidationError",
     "BrainVideoResult",
     "CONNECTION_KEY_ENV",
-    "DEEP_CHEAP_PAID_MIN_CAPABILITY",
     "DEFAULT_MAX_COST_PER_QUERY_USD",
     "DiscoverySummary",
     "FLEET_CLIENT_ID",
@@ -177,9 +173,6 @@ __all__ = [
     "build_inference_generation_config",
     "build_probe_generation_config",
     "compute_cost_score",
-    "compute_deep_best_paid_score",
-    "compute_deep_cheap_paid_score",
-    "compute_fast_paid_score",
     "compute_latency_adjustment",
     "compute_model_power_score",
     "compute_paid_power_score",
@@ -213,6 +206,7 @@ __all__ = [
     "is_preview_or_experimental_model",
     "is_quota_limited_tool",
     "list_supported_generation_kinds",
+    "normalize_brain_tier",
     "preview_media_sequences",
     "preview_video_sequences",
     "register_media_generator",

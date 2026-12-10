@@ -181,7 +181,7 @@ def test_dynamic_crud_custom_tools_and_models(monkeypatch: pytest.MonkeyPatch) -
         name="Groq Llama 3.3 70B",
         provider=ModelProvider.OPENAI_COMPATIBLE,
         model_id="llama-3.3-70b-versatile",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         api_key_env="GROQ_API_KEY",
         base_url="https://api.groq.com/openai/v1",
     )
@@ -328,30 +328,29 @@ def test_benchmark_optimizes_fast_standard_deep_and_demotes_quota_429(monkeypatc
     assert bb_tool is not None and bb_tool.last_status == ProbeStatus.AUTH_MISSING
     assert ddg_tool is not None and ddg_tool.last_status == ProbeStatus.BLOCKED
 
-    fast_seq = brain.get_sequence(BrainTier.FAST)
-    std_seq = brain.get_sequence(BrainTier.STANDARD)
-    deep_seq = brain.get_sequence(BrainTier.DEEP)
+    free_seq = brain.get_sequence(BrainTier.FREE)
+    paid_seq = brain.get_sequence(BrainTier.PAID)
 
-    assert fast_seq.single_pass is True
-    assert fast_seq.enable_page_scraping is False
-    assert fast_seq.max_search_tools == 2
-    assert "duckduckgo_html" not in fast_seq.search_tool_sequence
+    assert free_seq.enable_page_scraping is True
+    assert free_seq.max_search_tools == 4
+    assert free_seq.slot1_uses_paid is False
+    assert free_seq.slot2_uses_paid is False
+    assert free_seq.slot2_model_sequence == []
+    assert "duckduckgo_html" not in free_seq.search_tool_sequence
 
-    assert std_seq.enable_page_scraping is True
-    assert std_seq.max_search_tools == 4
-
-    assert deep_seq.max_pages_to_scrape == 5
-    assert deep_seq.use_deep_agent is False
-    assert deep_seq.paid_use_deep_agent is False
-    assert len(deep_seq.search_tool_sequence) >= 5
+    assert paid_seq.enable_page_scraping is True
+    assert paid_seq.max_search_tools == 4
+    assert paid_seq.use_deep_agent is False
+    assert paid_seq.paid_use_deep_agent is False
+    assert len(paid_seq.search_tool_sequence) >= 4
 
     # Manual Override wird respektiert, bis force_overwrite_sequences=True
-    locked = fast_seq.model_copy(update={"search_tool_sequence": ["wikipedia_api"], "manual_override": True})
+    locked = free_seq.model_copy(update={"search_tool_sequence": ["wikipedia_api"], "manual_override": True})
     brain.update_sequence(locked)
     brain.run_benchmark()
-    assert brain.get_sequence(BrainTier.FAST).search_tool_sequence == ["wikipedia_api"]
+    assert brain.get_sequence(BrainTier.FREE).search_tool_sequence == ["wikipedia_api"]
     brain.run_benchmark(force_overwrite_sequences=True)
-    assert len(brain.get_sequence(BrainTier.FAST).search_tool_sequence) > 1
+    assert len(brain.get_sequence(BrainTier.FREE).search_tool_sequence) > 1
     brain.close()
 
 
@@ -376,18 +375,18 @@ def test_brain_execution_search_ask_structured_and_snapshot(monkeypatch: pytest.
         lambda tool, url, **_kw: BrainFetchedPage(url=url, title="Page", text_content="Volltext Inhalt " * 10, extractor_used=tool.id, latency_ms=50),
     )
 
-    search_res = brain.search("Python 3.13", tier=BrainTier.FAST)
-    assert len(search_res.tools_executed) == 2
+    search_res = brain.search("Python 3.13", tier=BrainTier.FREE)
+    assert len(search_res.tools_executed) == 4
     assert len(search_res.citations) >= 2
 
-    ask_res = brain.ask("Was ist neu in Python?", tier=BrainTier.STANDARD)
+    ask_res = brain.ask("Was ist neu in Python?", tier=BrainTier.PAID)
     assert "Zusammenfassung" in ask_res.text
     assert ask_res.pages_fetched >= 1
     assert ask_res.used_heuristic_fallback is False
 
     # Structured Output
     mock_interaction.output_text = '{"topic": "KI", "score": 95}'
-    parsed, used_model = brain.generate_structured("Bewerte KI", _SampleSchema, tier=BrainTier.FAST)
+    parsed, used_model = brain.generate_structured("Bewerte KI", _SampleSchema, tier=BrainTier.FREE)
     assert parsed.topic == "KI" and parsed.score == 95
     assert used_model
 
@@ -401,7 +400,7 @@ def test_brain_execution_search_ask_structured_and_snapshot(monkeypatch: pytest.
 
     # Heuristik-Fallback ohne API Keys
     no_key_brain = AIWebsearchBrain.for_dashboard(create_brain_repository(sqlite_path=":memory:"), BrainSecrets())
-    fb_res = no_key_brain.ask("Python", tier=BrainTier.FAST)
+    fb_res = no_key_brain.ask("Python", tier=BrainTier.FREE)
     assert fb_res.used_heuristic_fallback is True
     assert "Recherche-Ergebnis" in fb_res.text
     no_key_brain.close()
@@ -821,7 +820,7 @@ def test_resolve_blocked_tools_applies_rules_and_unblocks(monkeypatch: pytest.Mo
     assert saved_inst is not None and saved_inst.config.get("probe_query") == "Python"
     assert saved_reddit is not None and saved_reddit.requires_api_key is False
     assert saved_searx is not None and saved_searx.last_status == ProbeStatus.OK
-    assert "searxng_public" in brain.get_sequence(BrainTier.FAST).search_tool_sequence
+    assert "searxng_public" in brain.get_sequence(BrainTier.FREE).search_tool_sequence
     brain.close()
 
 
@@ -962,7 +961,7 @@ def test_discover_recovers_quota_429_and_paid_models_without_readding_previews(
             name="Deep Research Max Preview (Apr-21-2026)",
             provider=ModelProvider.GEMINI_DEEP_AGENT,
             model_id="deep-research-max-preview-04-2026",
-            tier_hint=BrainTier.DEEP,
+            tier_hint=BrainTier.PAID,
             is_deep_agent=True,
         )
     )
@@ -972,7 +971,7 @@ def test_discover_recovers_quota_429_and_paid_models_without_readding_previews(
             name="Deep Research Pro Preview (Dec-12-2025) [Rerouted]",
             provider=ModelProvider.GEMINI_DEEP_AGENT,
             model_id="deep-research-pro-preview-12-2025",
-            tier_hint=BrainTier.DEEP,
+            tier_hint=BrainTier.PAID,
             is_deep_agent=True,
         )
     )
@@ -998,14 +997,13 @@ def test_discover_recovers_quota_429_and_paid_models_without_readding_previews(
 
     assert {"gemini-4-argon", "gemini-4-carbon", "gemini-4.5-pro", "gemini-3.6-flash"} <= set(summary.added_models)
     assert brain.get_model("gemini-2.5-pro") is None  # Deprecated/Rerouted wird sauber gefiltert
-    assert brain.get_model("gemini-4-argon").tier_hint == BrainTier.DEEP  # type: ignore[union-attr]
+    assert brain.get_model("gemini-4-argon").tier_hint == BrainTier.PAID  # type: ignore[union-attr]
     assert brain.get_model("gemini-4-argon").is_free is False  # type: ignore[union-attr]
     assert brain.get_model("gemini-4.5-pro").is_free is False  # type: ignore[union-attr]
-    assert "deep-research-preview-04-2026" in summary.skipped_previews
     assert brain.get_model("deep-research-preview-04-2026") is None
-    deep_after_sync = brain.get_sequence(BrainTier.DEEP)
-    assert "gemini-4-argon" not in deep_after_sync.model_sequence
-    assert "gemini-4-argon" in deep_after_sync.paid_model_sequence
+    paid_after_sync = brain.get_sequence(BrainTier.PAID)
+    assert "gemini-4-argon" not in paid_after_sync.model_sequence
+    assert "gemini-4-argon" in paid_after_sync.paid_model_sequence
     assert "gemini-3.6-flash" not in repo.list_excluded_ids()[0]
     assert "gemini-4-argon" not in repo.list_excluded_ids()[0]
 
@@ -1021,7 +1019,7 @@ def test_discover_recovers_quota_429_and_paid_models_without_readding_previews(
     assert "gemini-4-dead" in summary.skipped_excluded
     assert "gemini-2.5-flash-preview" in summary.skipped_previews
     assert summary.existing_previews_count == 2
-    assert "gemini-3.5-flash-lite" in brain.get_sequence(BrainTier.FAST).model_sequence
+    assert "gemini-3.5-flash-lite" in brain.get_sequence(BrainTier.FREE).model_sequence
     brain.close()
 
 
@@ -1185,7 +1183,7 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
         id="gemma-3-27b-it",
         name="Gemma 3 27B",
         model_id="gemma-3-27b-it",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         last_status=ProbeStatus.OK,
         last_latency_ms=480,
     )
@@ -1194,7 +1192,7 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
         name="Groq Llama 3.1 8B",
         provider=ModelProvider.OPENAI_COMPATIBLE,
         model_id="llama-3.1-8b-instant",
-        tier_hint=BrainTier.FAST,
+        tier_hint=BrainTier.FREE,
         api_key_env="GROQ_API_KEY",
         base_url="https://api.groq.com/openai/v1",
         last_status=ProbeStatus.OK,
@@ -1204,7 +1202,7 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
         id="gemini-2.5-flash-lite",
         name="Gemini 2.5 Flash-Lite",
         model_id="gemini-2.5-flash-lite",
-        tier_hint=BrainTier.FAST,
+        tier_hint=BrainTier.FREE,
         last_status=ProbeStatus.OK,
         last_latency_ms=420,
     )
@@ -1213,7 +1211,7 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
         name="Groq Llama 3.3 70B",
         provider=ModelProvider.OPENAI_COMPATIBLE,
         model_id="llama-3.3-70b-versatile",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         api_key_env="GROQ_API_KEY",
         base_url="https://api.groq.com/openai/v1",
         last_status=ProbeStatus.OK,
@@ -1223,7 +1221,7 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
         id="gemini-2.5-flash",
         name="Gemini 2.5 Flash",
         model_id="gemini-2.5-flash",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         last_status=ProbeStatus.OK,
         last_latency_ms=480,
     )
@@ -1231,7 +1229,7 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
         id="gemini-3.8-flash",
         name="Gemini 3.8 Flash",
         model_id="gemini-3.8-flash",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         last_status=ProbeStatus.OK,
         last_latency_ms=480,
     )
@@ -1239,7 +1237,7 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
         id="gemini-4-hydrogen",
         name="Gemini 4 Hydrogen",
         model_id="gemini-4-hydrogen",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         last_status=ProbeStatus.OK,
         last_latency_ms=480,
     )
@@ -1247,7 +1245,7 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
         id="gemini-4-argon",
         name="Gemini 4 Argon",
         model_id="gemini-4-argon",
-        tier_hint=BrainTier.DEEP,
+        tier_hint=BrainTier.PAID,
         is_free=False,
         free_quota_period="none",
         last_status=ProbeStatus.OK,
@@ -1258,7 +1256,7 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
         name="Broken Free",
         provider=ModelProvider.OPENAI_COMPATIBLE,
         model_id="broken/model:free",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         last_status=ProbeStatus.QUOTA_LIMITED,
         last_latency_ms=150,
     )
@@ -1277,39 +1275,26 @@ def test_cost_aware_model_pricing_and_tier_sequencing() -> None:
     ]
 
     seqs = optimize_tier_sequences(scored_fleet, [], {})
-    fast_seq = seqs[BrainTier.FAST].model_sequence
-    std_seq = seqs[BrainTier.STANDARD].model_sequence
-    deep_seq = seqs[BrainTier.DEEP].model_sequence
-    paid_std_seq = seqs[BrainTier.STANDARD].paid_model_sequence
-    paid_deep_seq = seqs[BrainTier.DEEP].paid_model_sequence
+    free_seq = seqs[BrainTier.FREE].model_sequence
+    paid_seq = seqs[BrainTier.PAID].paid_model_sequence
 
-    # Fast (Free): leichte/schnelle Modelle vor schweren Standard-Modellen, tiny 8B ganz am Ende
-    assert fast_seq[0] == "gemini-2.5-flash-lite"
-    assert fast_seq.index("gemini-2.5-flash-lite") < fast_seq.index("gemini-4-hydrogen")
-    assert fast_seq[-1] == "groq/llama-3.1-8b-instant"
+    # Free ($0): strikt Best → Worst der besten Free-Modelle, kein Paid-Only Argon, tiny 8B am Ende
+    assert "gemini-4-argon" not in free_seq
+    assert free_seq[0] == "gemini-4-hydrogen"
+    assert free_seq.index("gemini-4-hydrogen") < free_seq.index("gemini-3.8-flash")
+    assert free_seq.index("gemini-3.8-flash") < free_seq.index("groq/llama-3.3-70b-versatile")
+    assert free_seq.index("groq/llama-3.3-70b-versatile") < free_seq.index("gemini-2.5-flash")
+    assert free_seq.index("gemini-2.5-flash") < free_seq.index("gemini-2.5-flash-lite")
+    assert free_seq[-1] == "groq/llama-3.1-8b-instant"
+    assert seqs[BrainTier.FREE].paid_model_sequence == []
+    assert seqs[BrainTier.FREE].slot2_model_sequence == []
 
-    # Standard (Free · 0% Kosten): strikt Best → Worst ohne Paid-Preis-Verzerrung
-    assert std_seq[0] == "gemini-4-hydrogen"
-    assert std_seq.index("gemini-4-hydrogen") < std_seq.index("gemini-3.8-flash")
-    assert std_seq.index("gemini-3.8-flash") < std_seq.index("groq/llama-3.3-70b-versatile")
-    assert std_seq.index("groq/llama-3.3-70b-versatile") < std_seq.index("gemini-2.5-flash")
-    assert std_seq.index("gemini-2.5-flash") < std_seq.index("gemini-2.5-flash-lite")
-    assert std_seq[-1] == "groq/llama-3.1-8b-instant"
-
-    # Paid-Opt-In (Standard): Bestes Preis-Leistungs-Verhältnis im oberen Segment (Hydrogen $3 > 3.8-Flash $1.50 > Argon $8 > 8B)
-    assert paid_std_seq[0] == "gemini-4-hydrogen"
-    assert paid_std_seq.index("gemini-4-hydrogen") < paid_std_seq.index("gemini-3.8-flash")
-    assert paid_std_seq.index("gemini-3.8-flash") < paid_std_seq.index("gemini-4-argon")
-    assert paid_std_seq[-1] == "groq/llama-3.1-8b-instant"
-
-    # Deep 0%-Standard schließt Paid-Only Argon aus; Paid-Opt-In wählt bestes Frontier-P/L (Hydrogen $3 vor teurem Argon $8 vor 3.8-Flash vor 8B)
-    assert "gemini-4-argon" not in deep_seq
-    assert deep_seq[0] == "gemini-4-hydrogen"
-    assert paid_deep_seq[0] == "gemini-4-hydrogen"
-    assert paid_deep_seq.index("gemini-4-hydrogen") < paid_deep_seq.index("gemini-4-argon")
-    assert paid_deep_seq.index("gemini-4-argon") < paid_deep_seq.index("gemini-3.8-flash")
-    assert paid_deep_seq.index("gemini-3.8-flash") < paid_deep_seq.index("groq/llama-3.1-8b-instant")
-    assert "or/broken/model-free" not in std_seq
+    # Paid (= altes Standard 1:1): Bestes Preis-Leistungs-Verhältnis im oberen Segment (Hydrogen $3 > 3.8-Flash $1.50 > Argon $8 > 8B)
+    assert paid_seq[0] == "gemini-4-hydrogen"
+    assert paid_seq.index("gemini-4-hydrogen") < paid_seq.index("gemini-3.8-flash")
+    assert paid_seq.index("gemini-3.8-flash") < paid_seq.index("gemini-4-argon")
+    assert paid_seq[-1] == "groq/llama-3.1-8b-instant"
+    assert "or/broken/model-free" not in free_seq
 
 
 def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1319,13 +1304,12 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
     from ai_brain.optimizer import compute_model_quality, optimize_tier_sequences
     from ai_brain.quotas import select_grounding_model
 
-    # Exakte Flotte aus Live-Screenshot inkl. veraltetem tier_hint=STANDARD für Groq 7B/20B & realen Latenzunterschieden
     gpt_oss_20b = AIModelSpec(
         id="groq/openai/gpt-oss-20b",
         name="Groq: openai/gpt-oss-20b",
         provider=ModelProvider.OPENAI_COMPATIBLE,
         model_id="openai/gpt-oss-20b",
-        tier_hint=BrainTier.STANDARD,  # Altlast aus älterem Discovery-Lauf
+        tier_hint=BrainTier.FREE,
         api_key_env="GROQ_API_KEY",
         base_url="https://api.groq.com/openai/v1",
         source="auto_discovered",
@@ -1337,7 +1321,7 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
         name="Groq: openai/gpt-oss-120b",
         provider=ModelProvider.OPENAI_COMPATIBLE,
         model_id="openai/gpt-oss-120b",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         api_key_env="GROQ_API_KEY",
         base_url="https://api.groq.com/openai/v1",
         source="auto_discovered",
@@ -1349,7 +1333,7 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
         name="Groq: allam-2-7b",
         provider=ModelProvider.OPENAI_COMPATIBLE,
         model_id="allam-2-7b",
-        tier_hint=BrainTier.STANDARD,  # Altlast aus älterem Discovery-Lauf
+        tier_hint=BrainTier.PAID,  # Altlast / Fehlklassifizierung
         api_key_env="GROQ_API_KEY",
         base_url="https://api.groq.com/openai/v1",
         source="auto_discovered",
@@ -1360,7 +1344,7 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
         id="gemini-3.1-flash-lite",
         name="Gemini 3.1 Flash-Lite",
         model_id="gemini-3.1-flash-lite",
-        tier_hint=BrainTier.FAST,
+        tier_hint=BrainTier.FREE,
         last_status=ProbeStatus.OK,
         last_latency_ms=420,
     )
@@ -1368,7 +1352,7 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
         id="gemma-4-31b-it",
         name="Gemma 4 31B",
         model_id="gemma-4-31b-it",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         source="auto_discovered",
         last_status=ProbeStatus.OK,
         last_latency_ms=1800,
@@ -1377,7 +1361,7 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
         id="gemini-3.5-flash-lite",
         name="Gemini 3.5 Flash-Lite",
         model_id="gemini-3.5-flash-lite",
-        tier_hint=BrainTier.FAST,
+        tier_hint=BrainTier.FREE,
         last_status=ProbeStatus.OK,
         last_latency_ms=950,
     )
@@ -1394,16 +1378,7 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
     ]
     seqs = optimize_tier_sequences(fleet, [], {})
 
-    # Free-Tier Fast: leichte Modelle zuerst (Best → Worst: 3.5 vor 3.1 vor 20b), 7B immer zuletzt
-    assert seqs[BrainTier.FAST].model_sequence == [
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "groq/openai/gpt-oss-20b",
-        "groq/openai/gpt-oss-120b",
-        "gemma-4-31b-it",
-        "groq/allam-2-7b",
-    ]
-    # Free-Tier Standard & Deep: strikt Best → Worst (provider-neutral: 120B vor Gemma 31B vor 3.5 vor 3.1 vor 20B vor 7B)
+    # Free & Paid Slot 1: strikt Best → Worst (provider-neutral: 120B vor Gemma 31B vor 3.5 vor 3.1 vor 20B vor 7B)
     expected_best_to_worst = [
         "groq/openai/gpt-oss-120b",
         "gemma-4-31b-it",
@@ -1412,14 +1387,12 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
         "groq/openai/gpt-oss-20b",
         "groq/allam-2-7b",
     ]
-    assert seqs[BrainTier.STANDARD].model_sequence == expected_best_to_worst
-    assert seqs[BrainTier.DEEP].model_sequence == expected_best_to_worst
+    assert seqs[BrainTier.FREE].model_sequence == expected_best_to_worst
+    assert seqs[BrainTier.PAID].model_sequence == expected_best_to_worst
 
-    # Paid-Opt-In: Power-First (auch im Fast-Tier deutlich stärker als 20B/7B)
-    assert seqs[BrainTier.FAST].paid_model_sequence[0] == "groq/openai/gpt-oss-120b"
-    assert seqs[BrainTier.FAST].paid_model_sequence[-1] == "groq/allam-2-7b"
-    assert seqs[BrainTier.STANDARD].paid_model_sequence[:2] == ["groq/openai/gpt-oss-120b", "gemma-4-31b-it"]
-    assert seqs[BrainTier.STANDARD].paid_model_sequence[-1] == "groq/allam-2-7b"
+    # Paid: Power/P-L-First (120B & Gemma 31B oben, 7B am Ende)
+    assert seqs[BrainTier.PAID].paid_model_sequence[:2] == ["groq/openai/gpt-oss-120b", "gemma-4-31b-it"]
+    assert seqs[BrainTier.PAID].paid_model_sequence[-1] == "groq/allam-2-7b"
 
     # Grounding bevorzugt gemini-3.5-flash-lite vor gemini-3.1-flash-lite
     g_pick = select_grounding_model(
@@ -1430,13 +1403,13 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
     )
     assert g_pick is not None and g_pick.id == "gemini-3.5-flash-lite"
 
-    # Discovery ordnet Groq-Tiers sauber zu & sortiert stärkste Modelle zuerst
-    assert infer_model_tier("allam-2-7b") == BrainTier.FAST
-    assert infer_model_tier("openai/gpt-oss-20b") == BrainTier.FAST
-    assert infer_model_tier("openai/gpt-oss-120b") == BrainTier.STANDARD
-    assert infer_model_tier("meta-llama/llama-4-maverick-17b-128e-instruct") == BrainTier.STANDARD
-    assert infer_model_tier("gemini-4-hydrogen") == BrainTier.STANDARD
-    assert infer_model_tier("gemini-4-argon") == BrainTier.DEEP
+    # Discovery ordnet Free/Paid sauber zu & sortiert stärkste Modelle zuerst
+    assert infer_model_tier("allam-2-7b") == BrainTier.FREE
+    assert infer_model_tier("openai/gpt-oss-20b") == BrainTier.FREE
+    assert infer_model_tier("openai/gpt-oss-120b") == BrainTier.FREE
+    assert infer_model_tier("gemini-4-hydrogen") == BrainTier.FREE
+    assert infer_model_tier("gemini-4-neon") == BrainTier.PAID
+    assert infer_model_tier("gemini-4-argon") == BrainTier.PAID
 
     groq_payload = (
         b'{"data": [{"id": "allam-2-7b"}, {"id": "openai/gpt-oss-20b"}, '
@@ -1454,16 +1427,15 @@ def test_model_sequencing_best_to_worst_free_and_value_for_money_paid(monkeypatc
         "groq/allam-2-7b",
     ]
     by_id = {m.id: m for m in discovered}
-    assert by_id["groq/allam-2-7b"].tier_hint == BrainTier.FAST
-    assert by_id["groq/openai/gpt-oss-20b"].tier_hint == BrainTier.FAST
-    assert by_id["groq/openai/gpt-oss-120b"].tier_hint == BrainTier.STANDARD
+    assert by_id["groq/allam-2-7b"].tier_hint == BrainTier.FREE
+    assert by_id["groq/openai/gpt-oss-120b"].tier_hint == BrainTier.FREE
 
     # Benchmark-Record heilt veralteten auto_discovered tier_hint, lässt custom-Modelle aber unverändert
     healed, _ = BrainBenchmarkRunner._record_model_result(allam_7b, ProbeStatus.OK, 180, "OK", "2026-11-22T12:00:00+00:00")
-    assert healed.tier_hint == BrainTier.FAST
-    custom_small = allam_7b.model_copy(update={"source": "custom", "tier_hint": BrainTier.STANDARD})
+    assert healed.tier_hint == BrainTier.FREE
+    custom_small = allam_7b.model_copy(update={"source": "custom", "tier_hint": BrainTier.PAID})
     kept_custom, _ = BrainBenchmarkRunner._record_model_result(custom_small, ProbeStatus.OK, 180, "OK", "2026-11-22T12:00:00+00:00")
-    assert kept_custom.tier_hint == BrainTier.STANDARD
+    assert kept_custom.tier_hint == BrainTier.PAID
 
 
 def test_google_maps_grounding_citations_geo_smart_and_gemini3_guard(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1572,9 +1544,9 @@ def test_google_maps_grounding_citations_geo_smart_and_gemini3_guard(monkeypatch
 
     monkeypatch.setattr("ai_brain.execution.execute_search_tool", _fake_non_ai_search)
 
-    seq_std = brain.get_sequence(BrainTier.STANDARD)
+    seq_free = brain.get_sequence(BrainTier.FREE)
     brain.update_sequence(
-        seq_std.model_copy(
+        seq_free.model_copy(
             update={
                 "search_tool_sequence": ["yahoo_search", "gemini_google_maps", "searxng_public"],
                 "max_search_tools": 3,
@@ -1583,11 +1555,11 @@ def test_google_maps_grounding_citations_geo_smart_and_gemini3_guard(monkeypatch
         )
     )
 
-    non_geo = brain.search("Python 3.13 asyncio Neuerungen", tier=BrainTier.STANDARD)
+    non_geo = brain.search("Python 3.13 asyncio Neuerungen", tier=BrainTier.FREE)
     assert "gemini_google_maps" not in non_geo.tools_executed
     assert seen_create_calls == []
 
-    geo = brain.search("Cafés am Alexanderplatz in Berlin", tier=BrainTier.STANDARD)
+    geo = brain.search("Cafés am Alexanderplatz in Berlin", tier=BrainTier.FREE)
     assert "gemini_google_maps" in geo.tools_executed
     assert seen_create_calls[-1]["tools"] == [{"type": "google_maps"}]
     maps_hits = [c for c in geo.citations if c.source_tool == "gemini_google_maps"]
@@ -1598,7 +1570,7 @@ def test_google_maps_grounding_citations_geo_smart_and_gemini3_guard(monkeypatch
 
     forced = brain.search(
         "Python Konferenz",
-        tier=BrainTier.STANDARD,
+        tier=BrainTier.FREE,
         use_maps=True,
         latitude=52.5219,
         longitude=13.4132,
@@ -1606,7 +1578,7 @@ def test_google_maps_grounding_citations_geo_smart_and_gemini3_guard(monkeypatch
     assert "gemini_google_maps" in forced.tools_executed
     assert seen_create_calls[-1]["tools"] == [{"type": "google_maps", "latitude": 52.5219, "longitude": 13.4132}]
 
-    suppressed = brain.search("Cafés am Alexanderplatz in Berlin", tier=BrainTier.STANDARD, use_maps=False)
+    suppressed = brain.search("Cafés am Alexanderplatz in Berlin", tier=BrainTier.FREE, use_maps=False)
     assert "gemini_google_maps" not in suppressed.tools_executed
     brain.close()
 
@@ -1644,7 +1616,7 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
         id="gemini-4-neon",
         name="Gemini 4 Neon",
         model_id="gemini-4-neon",
-        tier_hint=BrainTier.DEEP,
+        tier_hint=BrainTier.PAID,
         is_free=False,
         free_quota_period="none",
         last_status=ProbeStatus.OK,
@@ -1663,10 +1635,10 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
     brain.add_or_update_model(paid_model)
     brain.add_or_update_tool(paid_tool)
 
-    # Manuell erzwungene Deep-Sequenz mit Paid-Only vorne + Fallback auf Free-Modell
-    deep_seq = brain.get_sequence(BrainTier.DEEP)
+    # Manuell erzwungene Paid-Sequenz mit Paid-Only vorne + Fallback auf Free-Modell
+    paid_seq = brain.get_sequence(BrainTier.PAID)
     brain.update_sequence(
-        deep_seq.model_copy(
+        paid_seq.model_copy(
             update={
                 "search_tool_sequence": ["paid_premium_api", "gemini_google_search", "wikipedia_api"],
                 "paid_search_tool_sequence": ["paid_premium_api", "gemini_google_search", "wikipedia_api"],
@@ -1694,25 +1666,25 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
     )
 
     # 1. Strikter 0%-Modus via free_only=True (oder ohne Paid-Key): Paid-Only Neon, Deep-Agent & Paid-Tool bleiben außen vor
-    res_search_free = brain.search("KI Sicherheit", tier=BrainTier.DEEP, free_only=True)
+    res_search_free = brain.search("KI Sicherheit", tier=BrainTier.PAID, free_only=True)
     assert "paid_premium_api" not in res_search_free.tools_executed
     assert "wikipedia_api" in res_search_free.tools_executed
 
-    res_text_free = brain.generate_text("Hallo", tier=BrainTier.DEEP, free_only=True)
+    res_text_free = brain.generate_text("Hallo", tier=BrainTier.PAID, free_only=True)
     assert "gemini-3.8-flash" in res_text_free.model_used
     assert res_text_free.estimated_cost_usd == 0.0
 
-    parsed, used_struct = brain.generate_structured("Bewerte", _SampleSchema, tier=BrainTier.DEEP, free_only=True)
+    parsed, used_struct = brain.generate_structured("Bewerte", _SampleSchema, tier=BrainTier.PAID, free_only=True)
     assert parsed.score == 100 and "gemini-3.8-flash" in used_struct
 
-    res_ask_free = brain.ask("KI Trends", tier=BrainTier.DEEP, free_only=True)
+    res_ask_free = brain.ask("KI Trends", tier=BrainTier.PAID, free_only=True)
     assert "gemini-3.8-flash" in res_ask_free.model_used
     assert res_ask_free.estimated_cost_usd == 0.0
     assert "gemini-4-neon" not in called_models
     assert "deep-research-preview-04-2026" not in called_models
 
-    # 2. Tools bleiben auch mit Paid-Key Free-First; Paid-LLMs greifen erst mit explizitem *_PAID_API_KEY automatisch
-    res_ask_still_free = brain.ask("KI Trends", tier=BrainTier.DEEP, allow_paid=True)
+    # 2. Tools bleiben auch mit Paid-Key Free-First; Paid-LLMs greifen erst mit explizitem *_PAID_API_KEY im PAID-Modus
+    res_ask_still_free = brain.ask("KI Trends", tier=BrainTier.PAID, allow_paid=True)
     assert "paid_premium_api" not in res_ask_still_free.tools_executed
     assert "gemini-4-neon" not in called_models
 
@@ -1721,7 +1693,12 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
         BrainSecrets(gemini_free_api_key="AIzaSyTestKey123", gemini_paid_api_key="AIzaSyPaidKey456"),
         genai_client=mock_client,
     )
-    res_ask_paid = brain_paid.ask("KI Trends", tier=BrainTier.DEEP)
+    # FREE-Modus nutzt selbst mit Paid-Key im Vault NIEMALS Paid-Only Neon!
+    res_free_tier = brain_paid.ask("KI Trends", tier=BrainTier.FREE)
+    assert res_free_tier.estimated_cost_usd == 0.0
+    assert "gemini-4-neon" not in called_models
+
+    res_ask_paid = brain_paid.ask("KI Trends", tier=BrainTier.PAID)
     assert "paid_premium_api" not in res_ask_paid.tools_executed  # Tools bleiben strikt Free-First
     assert "gemini-4-neon" in res_ask_paid.model_used
     assert "gemini-4-neon" in called_models
@@ -1738,12 +1715,12 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
     assert rollover_snap.exhausted is False and rollover_snap.remaining == 5000 and rollover_snap.is_free_available is True
 
     executed_tool_ids.clear()
-    brain.search("Python Release", tier=BrainTier.DEEP, free_only=True)
+    brain.search("Python Release", tier=BrainTier.PAID, free_only=True)
     assert "gemini_google_search" not in executed_tool_ids
 
     # Mit Paid-Key bleiben Suchtools weiterhin auf dem Free-Kontingent (kein teures Paid-Grounding bei erschöpftem Free-Kontingent)
     executed_tool_ids.clear()
-    brain_paid.search("Python Release", tier=BrainTier.DEEP)
+    brain_paid.search("Python Release", tier=BrainTier.PAID)
     assert "gemini_google_search" not in executed_tool_ids
 
     # 4. Benchmark im 0%-Modus schützt vor kostenpflichtigen Probes, ohne Status zu zerstören (kein Löschen bei Prune Failing)
@@ -1754,11 +1731,14 @@ def test_strict_zero_cost_enforcement_quota_exhaustion_and_allow_paid_opt_in(
     gg_after = brain.get_tool("gemini_google_search")
     assert neon_after is not None and neon_after.last_status == ProbeStatus.OK
     assert gg_after is not None and gg_after.last_status != ProbeStatus.QUOTA_LIMITED
-    deep_opt = bench_report.sequences[BrainTier.DEEP.value]
-    assert "gemini_google_search" not in deep_opt.search_tool_sequence
-    assert "gemini_google_search" in deep_opt.paid_search_tool_sequence
-    assert "gemini-4-neon" not in deep_opt.model_sequence
-    assert "gemini-4-neon" in deep_opt.paid_model_sequence
+    paid_opt = bench_report.sequences[BrainTier.PAID.value]
+    assert "gemini_google_search" not in paid_opt.search_tool_sequence
+    assert "gemini_google_search" in paid_opt.paid_search_tool_sequence
+    assert "gemini-4-neon" not in paid_opt.model_sequence
+    assert "gemini-4-neon" in paid_opt.paid_model_sequence
+    free_opt = bench_report.sequences[BrainTier.FREE.value]
+    assert "gemini-4-neon" not in free_opt.model_sequence
+    assert free_opt.paid_model_sequence == []
 
     rem_m, rem_t = brain.cleanup_unhealthy_items()
     assert "gemini-4-neon" not in rem_m and "gemini_google_search" not in rem_t
@@ -1861,7 +1841,7 @@ def test_free_and_paid_tier_keys_isolation_and_cross_app_vault_decryption(
             id="gemini-4-argon",
             name="Gemini 4 Argon",
             model_id="gemini-4-argon",
-            tier_hint=BrainTier.DEEP,
+            tier_hint=BrainTier.PAID,
             is_free=False,
             free_quota_period="none",
             paid_api_key_env="GEMINI_PAID_API_KEY",
@@ -1985,26 +1965,26 @@ def test_remove_model_sanitizes_deep_agent_flags_and_rationale(tmp_path: Path) -
             name="Deep Research GA",
             provider=ModelProvider.GEMINI_DEEP_AGENT,
             model_id="deep-research-ga",
-            tier_hint=BrainTier.DEEP,
+            tier_hint=BrainTier.PAID,
             is_free=False,
             free_quota_period="none",
             is_deep_agent=True,
         )
     )
     live_brain.update_sequence(
-        live_brain.get_sequence(BrainTier.DEEP).model_copy(
+        live_brain.get_sequence(BrainTier.PAID).model_copy(
             update={
                 "paid_model_sequence": ["deep-research-ga", "gemini-3.5-flash-lite"],
                 "paid_use_deep_agent": True,
-                "optimization_rationale": "Deep | Paid-Opt-In: deep-research-ga",
+                "optimization_rationale": "Paid | deep-research-ga",
             }
         )
     )
     assert live_brain.remove_model("deep-research-ga") is True
-    deep_after = live_brain.get_sequence(BrainTier.DEEP)
-    assert "deep-research-ga" not in deep_after.paid_model_sequence
-    assert deep_after.paid_use_deep_agent is False
-    assert "deep-research-ga" not in deep_after.optimization_rationale
+    paid_after = live_brain.get_sequence(BrainTier.PAID)
+    assert "deep-research-ga" not in paid_after.paid_model_sequence
+    assert paid_after.paid_use_deep_agent is False
+    assert "deep-research-ga" not in paid_after.optimization_rationale
     live_brain.close()
 
 
@@ -2212,11 +2192,11 @@ def test_quota_tool_protection_single_tool_probe_and_passive_live_health(
     tv_before = brain.get_tool("tavily_search")
     assert tv_before is not None and tv_before.last_status == ProbeStatus.UNTESTED
     brain.update_sequence(
-        brain.get_sequence(BrainTier.FAST).model_copy(
+        brain.get_sequence(BrainTier.FREE).model_copy(
             update={"search_tool_sequence": ["tavily_search"], "manual_override": True}
         )
     )
-    res_search = brain.search("Python Release", tier=BrainTier.FAST)
+    res_search = brain.search("Python Release", tier=BrainTier.FREE)
     assert "tavily_search" in res_search.tools_executed
     tv_after = brain.get_tool("tavily_search")
     assert tv_after is not None and tv_after.last_status == ProbeStatus.OK and tv_after.last_tested_at != ""
@@ -2525,7 +2505,7 @@ def test_access_logging_auto_detects_caller_env_records_success_failure_and_reda
         "ai_brain.brain.execute_tiered_search",
         lambda *_a, **_kw: BrainSearchResult(
             query="Goldpreis EUR",
-            tier=BrainTier.FAST,
+            tier=BrainTier.FREE,
             citations=[BrainCitation(title="Gold", url="https://example.org/gold", source_tool="yahoo_search")],
             tools_executed=["yahoo_search"],
             latency_ms=145,
@@ -2539,16 +2519,16 @@ def test_access_logging_auto_detects_caller_env_records_success_failure_and_reda
         "ai_brain.brain.execute_tiered_text",
         lambda *_a, **_kw: BrainGenerationResult(
             text="Kurze Antwort",
-            tier=BrainTier.STANDARD,
+            tier=BrainTier.PAID,
             model_used="gemini-3.8-flash",
             latency_ms=320,
         ),
     )
 
     with ai_brain.connect(sqlite_path=db_file) as bot:
-        bot.search("Goldpreis EUR", tier="fast", allow_paid=False)
-        bot.generate_structured("Analysiere Gold", _SampleSchema, tier="fast", allow_paid=False)
-        bot.generate_text("Fasse zusammen", tier="standard", allow_paid=False)
+        bot.search("Goldpreis EUR", tier="free", allow_paid=False)
+        bot.generate_structured("Analysiere Gold", _SampleSchema, tier="free", allow_paid=False)
+        bot.generate_text("Fasse zusammen", tier="paid", allow_paid=False)
 
         # Fehlerhafter Aufruf wird ebenfalls mit status='Failed' protokolliert
         monkeypatch.setattr(
@@ -2556,7 +2536,7 @@ def test_access_logging_auto_detects_caller_env_records_success_failure_and_reda
             lambda *_a, **_kw: (_ for _ in ()).throw(BrainProviderError("Timeout mit AIzaSySecretKey999999")),
         )
         with pytest.raises(BrainProviderError):
-            bot.search("Fehler-Query", tier="standard", allow_paid=False)
+            bot.search("Fehler-Query", tier="paid", allow_paid=False)
 
         # Client darf Logs nicht löschen
         with pytest.raises(BrainAuthError):
@@ -2606,13 +2586,13 @@ def test_app_brain_policy_defaults_persistence_auto_tier_and_isolation(
 
     # 1. Kostenfreie Standard-Defaults je App
     assert default_app_policy("Alert-Bot") == AppBrainPolicy(
-        llm_tier=BrainTier.FAST, search_tier=BrainTier.FAST, allow_paid=False, maps_mode="auto"
+        llm_tier=BrainTier.FREE, search_tier=BrainTier.FREE, allow_paid=False, maps_mode="auto"
     )
     assert default_app_policy("News-Bot") == AppBrainPolicy(
-        llm_tier=BrainTier.STANDARD, search_tier=BrainTier.FAST, allow_paid=False, maps_mode="off"
+        llm_tier=BrainTier.FREE, search_tier=BrainTier.FREE, allow_paid=False, maps_mode="off"
     )
     assert default_app_policy("Research-Bot") == AppBrainPolicy(
-        llm_tier=BrainTier.DEEP, search_tier=BrainTier.STANDARD, allow_paid=False, maps_mode="auto"
+        llm_tier=BrainTier.FREE, search_tier=BrainTier.FREE, allow_paid=False, maps_mode="auto"
     )
 
     # 2. App speichert eigene Optionen in Turso/SQLite & tier='auto' übernimmt sie automatisch
@@ -2642,46 +2622,46 @@ def test_app_brain_policy_defaults_persistence_auto_tier_and_isolation(
     monkeypatch.setattr("ai_brain.brain.execute_tiered_ask", _fake_ask)
 
     with ai_brain.connect(sqlite_path=db_file) as alert_bot:
-        # Anfangs greift der Default (Fast / Fast / Free)
-        assert alert_bot.get_app_policy().llm_tier == BrainTier.FAST
+        # Anfangs greift der Default (Free / Free)
+        assert alert_bot.get_app_policy().llm_tier == BrainTier.FREE
         alert_bot.search("Test", tier="auto")
         alert_bot.generate_structured("Test", _SampleSchema, tier="auto")
-        assert captured_search[-1] == (BrainTier.FAST, False, None)
-        assert captured_struct[-1] == (BrainTier.FAST, False)
+        assert captured_search[-1] == (BrainTier.FREE, False, None)
+        assert captured_struct[-1] == (BrainTier.FREE, False)
 
-        # App ändert eigene Optionen auf Standard (Search) + Deep (KI) + Paid Opt-In + Maps Aus
+        # App ändert eigene Optionen auf Paid + Maps Aus
         saved = alert_bot.set_app_policy(
             AppBrainPolicy(
-                llm_tier=BrainTier.DEEP,
-                search_tier=BrainTier.STANDARD,
+                llm_tier=BrainTier.PAID,
+                search_tier=BrainTier.PAID,
                 allow_paid=True,
                 maps_mode="off",
             )
         )
-        assert saved.llm_tier == BrainTier.DEEP and saved.resolved_use_maps is False
+        assert saved.llm_tier == BrainTier.PAID and saved.resolved_use_maps is False
 
         # Cross-App-Schutz: Alert-Bot darf nicht die Optionen von News-Bot überschreiben!
         with pytest.raises(BrainAuthError):
             alert_bot.set_app_policy(AppBrainPolicy(allow_paid=True), app_name="News-Bot")
 
-    # Nach Neustart (z. B. GitHub Actions Worker) greifen gespeicherte Tier-/Maps-Optionen automatisch; Search bleibt Free-First
+    # Nach Neustart (z. B. GitHub Actions Worker) greifen gespeicherte Modus-/Maps-Optionen automatisch; Search bleibt Free-First
     with ai_brain.connect(sqlite_path=db_file) as worker_bot:
         worker_bot.search("Test 2", tier="auto")
         worker_bot.generate_structured("Test 2", _SampleSchema, tier="auto")
-        assert captured_search[-1] == (BrainTier.STANDARD, False, False)
-        assert captured_struct[-1] == (BrainTier.DEEP, False)
+        assert captured_search[-1] == (BrainTier.PAID, False, False)
+        assert captured_struct[-1] == (BrainTier.PAID, False)
 
-        # Explizite Übergabe überschreibt Tier/free_only sauber; Legacy allow_paid=False crasht nicht
+        # Explizite Übergabe überschreibt Tier/free_only sauber; Legacy-Strings ("standard"/"fast"/"deep") werden normalisiert
         worker_bot.search("Test 3", tier="auto", allow_paid=False, free_only=True)
-        assert captured_search[-1] == (BrainTier.STANDARD, False, False)
+        assert captured_search[-1] == (BrainTier.PAID, False, False)
 
         # News-Bot bleibt unberührt auf seinem eigenen 0%-Default
         assert worker_bot.get_app_policy("News-Bot").allow_paid is False
-        assert worker_bot.get_app_policy("News-Bot").llm_tier == BrainTier.STANDARD
+        assert worker_bot.get_app_policy("News-Bot").llm_tier == BrainTier.FREE
 
     # Dashboard-Admin darf Policies für jede App setzen; Änderungen erscheinen im Zugriffs-Log (ohne Paid-Call-Zählung)
-    admin.set_app_policy(AppBrainPolicy(llm_tier=BrainTier.FAST, allow_paid=False), app_name="Alert-Bot")
-    assert admin.get_app_policy("Alert-Bot").llm_tier == BrainTier.FAST
+    admin.set_app_policy(AppBrainPolicy(llm_tier=BrainTier.FREE, allow_paid=False), app_name="Alert-Bot")
+    assert admin.get_app_policy("Alert-Bot").llm_tier == BrainTier.FREE
     assert admin.get_app_policy("Alert-Bot").allow_paid is False
     policy_logs = [row for row in admin.list_access_logs(limit=20) if row.action == "policy_update"]
     assert len(policy_logs) >= 2
@@ -2712,7 +2692,7 @@ def test_firecrawl_search_and_scrape_tools_catalog_vault_ssrf_and_execution(
     assert fc_scrape.api_key_env == "FIRECRAWL_API_KEY"
     assert fc_scrape.free_quota_limit == 1000 and fc_scrape.free_quota_period == "monthly"
     assert is_quota_limited_tool(fc_search) and is_quota_limited_tool(fc_scrape)
-    assert "firecrawl_scrape" in brain.get_sequence(BrainTier.DEEP).extractor_tool_sequence
+    assert "firecrawl_scrape" in brain.get_sequence(BrainTier.PAID).paid_extractor_tool_sequence
 
     secret_envs = {s.env_name: s for s in brain.list_secret_statuses()}
     assert "FIRECRAWL_API_KEY" in secret_envs
@@ -2946,16 +2926,17 @@ def test_thinking_matrix_probe_configs_and_tier_levels() -> None:
     assert build_probe_generation_config(lite) == {"max_output_tokens": 64, "thinking_level": "minimal"}
     assert build_probe_generation_config(gemma) == {"max_output_tokens": 64}
 
-    # Tier + Budget Thinking-Skalierung (Paid bekommt spürbar mehr Reasoning-Power)
-    assert resolve_thinking_level(lite, BrainTier.FAST, allow_paid=False) == "minimal"
-    assert resolve_thinking_level(lite, BrainTier.FAST, allow_paid=True) == "low"
-    assert resolve_thinking_level(hydro, BrainTier.STANDARD, allow_paid=False) == "medium"
-    assert resolve_thinking_level(hydro, BrainTier.STANDARD, allow_paid=True) == "high"
-    assert resolve_thinking_level(carbon, BrainTier.STANDARD, allow_paid=True) == "medium"
-    assert resolve_thinking_level(carbon, BrainTier.DEEP, allow_paid=True) == "high"
-    assert resolve_thinking_level(neon, BrainTier.DEEP, allow_paid=True) == "xhigh"
-    assert resolve_thinking_level(gemma, BrainTier.DEEP, allow_paid=True) is None
-    assert build_inference_generation_config(neon, BrainTier.DEEP, allow_paid=True) == {"thinking_level": "xhigh"}
+    # Free vs Paid Thinking-Skalierung (Paid bekommt spürbar mehr Reasoning-Power; Merge/Media+Structured = low)
+    assert resolve_thinking_level(lite, BrainTier.FREE, allow_paid=False) == "medium"
+    assert resolve_thinking_level(hydro, BrainTier.FREE, allow_paid=False) == "medium"
+    assert resolve_thinking_level(hydro, BrainTier.PAID, allow_paid=False) == "medium"
+    assert resolve_thinking_level(hydro, BrainTier.PAID, allow_paid=True) == "high"
+    assert resolve_thinking_level(neon, BrainTier.PAID, allow_paid=True) == "high"
+    assert resolve_thinking_level(neon, BrainTier.PAID, allow_paid=True, structured=True) == "medium"
+    assert resolve_thinking_level(neon, BrainTier.PAID, allow_paid=True, merge=True) == "low"
+    assert resolve_thinking_level(carbon, BrainTier.PAID, allow_paid=True) == "medium"
+    assert resolve_thinking_level(gemma, BrainTier.PAID, allow_paid=True) is None
+    assert build_inference_generation_config(neon, BrainTier.PAID, allow_paid=True) == {"thinking_level": "high"}
 
     # Fallback-Kette: minimal -> low (+1024) -> strip; xhigh -> high -> strip
     assert next_fallback_generation_config({"max_output_tokens": 64, "thinking_level": "minimal"}) == {
@@ -2996,32 +2977,22 @@ def test_paid_power_first_sequencing_and_untested_frontier_not_buried() -> None:
     seqs = optimize_tier_sequences(fleet, tools, {})
 
     # Free-Sequenzen dürfen NIEMALS Paid-Only-Modelle enthalten
-    for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
+    for tier in (BrainTier.FREE, BrainTier.PAID):
         assert "gemini-4-neon" not in set(seqs[tier].model_sequence)
+    assert seqs[BrainTier.FREE].paid_model_sequence == []
+    assert seqs[BrainTier.FREE].slot2_model_sequence == []
 
-    # Paid Fast: Bestes P/L -> Gemini 3.8 Flash ($1.50/1M) #1 vor teurem Hydrogen ($3) & Neon ($6)
-    assert seqs[BrainTier.FAST].paid_model_sequence[0] == "gemini-3.8-flash"
-    assert seqs[BrainTier.FAST].paid_model_sequence.index("gemini-3.8-flash") < seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-hydrogen")
-    assert seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-hydrogen") < seqs[BrainTier.FAST].paid_model_sequence.index("gemini-4-neon")
+    # Paid (= altes Standard 1:1): Bestes P/L -> Hydrogen ($3) & Neon ($6) vorne (UNTESTED Paid-Only wird nicht begraben!)
+    paid_seq = seqs[BrainTier.PAID].paid_model_sequence
+    assert paid_seq[:2] == ["gemini-4-hydrogen", "gemini-4-neon"]
 
-    # Paid Standard: Bestes P/L -> Hydrogen ($3) & Neon ($6) vorne (UNTESTED Paid-Only wird nicht begraben!)
-    paid_std = seqs[BrainTier.STANDARD].paid_model_sequence
-    assert paid_std[:2] == ["gemini-4-hydrogen", "gemini-4-neon"]
-
-    # Paid Deep: Frontier Best-P/L -> Neon ($6, xhigh) #1 vor Hydrogen ($3, xhigh) & 3.8 Flash
-    assert seqs[BrainTier.DEEP].paid_model_sequence[:3] == [
-        "gemini-4-neon",
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
-    ]
-
-    # Paid Search (bei freiem Google-Kontingent): Google Search ($0) & Serper ($1/1k) vor Scrapern; Extraktor: Jina ($0.50/1k) vor Firecrawl ($5/1k)
-    paid_search_deep = seqs[BrainTier.DEEP].paid_search_tool_sequence
-    assert paid_search_deep.index("gemini_google_search") < paid_search_deep.index("duckduckgo_html")
-    assert paid_search_deep.index("serper_search") < paid_search_deep.index("duckduckgo_html")
-    paid_ext_deep = seqs[BrainTier.DEEP].paid_extractor_tool_sequence
-    assert paid_ext_deep.index("jina_reader") < paid_ext_deep.index("firecrawl_scrape")
-    assert paid_ext_deep.index("firecrawl_scrape") < paid_ext_deep.index("browserbase_fetch")
+    # Paid Search (bei freiem Google-Kontingent): Google Search ($0) & Serper ($1/1k) vor Scrapern; Extraktor: Jina vor Firecrawl
+    paid_search = seqs[BrainTier.PAID].paid_search_tool_sequence
+    assert paid_search.index("gemini_google_search") < paid_search.index("duckduckgo_html")
+    assert paid_search.index("serper_search") < paid_search.index("duckduckgo_html")
+    paid_ext = seqs[BrainTier.PAID].paid_extractor_tool_sequence
+    assert paid_ext.index("jina_reader") < paid_ext.index("firecrawl_scrape")
+    assert paid_ext.index("firecrawl_scrape") < paid_ext.index("browserbase_fetch")
 
     # Überzogenes Google-Search-Kontingent ($35/1k!) -> günstigeres Serper ($1/1k) & Tavily ($8/1k) überholen Google Search automatisch!
     import datetime
@@ -3029,7 +3000,7 @@ def test_paid_power_first_sequencing_and_untested_frontier_not_buried() -> None:
     cur_month = datetime.datetime.now(datetime.UTC).strftime("%Y-%m")
     exhausted_usage = {"tools": {"gemini_google_search": {"period_key": cur_month, "used": 5000}}}
     seqs_over_quota = optimize_tier_sequences(fleet, tools, {}, usage_state=exhausted_usage)
-    paid_search_over = seqs_over_quota[BrainTier.STANDARD].paid_search_tool_sequence
+    paid_search_over = seqs_over_quota[BrainTier.PAID].paid_search_tool_sequence
     assert paid_search_over.index("serper_search") < paid_search_over.index("gemini_google_search")
     assert paid_search_over.index("tavily_search") < paid_search_over.index("gemini_google_search")
 
@@ -3075,24 +3046,24 @@ def test_catalog_v2_auto_healing_restores_errored_builtins_and_keeps_manual_excl
     assert "gemini-2.5-flash-lite" not in restored_ids
     assert healed_repo.get_meta("catalog_v2_healed") == "1"
     assert healed_repo.get_meta("paid_value_v1") == "1"
-    deep_seq = healed_repo.get_sequence(BrainTier.DEEP)
-    assert deep_seq.paid_model_sequence[0] == "gemini-4-neon"
+    paid_seq = healed_repo.get_sequence(BrainTier.PAID)
+    assert "gemini-4-neon" in paid_seq.paid_model_sequence
 
     # Teste auch paid_value_v1 Migration: überschreibt Auto-Sequenz, respektiert aber manual_override=True
-    fast_manual = healed_repo.get_sequence(BrainTier.FAST).model_copy(
-        update={"paid_model_sequence": ["gemini-4-carbon"], "manual_override": True}
+    free_manual = healed_repo.get_sequence(BrainTier.FREE).model_copy(
+        update={"model_sequence": ["gemini-3.8-flash"], "manual_override": True}
     )
-    deep_auto_old = deep_seq.model_copy(
+    paid_auto_old = paid_seq.model_copy(
         update={"paid_model_sequence": ["gemini-4-carbon", "gemini-4-argon"], "manual_override": False}
     )
-    healed_repo.upsert_sequence(fast_manual)
-    healed_repo.upsert_sequence(deep_auto_old)
+    healed_repo.upsert_sequence(free_manual)
+    healed_repo.upsert_sequence(paid_auto_old)
     healed_repo.set_meta("paid_value_v1", "")
     healed_repo.close()
 
     migrated_repo = create_brain_repository(sqlite_path=db_file)
-    assert migrated_repo.get_sequence(BrainTier.FAST).paid_model_sequence == ["gemini-4-carbon"]
-    assert migrated_repo.get_sequence(BrainTier.DEEP).paid_model_sequence[0] == "gemini-4-neon"
+    assert migrated_repo.get_sequence(BrainTier.FREE).model_sequence == ["gemini-3.8-flash"]
+    assert "gemini-4-neon" in migrated_repo.get_sequence(BrainTier.PAID).paid_model_sequence
     migrated_repo.close()
 
 
@@ -3156,10 +3127,10 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
     brain = AIWebsearchBrain.for_dashboard(
         create_brain_repository(sqlite_path=tmp_path / "power_paid.db"), secrets
     )
-    # Nutze nur Wikipedia in Deep-Suche, damit klarer Test der Follow-up- & Grounding-Logik möglich ist
-    deep_seq = brain.get_sequence(BrainTier.DEEP)
+    # Nutze nur Wikipedia in Paid-Suche, damit klarer Test der Grounding-Logik möglich ist
+    paid_seq = brain.get_sequence(BrainTier.PAID)
     brain.update_sequence(
-        deep_seq.model_copy(
+        paid_seq.model_copy(
             update={
                 "search_tool_sequence": ["wikipedia_api"],
                 "paid_search_tool_sequence": ["wikipedia_api"],
@@ -3175,54 +3146,32 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
     assert calls[-1]["model"] == "gemini-4-neon"
     assert calls[-1]["generation_config"] == {"max_output_tokens": 1024, "thinking_level": "low"}
 
-    # 2. Deep Hybrid Ask: Slot 1 (starkes günstiges Paid) + Slot 2 (Frontier Neon) + Merge + Multi-Round Follow-up
+    # 2. Paid Hybrid: Slot 1 (Free) + Slot 2 (Paid != Slot 1 durch aktive Diversität, mit nativem google_search-Grounding)
     calls.clear()
-    searched_queries.clear()
-    res_deep_paid = brain.ask("Vergleiche KI-Agenten 2026", tier=BrainTier.DEEP)
-    assert res_deep_paid.model_used == "gemini-3.8-flash + gemini-4-neon"
-    assert res_deep_paid.merge_strategy == "dual_merged"
-    assert res_deep_paid.budget_mode == "paid"
-    assert any("KI Agenten Benchmarks 2026 Vergleich" in q for q in searched_queries)
-    neon_calls = [c for c in calls if c.get("model") == "gemini-4-neon"]
-    assert neon_calls and neon_calls[-1]["api_key"] == "AIzaSyPaidFrontierKey"
+    res_paid = brain.ask("Aktueller Status Quantencomputer", tier=BrainTier.PAID)
+    assert res_paid.merge_strategy == "dual_merged"
+    paid_calls = [c for c in calls if c.get("api_key") == "AIzaSyPaidFrontierKey"]
+    assert paid_calls
+    assert paid_calls[0]["model"] != "gemini-4-hydrogen"
+    assert any(c.get("tools") == [{"type": "google_search"}] for c in paid_calls)
 
-    # 2b. Standard Hybrid: Slot 1 (Free) + Slot 2 (Paid != Slot 1 durch aktive Diversität, mit nativem google_search-Grounding)
-    std_seq = brain.get_sequence(BrainTier.STANDARD)
-    brain.update_sequence(
-        std_seq.model_copy(
-            update={
-                "search_tool_sequence": ["wikipedia_api"],
-                "paid_search_tool_sequence": ["wikipedia_api"],
-                "manual_override": True,
-            }
-        )
-    )
-    calls.clear()
-    res_std_paid = brain.ask("Aktueller Status Quantencomputer", tier=BrainTier.STANDARD)
-    assert res_std_paid.merge_strategy == "dual_merged"
-    paid_std_calls = [c for c in calls if c.get("api_key") == "AIzaSyPaidFrontierKey"]
-    assert paid_std_calls
-    assert paid_std_calls[0]["model"] != "gemini-4-hydrogen"
-    assert any(c.get("tools") == [{"type": "google_search"}] for c in paid_std_calls)
-
-    # 2c. Ist das 5.000/Mo Google-Search-Kontingent erschöpft ($35/1k!), verzichtet Paid Standard kostenbewusst auf Extra-Grounding
+    # 2c. Ist das 5.000/Mo Google-Search-Kontingent erschöpft ($35/1k!), verzichtet Paid kostenbewusst auf Extra-Grounding
     record_quota_usage(brain.repository, tool_counts={"gemini_google_search": 5000})
     calls.clear()
-    brain.ask("Aktueller Status Quantencomputer 2", tier=BrainTier.STANDARD)
+    brain.ask("Aktueller Status Quantencomputer 2", tier=BrainTier.PAID)
     paid_over_calls = [c for c in calls if c.get("api_key") == "AIzaSyPaidFrontierKey"]
     assert paid_over_calls
     assert not any(c.get("tools") == [{"type": "google_search"}] for c in paid_over_calls)
 
-    # 3. Free-Only (`free_only=True`) vs Hybrid-Deep nutzen getrennt Keys & Merging (compare_free_vs_paid entfernt)
+    # 3. Free (`BrainTier.FREE`) vs Paid (`BrainTier.PAID`) nutzen getrennt Keys & Merging (compare_free_vs_paid entfernt)
     assert not hasattr(brain, "compare_free_vs_paid")
-    res_free = brain.ask("Aktuelle KI Entwicklungen", tier=BrainTier.DEEP, free_only=True)
-    res_paid = brain.ask("Aktuelle KI Entwicklungen", tier=BrainTier.DEEP)
+    res_free = brain.ask("Aktuelle KI Entwicklungen", tier=BrainTier.FREE)
+    res_paid_2 = brain.ask("Aktuelle KI Entwicklungen", tier=BrainTier.PAID)
     assert "gemini-4-hydrogen" in res_free.model_used
     assert res_free.estimated_cost_usd == 0.0
-    assert res_paid.model_used == "gemini-3.8-flash + gemini-4-neon"
-    assert res_paid.budget_mode == "paid"
-    assert "AIzaSyFreeTestKey" in res_free.text or res_free.merge_strategy == "dual_merged"
-    assert "AIzaSyPaidFrontierKey" in res_paid.text or res_paid.merge_strategy == "dual_merged"
+    assert res_free.merge_strategy == "single"
+    assert res_paid_2.merge_strategy == "dual_merged"
+    assert res_paid_2.budget_mode in {"paid", "hybrid"}
 
     # 4. OpenRouter Paid Frontier Discovery kuratiert Top-Paid-Modelle sauber mit is_free=False
     or_payload = (
@@ -3318,17 +3267,17 @@ def test_v025_resilient_sync_empty_text_retry_paid_token_cost_and_90_day_log_ret
     from ai_brain.optimizer import optimize_tier_sequences
 
     seqs = optimize_tier_sequences(brain.list_models(), brain.list_tools(), {})
-    assert "gemini-4-hydrogen" in seqs[BrainTier.STANDARD].paid_model_sequence
-    assert seqs[BrainTier.STANDARD].paid_model_sequence[0] == "gemini-4-hydrogen"
+    assert "gemini-4-hydrogen" in seqs[BrainTier.PAID].paid_model_sequence
+    assert seqs[BrainTier.PAID].paid_model_sequence[0] == "gemini-4-hydrogen"
 
-    # 3. Hybrid-/Paid-Verbrauch (Tokens + USD-Kosten) wird im Ergebnis & Zugriffs-Log exakt protokolliert (free_only=True bleibt $0)
-    res_paid = brain.generate_text("Analysiere Quartalszahlen", tier=BrainTier.STANDARD)
+    # 3. Hybrid-/Paid-Verbrauch (Tokens + USD-Kosten) wird im Ergebnis & Zugriffs-Log exakt protokolliert (FREE bleibt $0)
+    res_paid = brain.generate_text("Analysiere Quartalszahlen", tier=BrainTier.PAID)
     # Slot 2 + Merge (oder Fallback) verbrauchen Paid-Tokens > 0 USD
     assert res_paid.input_tokens >= 2000
     assert res_paid.output_tokens >= 1000
     assert res_paid.estimated_cost_usd > 0.0
 
-    res_free = brain.generate_text("Kurzer Check", tier=BrainTier.FAST, free_only=True)
+    res_free = brain.generate_text("Kurzer Check", tier=BrainTier.FREE)
     assert res_free.estimated_cost_usd == 0.0
     assert res_free.input_tokens == 2000
 
@@ -3475,7 +3424,7 @@ def test_v026_automatic_basic_check_free_and_paid_best_pl(
         "variant_integrity",
         "search",
         "fetch_page",
-        "free_generate_text_fast",
+        "free_generate_text",
         "free_generate_structured",
         "free_ask",
     ]
@@ -3483,19 +3432,19 @@ def test_v026_automatic_basic_check_free_and_paid_best_pl(
     assert brain.repository.load_dashboard_state().latest_basic_check is not None
     assert brain.repository.load_dashboard_state().latest_basic_check.passed_count == 6
 
-    # 2. Hybrid Free+Paid Basic Check: 7 Checks (Core + Fast/Standard/Deep Dual-Merge) mit präzisem Kosten-Tracking
+    # 2. Hybrid Free+Paid Basic Check: 9 Checks (6 Free/Core + 3 Paid) mit präzisem Kosten-Tracking
     llm_calls.clear()
     report_paid = brain.run_basic_check(include_paid=True)
     assert report_paid.include_paid is True
-    assert len(report_paid.items) == 7
+    assert len(report_paid.items) == 9
     assert report_paid.failed_count == 0
     assert report_paid.skipped_count == 0
-    assert report_paid.passed_count == 7
+    assert report_paid.passed_count == 9
     assert report_paid.total_cost_usd > 0.0
     by_id = {it.check_id: it for it in report_paid.items}
-    assert "+" in by_id["hybrid_generate_text_fast"].model_used
-    assert "+" in by_id["hybrid_generate_text_deep"].model_used
-    assert by_id["hybrid_generate_text_deep"].estimated_cost_usd > 0.0
+    assert "+" in by_id["paid_generate_text"].model_used
+    assert "+" in by_id["paid_ask"].model_used
+    assert by_id["paid_generate_text"].estimated_cost_usd > 0.0
     assert by_id["search"].estimated_cost_usd == 0.0
 
     # 3. Vollständige Pipeline führt `basic_check` automatisch nach Optimize/Prune mit `include_paid=None` (auto) aus
@@ -3525,12 +3474,12 @@ def test_v026_automatic_basic_check_free_and_paid_best_pl(
     assert summary.executed_steps[-1] == "basic_check"
     assert summary.basic_check is not None
     assert summary.basic_check.include_paid is True
-    assert summary.basic_check.passed_count == 7
+    assert summary.basic_check.passed_count == 9
     assert summary.basic_check.failed_count == 0
     assert not summary.warnings
     lvl, fb_msg = format_pipeline_feedback(summary)
     assert lvl == "success"
-    assert "Basic Check (Hybrid): 7/7 OK" in fb_msg
+    assert "Basic Check (Hybrid): 9/9 OK" in fb_msg
 
     # 4. Fehler im Basic Check propagiert sauber in PipelineSummary.warnings & Warning-Feedback
     monkeypatch.setattr(
@@ -3724,9 +3673,9 @@ def test_v026_all_app_variants_hardening_matrix(
                 }
             )
         )
-    deep_seq = brain.get_sequence(BrainTier.DEEP)
+    paid_seq = brain.get_sequence(BrainTier.PAID)
     brain.update_sequence(
-        deep_seq.model_copy(
+        paid_seq.model_copy(
             update={
                 "search_tool_sequence": ["gemini_google_search", "yahoo_search"],
                 "extractor_tool_sequence": ["trafilatura_fetch"],
@@ -3739,34 +3688,34 @@ def test_v026_all_app_variants_hardening_matrix(
     )
 
     # 3a. Search mit 2 parallelen Tools (Free-First): Worker-Thread Grounding-Tokens werden sauber im Access-Log gespeichert
-    s_res = brain.search("KI Marktdaten", tier=BrainTier.DEEP)
+    s_res = brain.search("KI Marktdaten", tier=BrainTier.PAID)
     assert len(s_res.tools_executed) >= 2
     latest_s_log = brain.list_access_logs(limit=1)[0]
     assert latest_s_log.action == "search"
     assert latest_s_log.input_tokens >= 1000
     assert latest_s_log.estimated_cost_usd == 0.0
 
-    # 3b. Research-Bot Matrix: Hybrid Deep Ask (Dual Paid Slots + Merge + Parallel Extractors) + on_action
+    # 3b. Research-Bot Matrix: Hybrid Paid Ask (Dual Free+Paid Slots + Merge + Parallel Extractors) + on_action
     actions_seen: list[str] = []
     ask_paid = brain.ask(
         "Vergleiche KI Chips 2026",
-        tier="DEEP",  # Großbuchstaben-Tier wird sauber normalisiert
+        tier="PAID",  # Großbuchstaben-Tier wird sauber normalisiert
         on_action=actions_seen.append,
     )
-    assert ask_paid.model_used == "gemini-3.8-flash + gemini-4-neon"
+    assert "+" in ask_paid.model_used
     assert ask_paid.input_tokens >= 3000
-    assert ask_paid.estimated_cost_usd > 0.01
+    assert ask_paid.estimated_cost_usd > 0.0
     assert len(actions_seen) >= 2
 
     # 3c. News-Bot Matrix: `tier="auto"`, `free_only=True`, `maps_mode="off"`, `generate_text`
     brain.set_app_policy(
-        AppBrainPolicy(llm_tier=BrainTier.STANDARD, search_tier=BrainTier.FAST, allow_paid=False, maps_mode="off")
+        AppBrainPolicy(llm_tier=BrainTier.PAID, search_tier=BrainTier.FREE, allow_paid=False, maps_mode="off")
     )
     news_res = brain.generate_text("Fasse News zusammen", tier="auto", free_only=True)
-    assert news_res.tier == BrainTier.STANDARD
+    assert news_res.tier == BrainTier.PAID
     assert news_res.estimated_cost_usd == 0.0
 
-    # 3d. Alert-Bot Matrix: `generate_structured` (case-insensitive "FAST", `free_only=True`), `fetch_page`, empty URL guard
+    # 3d. Alert-Bot Matrix: `generate_structured` (Legacy "FAST" -> FREE, `free_only=True`), `fetch_page`, empty URL guard
     alert_obj, alert_model = brain.generate_structured("Bewerte Meldung", _AlertItem, tier="FAST", free_only=True)
     assert alert_obj.headline == "Marktupdate" and alert_obj.score == 9 and bool(alert_model)
     fetched = brain.fetch_page("https://example.org/news", allow_paid=None)
@@ -3881,7 +3830,7 @@ def test_v027_latency_aware_power_and_pl_scores_and_per_query_costs() -> None:
         name="Gemini 4 Neon",
         provider=ModelProvider.GOOGLE_GEMINI,
         model_id="gemini-4-neon",
-        tier_hint=BrainTier.DEEP,
+        tier_hint=BrainTier.PAID,
         is_free=False,
         last_latency_ms=0,
     )
@@ -3892,7 +3841,7 @@ def test_v027_latency_aware_power_and_pl_scores_and_per_query_costs() -> None:
     assert compute_model_power_score(fast_neon) > compute_model_power_score(untested)
     assert compute_model_power_score(untested) > compute_model_power_score(slow_neon)
 
-    for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
+    for tier in (BrainTier.FREE, BrainTier.PAID):
         assert compute_paid_value_score(fast_neon, tier) > compute_paid_value_score(untested, tier)
         assert compute_paid_value_score(untested, tier) > compute_paid_value_score(slow_neon, tier)
 
@@ -3902,7 +3851,7 @@ def test_v027_latency_aware_power_and_pl_scores_and_per_query_costs() -> None:
         name="Gemini 4 Carbon",
         provider=ModelProvider.GOOGLE_GEMINI,
         model_id="gemini-4-carbon",
-        tier_hint=BrainTier.DEEP,
+        tier_hint=BrainTier.PAID,
         is_free=False,
     )
     free_gemma = AIModelSpec(
@@ -3910,7 +3859,7 @@ def test_v027_latency_aware_power_and_pl_scores_and_per_query_costs() -> None:
         name="Gemma 4 31B",
         provider=ModelProvider.GOOGLE_GEMINI,
         model_id="gemma-4-31b-it",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         is_free=True,
     )
     assert estimate_cost_per_query_usd(carbon) == 0.032
@@ -3994,16 +3943,16 @@ def test_v028_hybrid_free_503_paid_verification_sequencing_and_free_first_failov
     assert not ({"gemini-4-hydrogen", "gemini-3.8-flash", "gemma-4-31b-it"} & set(rem_m))
 
     seqs = optimize_tier_sequences(brain.list_models(), brain.list_tools(), {})
-    assert seqs[BrainTier.STANDARD].paid_model_sequence[0] == "gemini-4-hydrogen"
-    assert "gemini-3.8-flash" in seqs[BrainTier.FAST].paid_model_sequence
+    assert seqs[BrainTier.PAID].paid_model_sequence[0] == "gemini-4-hydrogen"
+    assert seqs[BrainTier.FREE].paid_model_sequence == []
     # Free-Sequencing: aktuell OK-Modelle zuerst, temporär 503-busy Modelle bleiben als Fallback erhalten
-    free_std = seqs[BrainTier.STANDARD].model_sequence
-    assert "gemini-4-hydrogen" in free_std
-    assert free_std.index("gemini-3.5-flash-lite") < free_std.index("gemini-4-hydrogen")
+    free_seq = seqs[BrainTier.FREE].model_sequence
+    assert "gemini-4-hydrogen" in free_seq
+    assert free_seq.index("gemini-3.5-flash-lite") < free_seq.index("gemini-4-hydrogen")
 
-    # 3. Hybrider Ablauf (Fast & Standard): Slot 2 Paid nutzt Paid-Key direkt; Fast-Fallback-Single schwenkt bei 503 auf Paid!
+    # 3. Hybrider Paid-Ablauf: Slot 2 Paid nutzt Paid-Key direkt auch bei Free-503!
     calls.clear()
-    res_failover = brain.generate_text("Test 503 Failover", tier=BrainTier.STANDARD)
+    res_failover = brain.generate_text("Test 503 Failover", tier=BrainTier.PAID)
     assert "gemini-4-hydrogen" in res_failover.model_used
     assert res_failover.estimated_cost_usd > 0.0
     assert ("AIzaSyHybridPaid", "gemini-4-hydrogen") in calls
@@ -4014,15 +3963,19 @@ def test_v028_hybrid_free_503_paid_verification_sequencing_and_free_first_failov
     for seq in optimize_tier_sequences(brain.list_models(), brain.list_tools(), {}).values():
         brain.update_sequence(seq)
     calls.clear()
-    res_free_saved = brain.generate_text("Test Free-First", tier=BrainTier.STANDARD)
+    res_free_saved = brain.generate_text("Test Free-First", tier=BrainTier.PAID)
     assert "gemini-4-hydrogen" in res_free_saved.model_used
     assert ("AIzaSyHybridFree", "gemini-4-hydrogen") in calls
 
-    # 5. Bei free_only=True darf trotz 503 NIEMALS der Paid-Key genutzt werden!
+    # 5. Bei tier=BrainTier.FREE oder free_only=True darf trotz 503 NIEMALS der Paid-Key genutzt werden!
     free_503_models.add("gemini-4-hydrogen")
     calls.clear()
-    res_strict_free = brain.generate_text("Strikt Free", tier=BrainTier.STANDARD, free_only=True)
+    res_strict_free = brain.generate_text("Strikt Free", tier=BrainTier.FREE)
     assert res_strict_free.estimated_cost_usd == 0.0
+    assert all(k == "AIzaSyHybridFree" for k, _ in calls)
+    calls.clear()
+    res_strict_paid_free_only = brain.generate_text("Strikt Free via Flag", tier=BrainTier.PAID, free_only=True)
+    assert res_strict_paid_free_only.estimated_cost_usd == 0.0
     assert all(k == "AIzaSyHybridFree" for k, _ in calls)
     brain.close()
 
@@ -4138,8 +4091,8 @@ def test_v030_video_analysis_structured_text_failover_cleanup_and_caller(
             brain.analyze_video_structured(video_file, "Prompt", _SampleSchema, mime_type="text/plain")
         assert uploads_by_key == []
 
-        # 3. Structured Video-Analyse mit `free_only=True` ($0), Upload-Reuse bei Model-Fallback & Cleanup
-        brain.set_app_policy(AppBrainPolicy(llm_tier=BrainTier.FAST, allow_paid=False))
+        # 3. Structured Video-Analyse im Modus `FREE` ($0), Upload-Reuse bei Model-Fallback & Cleanup
+        brain.set_app_policy(AppBrainPolicy(llm_tier=BrainTier.FREE, allow_paid=False))
         parsed, model_used = brain.analyze_video_structured(
             video_file,
             "Erstelle Metadaten",
@@ -4167,17 +4120,17 @@ def test_v030_video_analysis_structured_text_failover_cleanup_and_caller(
         assert v_log.budget_mode == "free"
         assert v_log.estimated_cost_usd == 0.0
 
-        # 4. Cleanup auch bei FAILED File-Processing (Free-Upload + Paid-Fallback-Upload werden beide bereinigt)
+        # 4. Cleanup auch bei FAILED File-Processing (Free-Slot + Paid-Slot Uploads in PAID werden beide bereinigt)
         uploads_by_key.clear()
         deletes_by_key.clear()
         fail_processing["active"] = True
         with pytest.raises(BrainProviderError):
-            brain.analyze_video_structured(video_file, "Fail", _SampleSchema, tier=BrainTier.FAST)
+            brain.analyze_video_structured(video_file, "Fail", _SampleSchema, tier=BrainTier.PAID)
         assert len(uploads_by_key) == 2
         assert set(deletes_by_key) == set(uploads_by_key)
         fail_processing["active"] = False
 
-        # 5. Fast: Free-First -> Paid-503-Failover + Cleanup beider Uploads + USD-Kostenlog
+        # 5. Paid-Modus: Free-503-Ausfall in Slot 1 -> Slot 2 Paid übernimmt nahtlos + Cleanup beider Uploads + USD-Kostenlog
         uploads_by_key.clear()
         deletes_by_key.clear()
         interactions_by_key.clear()
@@ -4186,7 +4139,7 @@ def test_v030_video_analysis_structured_text_failover_cleanup_and_caller(
             video_file,
             "Analyse bei 503",
             _SampleSchema,
-            tier=BrainTier.FAST,
+            tier=BrainTier.PAID,
         )
         assert paid_obj.score == 92
         assert paid_model.startswith("gemini-")
@@ -4197,11 +4150,11 @@ def test_v030_video_analysis_structured_text_failover_cleanup_and_caller(
         assert paid_log.budget_mode == "paid"
         assert paid_log.estimated_cost_usd > 0.0
 
-        # 6. Freie Text-Videoanalyse (`analyze_video_text` mit `free_only=True`)
+        # 6. Freie Text-Videoanalyse (`analyze_video_text` im Modus `FREE`)
         free_503_all["active"] = False
         uploads_by_key.clear()
         deletes_by_key.clear()
-        txt_res = brain.analyze_video_text(video_file, "Beschreibe den Clip", tier=BrainTier.FAST, free_only=True)
+        txt_res = brain.analyze_video_text(video_file, "Beschreibe den Clip", tier=BrainTier.FREE)
         assert "Video summary via gemini-" in txt_res.text
         assert txt_res.input_tokens > 0 and txt_res.output_tokens > 0
         assert txt_res.estimated_cost_usd == 0.0
@@ -4257,29 +4210,62 @@ def test_v033_video_priority_cooldown_thinking_budget_and_details_telemetry(
     fresh_ts = (now - datetime.timedelta(minutes=3)).isoformat()
 
     repo = create_brain_repository(sqlite_path=tmp_path / "v033_video.db")
-    # Text-Sequenz absichtlich ungünstig sortieren (Flash-Lite vor 3.8-Flash / 4-Hydrogen)
-    for tier_val in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
-        repo.upsert_sequence(
-            TierSequenceConfig(
-                tier=tier_val,
-                model_sequence=[
-                    "gemini-3.5-flash-lite",
-                    "gemini-3.6-flash",
-                    "gemini-4-hydrogen",
-                    "gemini-3.8-flash",
-                ],
-                paid_model_sequence=[
-                    "gemini-4-neon",
-                    "gemini-4-argon",
-                    "gemini-4-hydrogen",
-                    "gemini-3.8-flash",
-                    "gemini-3.6-flash",
-                    "gemini-3.5-flash-lite",
-                ],
-            )
+    # Grundsequenzen explizit definieren (Medien-Sequenzen folgen ab v0.44.0 direkt der gewählten Grundsequenz!)
+    repo.upsert_sequence(
+        TierSequenceConfig(
+            tier=BrainTier.FREE,
+            model_sequence=[
+                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+            ],
+            slot1_model_sequence=[
+                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+            ],
+            slot1_uses_paid=False,
+            slot2_uses_paid=False,
         )
+    )
+    repo.upsert_sequence(
+        TierSequenceConfig(
+            tier=BrainTier.PAID,
+            model_sequence=[
+                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+            ],
+            paid_model_sequence=[
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+            ],
+            slot1_model_sequence=[
+                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+            ],
+            slot2_model_sequence=[
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+            ],
+            merge_model_sequence=["gemini-3.8-flash", "gemini-4-hydrogen"],
+            slot1_uses_paid=False,
+            slot2_uses_paid=True,
+        )
+    )
 
-    # 1. Free-Tier: abgelaufener 429-Cooldown auf gemini-3.8-flash -> bleibt #1 vor 4-hydrogen, 3.6-flash, 3.5-flash-lite
+    # 1. Free-Tier: abgelaufener 429-Cooldown auf gemini-3.8-flash -> bleibt #1 entlang Free-Grundsequenz
     m38 = repo.get_model("gemini-3.8-flash")
     m4h = repo.get_model("gemini-4-hydrogen")
     m36 = repo.get_model("gemini-3.6-flash")
@@ -4300,23 +4286,23 @@ def test_v033_video_priority_cooldown_thinking_budget_and_details_telemetry(
         gemini_free_api_key="AIzaSyV033Free",
         gemini_paid_api_key="AIzaSyV033Paid",
     )
-    free_std = _select_video_candidates(
+    free_candidates = _select_video_candidates(
         repo,
         secrets_both,
-        BrainTier.STANDARD,
+        BrainTier.FREE,
         allow_paid=False,
         require_structured=True,
         usage_state=None,
         now=now,
     )
-    free_std_ids = [m.id for m in free_std]
-    assert free_std_ids[:4] == [
+    free_ids = [m.id for m in free_candidates]
+    assert free_ids[:4] == [
         "gemini-3.8-flash",
         "gemini-4-hydrogen",
         "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
     ]
-    assert "gemini-4-neon" not in free_std_ids
+    assert "gemini-4-neon" not in free_ids
 
     # 2a. Frischer 429-Cooldown (3 Min alt) im strikten Free-Modus: gesunde Modelle zuerst
     repo.upsert_model(
@@ -4329,7 +4315,7 @@ def test_v033_video_priority_cooldown_thinking_budget_and_details_telemetry(
         for m in _select_video_candidates(
             repo,
             secrets_both,
-            BrainTier.STANDARD,
+            BrainTier.FREE,
             allow_paid=False,
             require_structured=True,
             usage_state=None,
@@ -4339,22 +4325,20 @@ def test_v033_video_priority_cooldown_thinking_budget_and_details_telemetry(
     assert free_fresh[0] == "gemini-4-hydrogen"
     assert free_fresh.index("gemini-3.5-flash-lite") < free_fresh.index("gemini-3.8-flash")
 
-    # 2b. Mit allow_paid=True & Paid-Key bleibt gemini-3.8-flash trotz frischem Free-429 auf #1 (Paid-P/L!)
-    paid_std_ids = [
+    # 2b. Im PAID-Modus folgt die Kandidatenliste der Paid-Grundsequenz inkl. gemini-4-neon
+    paid_ids = [
         m.id
         for m in _select_video_candidates(
             repo,
             secrets_both,
-            BrainTier.STANDARD,
+            BrainTier.PAID,
             allow_paid=True,
             require_structured=True,
             usage_state=None,
             now=now,
         )
     ]
-    assert paid_std_ids[:3] == ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.6-flash"]
-    assert "gemini-4-neon" not in paid_std_ids
-    assert "gemini-4-argon" not in paid_std_ids
+    assert paid_ids[:3] == ["gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash"]
 
     # 2c. Permanenter 404-Fehler verbannt gemini-3.8-flash dauerhaft ans Ende
     repo.upsert_model(
@@ -4371,51 +4355,54 @@ def test_v033_video_priority_cooldown_thinking_budget_and_details_telemetry(
         for m in _select_video_candidates(
             repo,
             secrets_both,
-            BrainTier.STANDARD,
+            BrainTier.PAID,
             allow_paid=True,
             require_structured=True,
             usage_state=None,
             now=now,
         )
     ]
-    assert perm_ids[0] == "gemini-4-hydrogen"
+    assert perm_ids[0] == "gemini-4-neon"
     assert perm_ids[-1] == "gemini-3.8-flash"
 
-    # 3. Paid DEEP priorisiert gemini-4-neon / gemini-4-argon vor 4-hydrogen & 3.8-flash
+    # 3. Nach Wiederherstellung bleibt PAID-Reihenfolge strikt synchron zur Grundsequenz
     repo.upsert_model(m38.model_copy(update={"last_status": ProbeStatus.OK, "last_error": ""}))
-    paid_deep_ids = [
+    paid_restored_ids = [
         m.id
         for m in _select_video_candidates(
             repo,
             secrets_both,
-            BrainTier.DEEP,
+            BrainTier.PAID,
             allow_paid=True,
             require_structured=True,
             usage_state=None,
             now=now,
         )
     ]
-    assert paid_deep_ids[:3] == [
+    assert paid_restored_ids[:3] == [
         "gemini-4-neon",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
     ]
 
-    # 4. Schlankeres Thinking-Budget exklusiv für video=True, structured=True (Text bleibt unverändert)
-    assert resolve_thinking_level(m36, BrainTier.FAST, structured=True, video=True) == "minimal"
-    assert resolve_thinking_level(m38, BrainTier.FAST, structured=True, video=True) == "low"
-    assert resolve_thinking_level(m4h, BrainTier.STANDARD, structured=True, video=True) == "low"
-    assert resolve_thinking_level(m38, BrainTier.STANDARD, structured=True, video=True) == "low"
-    assert resolve_thinking_level(m4h, BrainTier.STANDARD, structured=True, video=False) == "medium"
+    # 4. Schlankeres Thinking-Budget für video=True, structured=True (Text nutzt medium/high je nach Modus)
+    assert resolve_thinking_level(m36, BrainTier.FREE, structured=True, video=True) == "low"
+    assert resolve_thinking_level(m38, BrainTier.FREE, structured=True, video=True) == "low"
+    assert resolve_thinking_level(m4h, BrainTier.PAID, allow_paid=True, structured=True, video=True) == "low"
+    assert resolve_thinking_level(m4h, BrainTier.FREE, structured=True, video=False) == "medium"
     assert (
-        resolve_thinking_level(m4n, BrainTier.DEEP, allow_paid=True, structured=True, video=True)
+        resolve_thinking_level(m4n, BrainTier.PAID, allow_paid=True, structured=True, video=True)
+        == "low"
+    )
+    assert (
+        resolve_thinking_level(m4n, BrainTier.PAID, allow_paid=True, structured=True, video=False)
         == "medium"
     )
     assert (
-        resolve_thinking_level(m4n, BrainTier.DEEP, allow_paid=True, structured=True, video=False)
+        resolve_thinking_level(m4n, BrainTier.PAID, allow_paid=True, structured=False, video=False)
         == "high"
     )
-    assert build_inference_generation_config(m4h, BrainTier.STANDARD, structured=True, video=True) == {
+    assert build_inference_generation_config(m4h, BrainTier.PAID, allow_paid=True, structured=True, video=True) == {
         "thinking_level": "low"
     }
 
@@ -4475,13 +4462,12 @@ def test_v033_video_priority_cooldown_thinking_budget_and_details_telemetry(
             clip_path,
             "Analysiere Clip",
             _SampleSchema,
-            tier=BrainTier.STANDARD,
-            free_only=True,
+            tier=BrainTier.FREE,
         )
         assert isinstance(free_res, BrainVideoResult)
         assert free_res.parsed == _SampleSchema(topic="Berlin Clip", score=97)
         assert free_res.model_used == "gemini-3.8-flash"
-        assert free_res.tier == BrainTier.STANDARD
+        assert free_res.tier == BrainTier.FREE
         assert free_res.budget_mode == "free"
         assert free_res.thinking_level == "low"
         assert free_res.input_tokens == 1800
@@ -4493,20 +4479,20 @@ def test_v033_video_priority_cooldown_thinking_budget_and_details_telemetry(
 
         # Abwärtskompatibles Tupel bleibt identisch
         compat_obj, compat_model = brain.analyze_video_structured(
-            clip_path, "Analysiere Clip", _SampleSchema, tier=BrainTier.STANDARD, free_only=True
+            clip_path, "Analysiere Clip", _SampleSchema, tier=BrainTier.FREE
         )
         assert compat_obj == free_res.parsed
         assert compat_model == "gemini-3.8-flash"
 
-        # Free-503 -> Paid-Failover liefert budget_mode="paid" & USD-Kosten direkt zurück
+        # Paid-Modus: Free-503 in Slot 1 -> Slot 2 Paid übernimmt mit budget_mode="paid" & USD-Kosten
         free_fails_503["active"] = True
         paid_res = brain.analyze_video_structured_with_details(
             clip_path,
             "Analysiere Clip",
             _SampleSchema,
-            tier=BrainTier.FAST,
+            tier=BrainTier.PAID,
         )
-        assert paid_res.model_used == "gemini-3.8-flash"
+        assert paid_res.model_used == "gemini-4-neon"
         assert paid_res.budget_mode == "paid"
         assert paid_res.thought_tokens == 77
         assert paid_res.estimated_cost_usd > 0.0
@@ -4582,25 +4568,25 @@ def test_v035_general_telemetry_thought_tokens_budget_mode_and_structured_detail
     clip_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 64)
 
     with ai_brain.connect(fleet_key, caller="News-Bot", sqlite_path=db_file) as brain:
-        # 1. Free generate_text & ask (via free_only=True) -> budget_mode="free", thought_tokens=45
-        txt_free = brain.generate_text("Kurztest", tier=BrainTier.STANDARD, free_only=True)
+        # 1. Free generate_text & ask -> budget_mode="free", thought_tokens=45
+        txt_free = brain.generate_text("Kurztest", tier=BrainTier.FREE)
         assert isinstance(txt_free, BrainGenerationResult)
         assert txt_free.budget_mode == "free"
         assert txt_free.thought_tokens == 45
         assert txt_free.estimated_cost_usd == 0.0
 
-        ask_free = brain.ask("Was gibt es Neues?", tier=BrainTier.STANDARD, free_only=True)
+        ask_free = brain.ask("Was gibt es Neues?", tier=BrainTier.FREE)
         assert ask_free.budget_mode == "free"
         assert ask_free.thought_tokens == 45
         assert ask_free.estimated_cost_usd == 0.0
 
         # 2. generate_structured_with_details (Free) + Rückwärtskompatibilität von generate_structured
         struct_free = brain.generate_structured_with_details(
-            "Strukturiere", _SampleSchema, tier=BrainTier.STANDARD, free_only=True
+            "Strukturiere", _SampleSchema, tier=BrainTier.FREE
         )
         assert isinstance(struct_free, BrainStructuredResult)
         assert struct_free.parsed == _SampleSchema(topic="Agenten", score=94)
-        assert struct_free.tier == BrainTier.STANDARD
+        assert struct_free.tier == BrainTier.FREE
         assert struct_free.budget_mode == "free"
         assert struct_free.thinking_level == "medium"
         assert struct_free.input_tokens == 900
@@ -4610,20 +4596,20 @@ def test_v035_general_telemetry_thought_tokens_budget_mode_and_structured_detail
         assert struct_free.latency_ms >= 0
 
         compat_obj, compat_model = brain.generate_structured(
-            "Strukturiere", _SampleSchema, tier=BrainTier.STANDARD, free_only=True
+            "Strukturiere", _SampleSchema, tier=BrainTier.FREE
         )
         assert compat_obj == struct_free.parsed
         assert compat_model == struct_free.model_used
 
-        # 3. Hybrid Standard & Free-503 -> Paid-Failover bei generate_text & generate_structured_with_details
+        # 3. Paid-Modus & Free-503 -> Paid-Slot übernimmt bei generate_text & generate_structured_with_details
         free_503["active"] = True
-        txt_paid = brain.generate_text("Paid-Failover", tier=BrainTier.STANDARD)
+        txt_paid = brain.generate_text("Paid-Failover", tier=BrainTier.PAID)
         assert txt_paid.budget_mode == "paid"
         assert txt_paid.thought_tokens == 45
         assert txt_paid.estimated_cost_usd > 0.0
 
         struct_paid = brain.generate_structured_with_details(
-            "Paid-Struct", _SampleSchema, tier=BrainTier.STANDARD
+            "Paid-Struct", _SampleSchema, tier=BrainTier.PAID
         )
         assert struct_paid.budget_mode == "paid"
         assert struct_paid.thought_tokens == 45
@@ -4633,30 +4619,22 @@ def test_v035_general_telemetry_thought_tokens_budget_mode_and_structured_detail
         # 4. BrainVideoResult erbt sauber von BrainStructuredResult
         free_503["active"] = False
         vid_res = brain.analyze_video_structured_with_details(
-            clip_path, "Video", _SampleSchema, tier=BrainTier.STANDARD, free_only=True
+            clip_path, "Video", _SampleSchema, tier=BrainTier.FREE
         )
         assert isinstance(vid_res, BrainVideoResult)
         assert isinstance(vid_res, BrainStructuredResult)
 
 
-
-
-
-
-
-
-
 def test_v036_blended_tiers_parallel_dual_merge_diversity_and_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verifiziert v0.36.0: Hybrid Free+Paid Dual-Execution, aktive Diversität, Smart-Merge & Guards."""
+    """Verifiziert 2-Modus-Architektur: FREE ($0 Single-Sequenz) & PAID (Dual-Slot + aktive Diversität + Smart-Merge)."""
     from ai_brain.exceptions import BrainProviderError
     from ai_brain.merger import (
         SlotOutcome,
         merge_text_outcomes,
     )
     from ai_brain.models import AppBrainPolicy, BrainCitation, BrainFetchedPage
-    from ai_brain.pricing import DEEP_CHEAP_PAID_MIN_CAPABILITY, estimate_model_capability
 
     db_file = tmp_path / "v036_dual_merge.db"
     secrets = BrainSecrets(
@@ -4666,15 +4644,17 @@ def test_v036_blended_tiers_parallel_dual_merge_diversity_and_guards(
     repo = create_brain_repository(sqlite_path=db_file)
     brain = AIWebsearchBrain.for_dashboard(repo, secrets)
 
-    # 1. Aktive Diversität & Deep-Schwellwert (>= 82) in Sequenzen
+    # 1. FREE ist strikt Single-Slot ($0), PAID nutzt Dual-Slot mit aktiver Diversität + Merge
     seqs = brain.list_sequences()
-    for tier in (BrainTier.FAST, BrainTier.STANDARD, BrainTier.DEEP):
-        seq = seqs[tier]
-        assert seq.slot1_model_sequence and seq.slot2_model_sequence and seq.merge_model_sequence
-        if len(seq.slot2_model_sequence) > 1 or seq.slot2_model_sequence[0] != seq.slot1_model_sequence[0]:
-            assert seq.slot1_model_sequence[0] != seq.slot2_model_sequence[0]
-    deep_s1 = brain.get_model(seqs[BrainTier.DEEP].slot1_model_sequence[0])
-    assert deep_s1 is not None and estimate_model_capability(deep_s1) >= DEEP_CHEAP_PAID_MIN_CAPABILITY
+    assert set(seqs.keys()) == {BrainTier.FREE, BrainTier.PAID}
+    free_seq = seqs[BrainTier.FREE]
+    assert free_seq.slot1_model_sequence and not free_seq.slot2_model_sequence and not free_seq.paid_model_sequence
+    assert free_seq.slot1_uses_paid is False and free_seq.slot2_uses_paid is False
+
+    paid_seq = seqs[BrainTier.PAID]
+    assert paid_seq.slot1_model_sequence and paid_seq.slot2_model_sequence and paid_seq.merge_model_sequence
+    if len(paid_seq.slot2_model_sequence) > 1 or paid_seq.slot2_model_sequence[0] != paid_seq.slot1_model_sequence[0]:
+        assert paid_seq.slot1_model_sequence[0] != paid_seq.slot2_model_sequence[0]
 
     seen_calls: list[dict[str, Any]] = []
     search_counter = {"count": 0}
@@ -4758,24 +4738,32 @@ def test_v036_blended_tiers_parallel_dual_merge_diversity_and_guards(
     monkeypatch.setattr("ai_brain.execution.execute_search_tool", _fake_search)
     monkeypatch.setattr("ai_brain.execution.execute_extractor_tool", _fake_scrape)
 
-    # 2. Fast, Standard & Deep Dual-Merge (Text + Structured + Ask inkl. einmaliger Tool-Ausführung)
-    res_fast = brain.generate_text("Schnelle Analyse", tier=BrainTier.FAST)
-    assert res_fast.merge_strategy == "dual_merged"
-    assert res_fast.slot_results_count == 2
-    assert "+" in res_fast.model_used
-    assert res_fast.budget_mode == "hybrid"
+    # 2. FREE (Single $0) vs PAID (Dual-Merge Text + Structured + Ask inkl. einmaliger Tool-Ausführung)
+    seen_calls.clear()
+    res_free = brain.generate_text("Kostenfreie Analyse", tier=BrainTier.FREE)
+    assert res_free.merge_strategy == "single"
+    assert res_free.slot_results_count == 1
+    assert res_free.budget_mode == "free"
+    assert res_free.estimated_cost_usd == 0.0
+    assert all(c["api_key"] == "AIzaSyV036Free" for c in seen_calls)
 
-    res_std = brain.generate_structured_with_details("Struktur", _SampleSchema, tier=BrainTier.STANDARD)
-    assert res_std.merge_strategy == "dual_merged"
-    assert res_std.parsed.topic == "MergedTopic"
-    assert res_std.parsed.score == 99
+    res_paid_txt = brain.generate_text("Bezahlte Dual-Analyse", tier=BrainTier.PAID)
+    assert res_paid_txt.merge_strategy == "dual_merged"
+    assert res_paid_txt.slot_results_count == 2
+    assert "+" in res_paid_txt.model_used
+    assert res_paid_txt.budget_mode == "hybrid"
+
+    res_paid_struct = brain.generate_structured_with_details("Struktur", _SampleSchema, tier=BrainTier.PAID)
+    assert res_paid_struct.merge_strategy == "dual_merged"
+    assert res_paid_struct.parsed.topic == "MergedTopic"
+    assert res_paid_struct.parsed.score == 99
 
     search_counter["count"] = 0
     scrape_counter["count"] = 0
-    # Stelle genau 1 Suchtool ein um einmaligen Aufruf in Standard-Ask zu verifizieren
-    std_seq = brain.get_sequence(BrainTier.STANDARD)
+    # Stelle genau 1 Suchtool ein um einmaligen Aufruf in Paid-Ask zu verifizieren
+    paid_seq_cfg = brain.get_sequence(BrainTier.PAID)
     brain.update_sequence(
-        std_seq.model_copy(
+        paid_seq_cfg.model_copy(
             update={
                 "search_tool_sequence": ["wikipedia_api"],
                 "max_search_tools": 1,
@@ -4784,43 +4772,43 @@ def test_v036_blended_tiers_parallel_dual_merge_diversity_and_guards(
             }
         )
     )
-    res_ask = brain.ask("Vergleiche Architektur", tier=BrainTier.STANDARD, use_maps=False)
+    res_ask = brain.ask("Vergleiche Architektur", tier=BrainTier.PAID, use_maps=False)
     assert res_ask.merge_strategy == "dual_merged"
     assert search_counter["count"] == 1
     assert scrape_counter["count"] == 1
 
-    # 3. Legacy allow_paid=False & AppBrainPolicy(allow_paid=False) werden ignoriert; free_only=True erzwingt $0
+    # 3. Policy mit PAID ignoriert altes allow_paid=False; free_only=True oder FREE erzwingt strikt $0
     seen_calls.clear()
-    brain.set_app_policy(AppBrainPolicy(llm_tier=BrainTier.FAST, allow_paid=False))
+    brain.set_app_policy(AppBrainPolicy(llm_tier=BrainTier.PAID, allow_paid=False))
     res_legacy_ignored = brain.generate_text("Legacy Test", tier="auto", allow_paid=False)
     assert res_legacy_ignored.merge_strategy == "dual_merged"
     assert any(c["api_key"] == "AIzaSyV036Paid" for c in seen_calls)
 
     seen_calls.clear()
-    res_strict_free = brain.generate_text("Nur Free Test", tier=BrainTier.DEEP, free_only=True)
+    res_strict_free = brain.generate_text("Nur Free Test", tier=BrainTier.PAID, free_only=True)
     assert res_strict_free.estimated_cost_usd == 0.0
     assert res_strict_free.budget_mode == "free"
     assert all(c["api_key"] == "AIzaSyV036Free" for c in seen_calls)
-    assert res_strict_free.merge_strategy == "dual_merged"
-    assert res_strict_free.slot_results_count == 2
+    assert res_strict_free.merge_strategy == "single"
+    assert res_strict_free.slot_results_count == 1
 
     # 4. Qualitäts-Guard, Identisch-Fast-Path & Verlustfreier Merge-Fallback
     empty_slot2["active"] = True
     seen_calls.clear()
-    res_guard = brain.generate_text("Guard Test", tier=BrainTier.STANDARD)
+    res_guard = brain.generate_text("Guard Test", tier=BrainTier.PAID)
     assert res_guard.merge_strategy == "dual_guard_slot1"
     assert not any("--- Antwort A" in c["prompt"] for c in seen_calls)
     empty_slot2["active"] = False
 
     identical_mode["active"] = True
     seen_calls.clear()
-    res_ident = brain.generate_text("Identisch Test", tier=BrainTier.STANDARD)
+    res_ident = brain.generate_text("Identisch Test", tier=BrainTier.PAID)
     assert res_ident.merge_strategy == "dual_identical"
     assert not any("--- Antwort A" in c["prompt"] for c in seen_calls)
     identical_mode["active"] = False
 
     merge_fails["active"] = True
-    res_fallback = brain.generate_text("Merge Failure Test", tier=BrainTier.DEEP)
+    res_fallback = brain.generate_text("Merge Failure Test", tier=BrainTier.PAID)
     assert res_fallback.merge_strategy == "dual_fallback_slot2"
     assert res_fallback.text.startswith("Antwort (Paid")
     merge_fails["active"] = False
@@ -4832,7 +4820,7 @@ def test_v036_blended_tiers_parallel_dual_merge_diversity_and_guards(
         None,
         original_prompt="Q",
         runner=brain._runner,  # noqa: SLF001
-        tier=BrainTier.FAST,
+        tier=BrainTier.FREE,
         merge_candidates=[],
     )
     assert single_merged.merge_strategy == "single" and single_merged.text == "Einziger Treffer"
@@ -4842,22 +4830,20 @@ def test_v036_blended_tiers_parallel_dual_merge_diversity_and_guards(
             None,
             original_prompt="Q",
             runner=brain._runner,  # noqa: SLF001
-            tier=BrainTier.FAST,
+            tier=BrainTier.FREE,
             merge_candidates=[],
             prior_warnings=["Boom"],
         )
 
-    # 6. Ohne Paid-Key läuft auch Standard als 1-Slot-$0 und Deep als 2-Free-$0 Ensemble
+    # 6. Ohne Paid-Key fällt auch PAID verlustfrei auf Free-Single-Slot ($0) zurück
     brain_free_only = AIWebsearchBrain.for_dashboard(
         create_brain_repository(sqlite_path=":memory:"),
         BrainSecrets(gemini_free_api_key="AIzaSyV036Free"),
     )
     seen_calls.clear()
-    res_std_no_paid = brain_free_only.generate_text("Ohne Paid Key", tier=BrainTier.STANDARD)
-    assert res_std_no_paid.slot_results_count == 1 and res_std_no_paid.estimated_cost_usd == 0.0
-    res_deep_no_paid = brain_free_only.generate_text("Deep Ohne Paid Key", tier=BrainTier.DEEP)
-    assert res_deep_no_paid.slot_results_count == 2 and res_deep_no_paid.estimated_cost_usd == 0.0
-    assert res_deep_no_paid.budget_mode == "free"
+    res_paid_no_key = brain_free_only.generate_text("Ohne Paid Key", tier=BrainTier.PAID)
+    assert res_paid_no_key.slot_results_count == 1 and res_paid_no_key.estimated_cost_usd == 0.0
+    assert res_paid_no_key.budget_mode == "free"
     brain_free_only.close()
     brain.close()
 
@@ -4951,51 +4937,51 @@ def test_v036_multimodal_audio_image_video_tiers_inline_vs_files_and_generation_
     with pytest.raises(BrainValidationError):
         brain.analyze_audio_structured(b"abc", "Prompt", _SampleSchema, mime_type="application/pdf")
 
-    # 2. Inline-Transport <= 20 MiB fuer Image (Path & image/jpg Normalisierung) & Audio (Bytes): 0 Files-API Uploads!
-    fast_img = brain.analyze_image_structured_with_details(
-        img_path, "Lies Diagramm", _SampleSchema, mime_type="image/jpg", tier=BrainTier.FAST
+    # 2. Inline-Transport <= 20 MiB fuer Image (Path & image/jpg Normalisierung) im FREE-Modus ($0, 0 Uploads!)
+    free_img = brain.analyze_image_structured_with_details(
+        img_path, "Lies Diagramm", _SampleSchema, mime_type="image/jpg", tier=BrainTier.FREE
     )
-    assert isinstance(fast_img, BrainMediaResult)
-    assert fast_img.media_kind == MediaKind.IMAGE
-    assert fast_img.merge_strategy == "single"
-    assert fast_img.estimated_cost_usd == 0.0
+    assert isinstance(free_img, BrainMediaResult)
+    assert free_img.media_kind == MediaKind.IMAGE
+    assert free_img.merge_strategy == "single"
+    assert free_img.estimated_cost_usd == 0.0
     assert uploads == []
     assert interactions[-1]["input"][0]["type"] == "image"
     assert interactions[-1]["input"][0]["mime_type"] == "image/jpeg"
     assert "data" in interactions[-1]["input"][0]
 
-    # Fast Audio Free-429 -> automatischer Paid-Fallback (single)
+    # PAID Audio bei Free-429 in Slot 1 -> Slot 2 Paid übernimmt nahtlos (ohne Files-Upload)
     fail_fast_free["active"] = True
-    fast_audio_bytes = brain.analyze_audio_text(b"RIFFWAVE", "Transkribiere", mime_type="audio/wav", tier=BrainTier.FAST)
-    assert fast_audio_bytes.estimated_cost_usd > 0.0
+    paid_audio_bytes = brain.analyze_audio_text(b"RIFFWAVE", "Transkribiere", mime_type="audio/wav", tier=BrainTier.PAID)
+    assert paid_audio_bytes.estimated_cost_usd > 0.0
     assert uploads == []
     assert interactions[-1]["input"][0]["type"] == "audio"
     assert interactions[-1]["input"][0]["mime_type"] == "audio/wav"
     fail_fast_free["active"] = False
 
-    # 3. Standard & Deep Image/Audio: Parallel Dual-Analysis + reiner Text/JSON-Merge (KEIN 3. Medien-Call)
+    # 3. PAID Image & Audio: Parallel Dual-Analysis + reiner Text/JSON-Merge (KEIN 3. Medien-Call)
     interactions.clear()
-    std_img = brain.analyze_image_structured_with_details(
+    paid_img = brain.analyze_image_structured_with_details(
         b"\x89PNG\r\n\x1a\n" + b"P" * 24,
         "Analysiere PNG",
         _SampleSchema,
         mime_type="image/png",
-        tier=BrainTier.STANDARD,
+        tier=BrainTier.PAID,
     )
-    assert std_img.merge_strategy == "dual_merged"
-    assert std_img.slot_results_count == 2
-    assert std_img.parsed.topic == "MergedMedia"
+    assert paid_img.merge_strategy == "dual_merged"
+    assert paid_img.slot_results_count == 2
+    assert paid_img.parsed.topic == "MergedMedia"
     assert uploads == []
     assert len(interactions) == 3  # Slot 1 + Slot 2 + Merge
     merge_input = interactions[-1]["input"]
     assert isinstance(merge_input, str) and "JSON-Entwurf A" in merge_input  # Kein Binary-Block im Merge-Call!
 
     interactions.clear()
-    deep_audio = brain.analyze_audio_structured_with_details(
-        audio_path, "Tiefenanalyse", _SampleSchema, tier=BrainTier.DEEP
+    paid_audio = brain.analyze_audio_structured_with_details(
+        audio_path, "Tiefenanalyse", _SampleSchema, tier=BrainTier.PAID
     )
-    assert deep_audio.merge_strategy == "dual_merged"
-    assert deep_audio.media_kind == MediaKind.AUDIO
+    assert paid_audio.merge_strategy == "dual_merged"
+    assert paid_audio.media_kind == MediaKind.AUDIO
     assert uploads == []
     assert isinstance(interactions[-1]["input"], str)
 
@@ -5006,7 +4992,7 @@ def test_v036_multimodal_audio_image_video_tiers_inline_vs_files_and_generation_
     uploads.clear()
     deletes.clear()
     interactions.clear()
-    big_res = brain.analyze_audio_text(big_audio, "Grosses Audio", tier=BrainTier.FAST)
+    big_res = brain.analyze_audio_text(big_audio, "Grosses Audio", tier=BrainTier.FREE)
     assert len(uploads) == 1
     assert deletes == uploads
     assert interactions[-1]["input"][0]["type"] == "audio"
@@ -5017,7 +5003,7 @@ def test_v036_multimodal_audio_image_video_tiers_inline_vs_files_and_generation_
     prev_registry = dict(media_gen._GENERATOR_REGISTRY)  # noqa: SLF001
     try:
         media_gen._GENERATOR_REGISTRY.clear()  # noqa: SLF001
-        req = MediaGenerationRequest(kind=MediaKind.IMAGE, prompt="Clean architecture diagram", tier=BrainTier.STANDARD)
+        req = MediaGenerationRequest(kind=MediaKind.IMAGE, prompt="Clean architecture diagram", tier=BrainTier.PAID)
         with pytest.raises(BrainProviderError, match="vorbereitet"):
             execute_media_generation(brain.repository, secrets, brain._runner, req)  # noqa: SLF001
 
@@ -5084,7 +5070,7 @@ def test_v036_paid_usage_daily_rollups_backfill_and_budget_protection(
     fleet_key, _ = admin.issue_fleet_key()
 
     with ai_brain.connect(fleet_key, caller="Research-Bot", sqlite_path=db_file) as bot_brain:
-        res_1 = bot_brain.generate_text("Erster bezahlter Lauf", tier=BrainTier.DEEP)
+        res_1 = bot_brain.generate_text("Erster bezahlter Lauf", tier=BrainTier.PAID)
         assert res_1.estimated_cost_usd > 0.0
 
     summary = admin.get_paid_usage_summary()
@@ -5097,7 +5083,7 @@ def test_v036_paid_usage_daily_rollups_backfill_and_budget_protection(
 
     # 1. Globale Paid-Pause schaltet sofort kostenfrei auf Free-Fallback
     admin.set_paid_budget_policy(PaidBudgetPolicy(paid_enabled=False, monthly_limit_usd=50.0))
-    res_paused = admin.generate_text("Unter Paid-Pause", tier=BrainTier.DEEP)
+    res_paused = admin.generate_text("Unter Paid-Pause", tier=BrainTier.PAID)
     assert res_paused.estimated_cost_usd == 0.0
     assert res_paused.budget_mode == "free"
     paused_summary = admin.get_paid_usage_summary()
@@ -5111,7 +5097,7 @@ def test_v036_paid_usage_daily_rollups_backfill_and_budget_protection(
             monthly_limit_usd=round(max(0.0001, summary.current_month_usd * 0.5), 6),
         )
     )
-    res_capped = admin.generate_text("Unter Monatslimit", tier=BrainTier.STANDARD)
+    res_capped = admin.generate_text("Unter Monatslimit", tier=BrainTier.PAID)
     assert res_capped.estimated_cost_usd == 0.0
     assert res_capped.budget_mode == "free"
     capped_summary = admin.get_paid_usage_summary()
@@ -5163,7 +5149,7 @@ def test_retired_model_marked_retired_and_skipped_on_paid_retry(tmp_path: Path) 
         id="gemini-4-retired-test",
         name="Gemini 4 Retired Test",
         model_id="gemini-4-retired-test",
-        tier_hint=BrainTier.DEEP,
+        tier_hint=BrainTier.PAID,
         is_free=False,
         free_quota_period="none",
         paid_api_key_env="GEMINI_PAID_API_KEY",
@@ -5271,7 +5257,7 @@ def test_basic_check_hybrid_uses_low_cost_probe_mode(
         create_brain_repository(sqlite_path=tmp_path / "basic_probe_mode.db"), secrets
     )
     report = brain.run_basic_check(include_paid=True)
-    assert report.passed_count == 7
+    assert report.passed_count == 9
     assert report.failed_count == 0
     assert llm_calls
 
@@ -5284,7 +5270,7 @@ def test_basic_check_hybrid_uses_low_cost_probe_mode(
         assert not call.get("tools")
 
     ask_scrapes = [u for u in scraped_urls if "example.org/hit-" in u]
-    assert len(ask_scrapes) <= 1
+    assert len(ask_scrapes) <= 2  # Free Ask (max 1) + Paid Ask (max 1)
     brain.close()
 
 
@@ -5305,7 +5291,7 @@ def test_v042_cost_cap_pruning_discovery_migration_and_basic_test_only_pipeline(
         name="Gemini 4 Carbon",
         provider=ModelProvider.GOOGLE_GEMINI,
         model_id="gemini-4-carbon",
-        tier_hint=BrainTier.DEEP,
+        tier_hint=BrainTier.PAID,
         is_free=False,
     )
     neon = AIModelSpec(
@@ -5313,7 +5299,7 @@ def test_v042_cost_cap_pruning_discovery_migration_and_basic_test_only_pipeline(
         name="Gemini 4 Neon",
         provider=ModelProvider.GOOGLE_GEMINI,
         model_id="gemini-4-neon",
-        tier_hint=BrainTier.DEEP,
+        tier_hint=BrainTier.PAID,
         is_free=False,
     )
     hydro = AIModelSpec(
@@ -5321,7 +5307,7 @@ def test_v042_cost_cap_pruning_discovery_migration_and_basic_test_only_pipeline(
         name="Gemini 4 Hydrogen",
         provider=ModelProvider.GOOGLE_GEMINI,
         model_id="gemini-4-hydrogen",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         is_free=True,
     )
     assert exceeds_query_cost_limit(carbon, 0.025) is True
@@ -5333,9 +5319,9 @@ def test_v042_cost_cap_pruning_discovery_migration_and_basic_test_only_pipeline(
     db_file = tmp_path / "cost_cap_migrate.db"
     repo = create_brain_repository(sqlite_path=db_file)
     repo.upsert_model(carbon)
-    deep_seq = repo.get_sequence(BrainTier.DEEP)
+    paid_seq = repo.get_sequence(BrainTier.PAID)
     repo.upsert_sequence(
-        deep_seq.model_copy(
+        paid_seq.model_copy(
             update={
                 "paid_model_sequence": ["gemini-4-carbon", "gemini-4-neon"],
                 "slot2_model_sequence": ["gemini-4-carbon", "gemini-4-neon"],
@@ -5352,10 +5338,10 @@ def test_v042_cost_cap_pruning_discovery_migration_and_basic_test_only_pipeline(
     assert migrated_repo.get_model("gemini-4-neon") is not None
     m_reasons, _ = migrated_repo.list_excluded_reasons()
     assert m_reasons.get("gemini-4-carbon") == "too_expensive"
-    deep_after = migrated_repo.get_sequence(BrainTier.DEEP)
-    assert "gemini-4-carbon" not in deep_after.paid_model_sequence
-    assert "gemini-4-carbon" not in deep_after.slot2_model_sequence
-    assert "gemini-4-carbon" not in deep_after.merge_model_sequence
+    paid_after = migrated_repo.get_sequence(BrainTier.PAID)
+    assert "gemini-4-carbon" not in paid_after.paid_model_sequence
+    assert "gemini-4-carbon" not in paid_after.slot2_model_sequence
+    assert "gemini-4-carbon" not in paid_after.merge_model_sequence
 
     # 2. run_full_pipeline nur mit Basic Test + dynamischem Kostenlimit ($0.015 entfernt auch Neon $0.024)
     class _PipeClient:
@@ -5399,3 +5385,90 @@ def test_v042_cost_cap_pruning_discovery_migration_and_basic_test_only_pipeline(
     assert brain.get_model("gemini-4-hydrogen") is not None
     assert abs(brain.get_paid_budget_policy().max_cost_per_query_usd - 0.015) < 1e-6
     brain.close()
+
+
+def test_v044_two_tier_free_paid_migration_legacy_normalization_and_media_base_alignment(
+    tmp_path: Path,
+) -> None:
+    """Verifiziert v0.44.0: 2-Modus-Architektur (Free/Paid), DB-Migration von Altdaten & Medien-Grundsequenz-Sync."""
+    import json
+
+    from ai_brain import MediaKind, normalize_brain_tier, preview_media_sequences
+
+    # 1. Nur noch 2 Tiers + verlustfreie Legacy-Normalisierung
+    assert list(BrainTier) == [BrainTier.FREE, BrainTier.PAID]
+    assert normalize_brain_tier("free") == BrainTier.FREE
+    assert normalize_brain_tier("paid") == BrainTier.PAID
+    assert normalize_brain_tier("fast") == BrainTier.FREE
+    assert normalize_brain_tier("FAST") == BrainTier.FREE
+    assert normalize_brain_tier("standard") == BrainTier.PAID
+    assert normalize_brain_tier("deep") == BrainTier.PAID
+    assert normalize_brain_tier(None, default=BrainTier.FREE) == BrainTier.FREE
+    assert normalize_brain_tier("", default=BrainTier.PAID) == BrainTier.PAID
+    with pytest.raises(ValueError):
+        normalize_brain_tier("unknown_value")
+
+    # 2. Bestehende SQLite-DB mit Alt-Tiers (fast/standard/deep) in sequences, models & app_policies migriert sauber
+    db_file = tmp_path / "v044_legacy_migration.db"
+    repo = create_brain_repository(sqlite_path=db_file)
+    now_iso = "2026-12-01T10:00:00+00:00"
+    for old_tier in ("fast", "standard", "deep"):
+        repo._executor.execute(  # noqa: SLF001
+            "INSERT OR REPLACE INTO brain_sequences (tier, payload_json, updated_at) VALUES (?, ?, ?)",
+            (old_tier, json.dumps({"tier": old_tier, "model_sequence": ["gemini-4-hydrogen"]}), now_iso),
+        )
+    repo._executor.execute(  # noqa: SLF001
+        "UPDATE brain_models SET payload_json = replace(payload_json, '\"tier_hint\": \"paid\"', '\"tier_hint\": \"deep\"') WHERE id = 'gemini-4-neon'",
+        (),
+    )
+    repo.set_meta(
+        "app_policies",
+        json.dumps(
+            {
+                "Research-Bot": {"llm_tier": "deep", "search_tier": "standard", "allow_paid": True, "maps_mode": "auto"},
+                "News-Bot": {"llm_tier": "fast", "search_tier": "fast", "allow_paid": False, "maps_mode": "off"},
+            }
+        ),
+    )
+    repo.set_meta("two_tier_v1", "")
+    repo.close()
+
+    migrated = create_brain_repository(sqlite_path=db_file)
+    assert migrated.get_meta("two_tier_v1") == "1"
+    seqs = migrated.list_sequences()
+    assert set(seqs.keys()) == {BrainTier.FREE, BrainTier.PAID}
+    raw_tiers = [r["tier"] for r in migrated._executor.execute("SELECT tier FROM brain_sequences", ()).rows]  # noqa: SLF001
+    assert set(raw_tiers) == {"free", "paid"}
+    assert migrated.get_sequence("fast").tier == BrainTier.FREE
+    assert migrated.get_sequence("standard").tier == BrainTier.PAID
+    assert migrated.get_sequence("deep").tier == BrainTier.PAID
+    neon = migrated.get_model("gemini-4-neon")
+    assert neon is not None and neon.tier_hint == BrainTier.PAID
+    assert migrated.get_app_policy("Research-Bot").llm_tier == BrainTier.PAID
+    assert migrated.get_app_policy("News-Bot").llm_tier == BrainTier.FREE
+
+    # 3. Medien-Sequenzen (Video/Audio/Image) folgen exakt der gewählten Grundsequenz (inkl. Neon in PAID, $0 in FREE)
+    custom_seqs = {
+        BrainTier.FREE: seqs[BrainTier.FREE].model_copy(
+            update={
+                "model_sequence": ["gemini-3.6-flash", "gemini-4-hydrogen", "gemini-3.8-flash"],
+                "slot1_model_sequence": ["gemini-3.6-flash", "gemini-4-hydrogen", "gemini-3.8-flash"],
+            }
+        ),
+        BrainTier.PAID: seqs[BrainTier.PAID].model_copy(
+            update={
+                "slot1_model_sequence": ["gemini-4-hydrogen", "gemini-3.8-flash"],
+                "slot2_model_sequence": ["gemini-4-neon", "gemini-3.8-flash"],
+            }
+        ),
+    }
+    for kind in (MediaKind.VIDEO, MediaKind.AUDIO, MediaKind.IMAGE):
+        preview = preview_media_sequences(migrated.list_models(), custom_seqs, media_kind=kind)
+        free_s1, free_s2 = preview[BrainTier.FREE]
+        paid_s1, paid_s2 = preview[BrainTier.PAID]
+        assert free_s2 == []
+        assert [m.id for m in free_s1[:3]] == ["gemini-3.6-flash", "gemini-4-hydrogen", "gemini-3.8-flash"]
+        assert all(m.is_free for m in free_s1)
+        assert [m.id for m in paid_s1[:2]] == ["gemini-4-hydrogen", "gemini-3.8-flash"]
+        assert paid_s2[0].id == "gemini-4-neon"
+    migrated.close()

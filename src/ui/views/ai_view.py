@@ -220,7 +220,7 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 disabled=not is_admin,
                 help=(
                     "Standardmäßig werden konfigurierte Paid-Keys automatisch in Benchmark & Basic Check einbezogen "
-                    "(Fast/Standard/Deep Dual-Merge). Aktivieren für reine $0-Probes."
+                    "(Free & Paid). Aktivieren für reine $0-Probes."
                 ),
             )
             default_cost_cap = max(

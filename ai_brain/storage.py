@@ -12,7 +12,7 @@ from typing import Any
 
 from ai_brain.catalog import build_default_models, build_default_sequences, build_default_tools
 from ai_brain.db_executors import BrainSqlExecutor, SqliteBrainExecutor, TursoBrainExecutor
-from ai_brain.enums import BrainTier
+from ai_brain.enums import BrainTier, normalize_brain_tier
 from ai_brain.exceptions import BrainStorageError
 from ai_brain.llm_runner import UsageEvent
 from ai_brain.models import (
@@ -338,6 +338,8 @@ class BrainRepository:
                 policy = self.get_paid_budget_policy()
                 self.prune_models_above_cost(policy.max_cost_per_query_usd)
                 self.set_meta("cost_cap_v1_pruned", "1")
+            if self.get_meta("two_tier_v1") != "1":
+                self._migrate_to_two_tiers()
             if self.get_meta("usage_daily_backfilled_v1") != "1":
                 self._backfill_usage_daily_from_logs()
             self.prune_expired_access_logs()
@@ -370,8 +372,32 @@ class BrainRepository:
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("paid_value_v1", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("hybrid_dual_v1", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("cost_cap_v1_pruned", "1")))
+        stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("two_tier_v1", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("usage_daily_backfilled_v1", "1")))
         self._executor.execute_batch(stmts)
+
+    def _migrate_to_two_tiers(self) -> None:
+        """Einmalige Migration bestehender DBs von Fast/Standard/Deep auf die 2 Modi `free` & `paid`."""
+        from ai_brain.optimizer import optimize_tier_sequences
+
+        self._executor.execute("DELETE FROM brain_sequences WHERE tier NOT IN ('free', 'paid')")
+        models = self.list_models()
+        if models:
+            self.upsert_models_batch(models)
+        policies = self.load_app_policies()
+        if policies:
+            payload = {k: p.model_dump(mode="json") for k, p in sorted(policies.items())}
+            self.set_meta(APP_POLICIES_META_KEY, json.dumps(payload))
+        seqs = optimize_tier_sequences(
+            models,
+            self.list_tools(),
+            self.list_sequences(),
+            force_overwrite=False,
+            usage_state=self.load_usage_quotas(),
+        )
+        for seq in seqs.values():
+            self.upsert_sequence(seq)
+        self.set_meta("two_tier_v1", "1")
 
     def _refresh_auto_sequences_for_paid_value(self) -> None:
         """Aktualisiert einmalig nicht-manuelle Sequenzen auf Dual-Slot- & Merge-Sequenzen."""
@@ -736,13 +762,17 @@ class BrainRepository:
     def list_sequences(self) -> dict[BrainTier, TierSequenceConfig]:
         res = self._executor.execute("SELECT tier, payload_json FROM brain_sequences")
         defaults = build_default_sequences()
+        valid_tiers = {t.value for t in BrainTier}
         for row in res.rows:
-            tier = BrainTier(str(row["tier"]))
+            raw_tier = str(row["tier"]).strip().lower()
+            if raw_tier not in valid_tiers:
+                continue
+            tier = BrainTier(raw_tier)
             defaults[tier] = TierSequenceConfig.model_validate_json(str(row["payload_json"]))
         return defaults
 
     def get_sequence(self, tier: BrainTier | str) -> TierSequenceConfig:
-        target = BrainTier(tier)
+        target = normalize_brain_tier(tier)
         res = self._executor.execute("SELECT payload_json FROM brain_sequences WHERE tier = ?", (target.value,))
         if res.rows:
             return TierSequenceConfig.model_validate_json(str(res.rows[0]["payload_json"]))
@@ -1243,8 +1273,12 @@ class BrainRepository:
         models = [AIModelSpec.model_validate_json(str(r["payload_json"])) for r in res_m.rows]
         tools = [ToolSpec.model_validate_json(str(r["payload_json"])) for r in res_t.rows]
         seqs = build_default_sequences()
+        valid_tiers = {t.value for t in BrainTier}
         for row in res_s.rows:
-            seqs[BrainTier(str(row["tier"]))] = TierSequenceConfig.model_validate_json(str(row["payload_json"]))
+            raw_tier = str(row["tier"]).strip().lower()
+            if raw_tier not in valid_tiers:
+                continue
+            seqs[BrainTier(raw_tier)] = TierSequenceConfig.model_validate_json(str(row["payload_json"]))
         latest = BenchmarkReport.model_validate_json(str(res_b.rows[0]["payload_json"])) if res_b.rows else None
         sec_ts = {str(r["env_name"]): str(r["updated_at"]) for r in res_sec.rows}
         meta_map = {str(r["key"]): str(r["value"]) for r in res_meta.rows}

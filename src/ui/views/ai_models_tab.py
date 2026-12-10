@@ -137,7 +137,7 @@ def render_models_tab(
             "Budget": format_model_budget_label(m),
             "Status": format_model_status_badge(m),
             "Power": compute_model_power_score(m),
-            "P/L": compute_paid_value_score(m, BrainTier.STANDARD),
+            "P/L": compute_paid_value_score(m, BrainTier.PAID),
             "Kosten/Abfrage": estimate_cost_per_query_usd(m),
             "Diagnose": m.last_error or "–",
         }

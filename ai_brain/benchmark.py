@@ -79,7 +79,7 @@ def _compute_grounding_usage(executor_type: str, counts: dict[str, int], *, is_q
 
 
 class BrainBenchmarkRunner:
-    """Testet alle aktivierten Tools & Modelle live und aktualisiert Fast/Standard/Deep."""
+    """Testet alle aktivierten Tools & Modelle live und aktualisiert Free- & Paid-Sequenzen."""
 
     def __init__(self, repo: BrainRepository, secrets: BrainSecrets, runner: UnifiedLLMRunner) -> None:
         self._repo = repo
@@ -592,7 +592,7 @@ class BrainBenchmarkRunner:
             usage_state = record_quota_usage(self._repo, tool_counts=usage_deltas)
 
         if on_progress:
-            on_progress(0.96, "Optimiere Free- & Paid-Sequenzen für Fast, Standard & Deep...")
+            on_progress(0.96, "Optimiere Free- & Paid-Sequenzen...")
         all_models = self._repo.list_models()
         all_tools = self._repo.list_tools()
         sequences = optimize_tier_sequences(

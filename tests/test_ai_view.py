@@ -102,12 +102,11 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert ai_tc.proto.tab_container.query_param_key == ""
     assert "ai_brain_tabs" in ai_tc.proto.id
 
-    # Tab 0 (Sequencing): 3 Sequence-Boxen + 3 Multimodal-Expander mit schlanken Titeln ohne Erklärungen
-    seq_exps = [e for e in at.tabs[0].expander if any(t in e.label for t in ("⚡ Fast", "⚖️ Standard", "🔬 Deep"))]
+    # Tab 0 (Sequencing): 2 Sequence-Boxen (Free, Paid) + 3 Multimodal-Expander mit schlanken Titeln
+    seq_exps = [e for e in at.tabs[0].expander if any(t in e.label for t in ("🌱 Free", "💰 Paid"))]
     assert [e.label for e in at.tabs[0].expander] == [
-        "⚡ Fast",
-        "⚖️ Standard",
-        "🔬 Deep",
+        "🌱 Free",
+        "💰 Paid",
         "🎬 Video",
         "🎙️ Audio",
         "🖼️ Image",
@@ -127,7 +126,6 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "gemini-4-hydrogen" in video_html
     assert "gemini-4-neon" in video_html
     assert "thinking: low" in video_html
-    assert "thinking: medium" in video_html
 
     # Tab 1 (AI) & Tab 2 (Tools): ohne Tier-/Latenz-/ID-Spalten, mit USD-Kosten/Abfrage & Einzel-Test-Button
     assert not any("0%-Standard" in c.value for c in at.tabs[1].caption)
@@ -803,7 +801,7 @@ def test_v028_f5_persistence_prominent_dismissible_sync_banner_and_css_overlap_f
         name="Gemini 4 Hydrogen",
         provider=ModelProvider.GOOGLE_GEMINI,
         model_id="gemini-4-hydrogen",
-        tier_hint=BrainTier.STANDARD,
+        tier_hint=BrainTier.FREE,
         is_free=True,
         paid_api_key_env="GEMINI_PAID_API_KEY",
         last_status=ProbeStatus.ERROR,
@@ -1071,11 +1069,10 @@ def test_v036_usage_tab_budget_controls_multimodal_sequences_and_zero_extra_brai
         assert "gemini-4-carbon" in list(usage_tab.dataframe[1].value["Modell"])
         assert "Deep" in list(usage_tab.dataframe[2].value["Modus"])
 
-        # Sequencing zeigt ausschließlich die sauberen Kurz-Titel (ohne Modell-Erklärung) + Merge-Bar
+        # Sequencing zeigt ausschließlich die sauberen Kurz-Titel (Free & Paid) + Merge-Bar
         assert [e.label for e in at.tabs[0].expander] == [
-            "⚡ Fast",
-            "⚖️ Standard",
-            "🔬 Deep",
+            "🌱 Free",
+            "💰 Paid",
             "🎬 Video",
             "🎙️ Audio",
             "🖼️ Image",
@@ -1645,7 +1642,7 @@ def test_v0411_tracks_tool_use_tokens_and_failed_empty_interaction_usage() -> No
         name="Gemini 4 Carbon",
         provider=ModelProvider.GOOGLE_GEMINI,
         model_id="gemini-4-carbon",
-        tier_hint=BrainTier.DEEP,
+        tier_hint=BrainTier.PAID,
         is_free=False,
         paid_api_key_env="GEMINI_PAID_API_KEY",
     )

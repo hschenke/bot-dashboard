@@ -6,11 +6,35 @@ from enum import StrEnum
 
 
 class BrainTier(StrEnum):
-    """Leistungs- und Ausführungsstufen für sämtliche Brain-Anfragen."""
+    """Ausführungsstufen für sämtliche Brain-Anfragen (Free $0 vs. Paid Hybrid)."""
 
-    FAST = "fast"
-    STANDARD = "standard"
-    DEEP = "deep"
+    FREE = "free"
+    PAID = "paid"
+
+
+_LEGACY_TIER_MAP: dict[str, BrainTier] = {
+    "free": BrainTier.FREE,
+    "paid": BrainTier.PAID,
+    "fast": BrainTier.FREE,
+    "standard": BrainTier.PAID,
+    "deep": BrainTier.PAID,
+}
+
+
+def normalize_brain_tier(
+    value: BrainTier | str | None,
+    *,
+    default: BrainTier = BrainTier.FREE,
+) -> BrainTier:
+    """Normalisiert aktuelle (`free`/`paid`) und Legacy-Stufen (`fast`/`standard`/`deep`) sicher."""
+    if isinstance(value, BrainTier):
+        return value
+    clean = str(value or "").strip().lower()
+    if not clean:
+        return default
+    if clean in _LEGACY_TIER_MAP:
+        return _LEGACY_TIER_MAP[clean]
+    return BrainTier(clean)
 
 
 class ModelProvider(StrEnum):

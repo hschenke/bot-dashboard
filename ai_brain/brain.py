@@ -26,7 +26,7 @@ from ai_brain.basic_check import run_basic_function_check
 from ai_brain.benchmark import BrainBenchmarkRunner
 from ai_brain.connection import encode_connection_key, resolve_connection_config
 from ai_brain.discovery import DiscoverySummary, auto_sync_catalog
-from ai_brain.enums import BrainTier, MediaKind, ProbeStatus, ToolCategory
+from ai_brain.enums import BrainTier, MediaKind, ProbeStatus, ToolCategory, normalize_brain_tier
 from ai_brain.exceptions import BrainAuthError, BrainValidationError
 from ai_brain.execution import (
     execute_tiered_ask,
@@ -422,7 +422,6 @@ class AIWebsearchBrain:
             return
         all_models = self._repo.list_models()
         all_tools = self._repo.list_tools()
-        deep_ids = {m.id for m in all_models if m.is_deep_agent}
         usage_state = self._repo.load_usage_quotas()
         for seq in self._repo.list_sequences().values():
             new_s = [tid for tid in seq.search_tool_sequence if tid not in drop_t]
@@ -434,8 +433,8 @@ class AIWebsearchBrain:
             new_s1 = [mid for mid in seq.slot1_model_sequence if mid not in drop_m]
             new_s2 = [mid for mid in seq.slot2_model_sequence if mid not in drop_m]
             new_mg = [mid for mid in seq.merge_model_sequence if mid not in drop_m]
-            new_use_deep = seq.tier == BrainTier.DEEP and any(mid in deep_ids for mid in new_m)
-            new_paid_deep = seq.tier == BrainTier.DEEP and any(mid in deep_ids for mid in new_pm)
+            new_use_deep = False
+            new_paid_deep = False
             rationale_stale = any(
                 dropped in (seq.optimization_rationale or "") for dropped in (*drop_m, *drop_t)
             )
@@ -1046,7 +1045,7 @@ class AIWebsearchBrain:
         )
         return state, statuses
 
-    # --- Auto-Discovery, Testlauf & Vereinte Pipeline (Fast, Standard, Deep) ---
+    # --- Auto-Discovery, Testlauf & Vereinte Pipeline (Free & Paid) ---
     def auto_sync(
         self,
         manifest_url: str = "",
@@ -1396,21 +1395,21 @@ class AIWebsearchBrain:
         self._require_admin()
         return self._repo.clear_access_logs()
 
-    # --- Persistente App-Optionen (Fast / Standard / Deep & Free / Paid) ---
+    # --- Persistente App-Optionen (Free / Paid & Maps) ---
     def get_app_policy(self, app_name: str = "") -> AppBrainPolicy:
-        """Liefert die gespeicherten Tier-/Budget-Optionen dieser App (oder kostenfreien Default)."""
+        """Liefert die gespeicherten Modus-/Budget-Optionen dieser App (oder kostenfreien Default)."""
         target = normalize_caller_label(app_name) if app_name.strip() else self._caller_app
         return self._repo.get_app_policy(target)
 
     def set_app_policy(self, policy: AppBrainPolicy, app_name: str = "") -> AppBrainPolicy:
-        """Speichert Tier-/Budget-Optionen in Turso (Apps dürfen nur ihre eigene Policy ändern)."""
+        """Speichert Modus-/Budget-Optionen in Turso (Apps dürfen nur ihre eigene Policy ändern)."""
         target = normalize_caller_label(app_name) if app_name.strip() else self._caller_app
         if not self._is_admin_client and target != self._caller_app:
             raise BrainAuthError(
                 f"Zugriff verweigert: '{self._caller_app}' darf keine Optionen für '{target}' ändern."
             )
         saved = self._repo.save_app_policy(target, policy)
-        budget_label = "Paid Opt-In" if saved.allow_paid else "Free-Only"
+        budget_label = "Paid" if (saved.llm_tier == BrainTier.PAID or saved.allow_paid) else "Free"
         self._record_access(
             action="policy_update",
             status="Success",
@@ -1432,16 +1431,19 @@ class AIWebsearchBrain:
         use_maps: bool | None = None,
         free_only: bool = False,
     ) -> tuple[BrainTier, bool, bool | None]:
-        _ = allow_paid  # Deprecated: Free+Paid-Hybridsteuerung erfolgt nun automatisch je Modus & Vault-Keys.
+        _ = allow_paid  # Gesteuert über `tier=BrainTier.FREE|PAID` sowie Vault-Keys & Budget-Policy.
         raw_tier = tier.strip().lower() if isinstance(tier, str) else tier
         use_policy = raw_tier == "auto"
         policy = self.get_app_policy() if use_policy else None
         resolved_tier = (
             (policy.search_tier if for_search else policy.llm_tier)
             if policy is not None
-            else (raw_tier if isinstance(raw_tier, BrainTier) else BrainTier(raw_tier))
+            else normalize_brain_tier(raw_tier)
         )
-        resolved_paid = False if for_search else self._resolve_paid_availability(free_only=free_only)[0]
+        if resolved_tier == BrainTier.FREE or for_search:
+            resolved_paid = False
+        else:
+            resolved_paid = self._resolve_paid_availability(free_only=free_only)[0]
         resolved_maps = (
             policy.resolved_use_maps if (use_maps is None and policy is not None) else use_maps
         )
@@ -1452,7 +1454,7 @@ class AIWebsearchBrain:
         self,
         query: str,
         *,
-        tier: BrainTier | str = BrainTier.STANDARD,
+        tier: BrainTier | str = BrainTier.FREE,
         language: str = "de",
         max_results: int = 8,
         allow_paid: bool | None = None,
@@ -1575,7 +1577,7 @@ class AIWebsearchBrain:
         self,
         prompt: str,
         *,
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
@@ -1641,7 +1643,7 @@ class AIWebsearchBrain:
         prompt: str,
         schema_cls: type[ModelT],
         *,
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
@@ -1710,7 +1712,7 @@ class AIWebsearchBrain:
         prompt: str,
         schema_cls: type[ModelT],
         *,
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
@@ -1780,7 +1782,7 @@ class AIWebsearchBrain:
         *,
         media_kind: MediaKind,
         mime_type: str = "",
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
@@ -1870,7 +1872,7 @@ class AIWebsearchBrain:
         *,
         media_kind: MediaKind,
         mime_type: str = "",
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
@@ -1957,7 +1959,7 @@ class AIWebsearchBrain:
         schema_cls: type[ModelT],
         *,
         mime_type: str = DEFAULT_VIDEO_MIME_TYPE,
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
@@ -1985,7 +1987,7 @@ class AIWebsearchBrain:
         schema_cls: type[ModelT],
         *,
         mime_type: str = DEFAULT_VIDEO_MIME_TYPE,
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
@@ -2011,7 +2013,7 @@ class AIWebsearchBrain:
         prompt: str,
         *,
         mime_type: str = DEFAULT_VIDEO_MIME_TYPE,
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
@@ -2037,7 +2039,7 @@ class AIWebsearchBrain:
         schema_cls: type[ModelT],
         *,
         mime_type: str = "",
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         free_only: bool = False,
         on_action: Callable[[str], None] | None = None,
@@ -2062,7 +2064,7 @@ class AIWebsearchBrain:
         schema_cls: type[ModelT],
         *,
         mime_type: str = "",
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         free_only: bool = False,
         on_action: Callable[[str], None] | None = None,
@@ -2086,7 +2088,7 @@ class AIWebsearchBrain:
         prompt: str,
         *,
         mime_type: str = "",
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         free_only: bool = False,
         on_action: Callable[[str], None] | None = None,
@@ -2110,7 +2112,7 @@ class AIWebsearchBrain:
         schema_cls: type[ModelT],
         *,
         mime_type: str = "",
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         free_only: bool = False,
         on_action: Callable[[str], None] | None = None,
@@ -2135,7 +2137,7 @@ class AIWebsearchBrain:
         schema_cls: type[ModelT],
         *,
         mime_type: str = "",
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         free_only: bool = False,
         on_action: Callable[[str], None] | None = None,
@@ -2159,7 +2161,7 @@ class AIWebsearchBrain:
         prompt: str,
         *,
         mime_type: str = "",
-        tier: BrainTier | str = BrainTier.FAST,
+        tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
         free_only: bool = False,
         on_action: Callable[[str], None] | None = None,
@@ -2191,7 +2193,7 @@ class AIWebsearchBrain:
         self,
         query: str,
         *,
-        tier: BrainTier | str = BrainTier.STANDARD,
+        tier: BrainTier | str = BrainTier.FREE,
         language: str = "de",
         system_instruction: str = "",
         allow_paid: bool | None = None,

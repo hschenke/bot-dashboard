@@ -397,10 +397,10 @@ def format_pipeline_feedback(summary: PipelineSummary) -> tuple[str, str]:
         lines.append(f"- **Discover:** +{len(d.added_models)}M / +{len(d.added_tools)}T{rec}")
     if summary.benchmark is not None:
         b = summary.benchmark
-        fast_seq = b.sequences.get(BrainTier.FAST.value)
-        fast_top = " → ".join(fast_seq.search_tool_sequence[:3]) if fast_seq else "–"
+        free_seq = b.sequences.get(BrainTier.FREE.value)
+        free_top = " → ".join(free_seq.search_tool_sequence[:3]) if free_seq else "–"
         lines.append(
-            f"- **Benchmark** `{b.run_id}`: **{b.healthy_tools_count}T / {b.healthy_models_count}M OK** (Fast: `{fast_top or '–'}`)"
+            f"- **Benchmark** `{b.run_id}`: **{b.healthy_tools_count}T / {b.healthy_models_count}M OK** (Free: `{free_top or '–'}`)"
         )
     maint_parts: list[str] = []
     if summary.unblock is not None and (summary.unblock.checked_blocked or summary.unblock.activated_alternatives):

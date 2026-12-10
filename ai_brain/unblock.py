@@ -174,7 +174,7 @@ def resolve_blocked_tools(
             still_blocked[ut.id] = ut.last_error or "Blocked (0 Treffer)"
 
     if on_progress:
-        on_progress(0.92, "Aktualisiere Fast-, Standard- und Deep-Sequenzen...")
+        on_progress(0.92, "Aktualisiere Free- und Paid-Sequenzen...")
     updated_seqs = repo.list_sequences()
     if unblocked_ids or activated_alts:
         seqs = optimize_tier_sequences(

@@ -61,28 +61,11 @@ def resolve_thinking_level(
     is_media = bool(video or media_kind is not None)
 
     if merge or (is_media and structured):
-        if tier == BrainTier.FAST:
-            desired = "minimal"
-        elif tier == BrainTier.STANDARD:
-            desired = "low"
-        else:
-            desired = "medium"
-    elif tier == BrainTier.FAST:
-        desired = "low" if allow_paid else "minimal"
-    elif tier == BrainTier.STANDARD:
-        if structured:
-            desired = "medium"
-        elif allow_paid:
-            desired = "medium" if is_carbon_or_argon else "high"
-        else:
-            desired = "medium"
+        desired = "low"
+    elif tier == BrainTier.FREE or not allow_paid or structured:
+        desired = "medium"
     else:
-        if structured:
-            desired = "high" if allow_paid else "medium"
-        elif allow_paid:
-            desired = "xhigh" if "xhigh" in supported else "high"
-        else:
-            desired = "high"
+        desired = "medium" if is_carbon_or_argon else "high"
 
     if desired in supported:
         return desired
