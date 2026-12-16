@@ -3155,13 +3155,14 @@ def test_paid_deep_followup_grounding_single_model_probe_and_compare(
     assert paid_calls[0]["model"] != "gemini-4-hydrogen"
     assert any(c.get("tools") == [{"type": "google_search"}] for c in paid_calls)
 
-    # 2c. Ist das 5.000/Mo Google-Search-Kontingent erschöpft ($35/1k!), verzichtet Paid kostenbewusst auf Extra-Grounding
+    # 2c. Ist das 5.000/Mo Google-Search-Kontingent erschöpft ($14/1k), greift im Paid-Modus genau 1 sparsamer Paid-Grounding-Fallback
     record_quota_usage(brain.repository, tool_counts={"gemini_google_search": 5000})
     calls.clear()
     brain.ask("Aktueller Status Quantencomputer 2", tier=BrainTier.PAID)
-    paid_over_calls = [c for c in calls if c.get("api_key") == "AIzaSyPaidFrontierKey"]
-    assert paid_over_calls
-    assert not any(c.get("tools") == [{"type": "google_search"}] for c in paid_over_calls)
+    grounding_calls = [c for c in calls if c.get("tools")]
+    assert len(grounding_calls) == 1
+    assert grounding_calls[0]["api_key"] == "AIzaSyPaidFrontierKey"
+    assert grounding_calls[0]["tools"] == [{"type": "google_search"}]
 
     # 3. Free (`BrainTier.FREE`) vs Paid (`BrainTier.PAID`) nutzen getrennt Keys & Merging (compare_free_vs_paid entfernt)
     assert not hasattr(brain, "compare_free_vs_paid")
@@ -5699,3 +5700,508 @@ def test_flash_36_38_pricing_switches_on_2027_01_01() -> None:
         )
         assert resolve_model_token_costs(spec, as_of=datetime.date(2026, 12, 31)) == (0.75, 3.75)
         assert resolve_model_token_costs(spec, as_of=datetime.date(2027, 1, 1)) == (1.50, 7.50)
+
+
+def test_paid_ask_with_use_maps_attaches_search_and_maps_grounding_and_tracks_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain.execution import _resolve_synthesis_grounding_tools
+    from ai_brain.models import BrainCitation
+
+    calls: list[dict[str, Any]] = []
+
+    class _MapsGenAIClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            calls.append({"api_key": self.api_key, **kwargs})
+            tools = kwargs.get("tools") or []
+            if any(t.get("type") == "google_maps" for t in tools):
+                return SimpleNamespace(
+                    status="completed",
+                    output_text="1. Pho Mahlsdorf (4,7 Sterne)",
+                    steps=[
+                        SimpleNamespace(
+                            type="google_maps_result",
+                            result=[
+                                SimpleNamespace(
+                                    places=[
+                                        SimpleNamespace(
+                                            name="Pho Mahlsdorf",
+                                            url="https://maps.google.com/?cid=999",
+                                            review_snippets=[SimpleNamespace(title="4.7 Sterne")],
+                                        )
+                                    ]
+                                )
+                            ],
+                        ),
+                        SimpleNamespace(
+                            type="model_output",
+                            content=[
+                                SimpleNamespace(
+                                    type="text",
+                                    text="1. Pho Mahlsdorf",
+                                    annotations=[
+                                        SimpleNamespace(
+                                            type="url_citation",
+                                            url="https://vertexaisearch.cloud.google.com/grounding-api-redirect/pho1",
+                                            title="Pho Mahlsdorf Web",
+                                        )
+                                    ],
+                                )
+                            ],
+                        ),
+                    ],
+                    usage=SimpleNamespace(
+                        total_input_tokens=400,
+                        total_output_tokens=120,
+                        total_thought_tokens=0,
+                        total_tokens=520,
+                        grounding_tool_count=[
+                            SimpleNamespace(type="google_search", count=1),
+                            SimpleNamespace(type="google_maps", count=1),
+                        ],
+                    ),
+                )
+            return SimpleNamespace(
+                status="completed",
+                output_text="Synthese ohne Maps",
+                steps=[],
+                usage=SimpleNamespace(
+                    total_input_tokens=200,
+                    total_output_tokens=80,
+                    total_thought_tokens=0,
+                    total_tokens=280,
+                ),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _MapsGenAIClient)
+    def _fake_maps_presearch(tool: ToolSpec, q: str, **kw: Any) -> list[BrainCitation]:
+        if tool.executor_type in {"gemini_google_search", "gemini_google_maps"} and not kw.get("allow_paid"):
+            raise RuntimeError("503 Free tier busy")
+        return [
+            BrainCitation(url=f"https://example.org/{tool.id}", title=tool.id, snippet=q, source_tool=tool.id)
+        ]
+
+    monkeypatch.setattr("ai_brain.execution.execute_search_tool", _fake_maps_presearch)
+
+    secrets = BrainSecrets(gemini_free_api_key="AIzaSyFreeMapsKey", gemini_paid_api_key="AIzaSyPaidMapsKey")
+    brain = AIWebsearchBrain.for_dashboard(create_brain_repository(sqlite_path=tmp_path / "maps_paid.db"), secrets)
+    paid_seq = brain.get_sequence(BrainTier.PAID)
+    brain.update_sequence(
+        paid_seq.model_copy(
+            update={
+                "search_tool_sequence": ["wikipedia_api"],
+                "paid_search_tool_sequence": ["wikipedia_api"],
+                "max_search_tools": 1,
+                "enable_page_scraping": False,
+                "manual_override": True,
+            }
+        )
+    )
+
+    res = brain.ask(
+        "Top 10 vietnamesische Restaurants im Bereich Berlin-Mahlsdorf",
+        tier=BrainTier.PAID,
+        use_maps=True,
+        latitude=52.505,
+        longitude=13.612,
+    )
+    free_calls = [c for c in calls if c["api_key"] == "AIzaSyFreeMapsKey"]
+    paid_calls = [c for c in calls if c["api_key"] == "AIzaSyPaidMapsKey"]
+    assert free_calls and all(not c.get("tools") for c in free_calls)
+    grounding_calls = [c for c in paid_calls if c.get("tools")]
+    assert len(grounding_calls) == 1
+    assert grounding_calls[0]["tools"] == [
+        {"type": "google_search"},
+        {"type": "google_maps", "latitude": 52.505, "longitude": 13.612},
+    ]
+    assert "gemini_google_search" in res.tools_executed
+    assert "gemini_google_maps" in res.tools_executed
+    assert any(c.source_tool == "gemini_google_maps" for c in res.citations)
+    assert any(c.source_tool == "gemini_google_search" for c in res.citations)
+    quotas = brain.load_usage_quotas()
+    assert quotas["tools"]["gemini_google_search"]["used"] == 1
+    assert quotas["tools"]["gemini_google_maps"]["used"] == 1
+    tool_rows = [
+        r
+        for r in brain.repository.list_usage_daily(budget_kind="paid", limit=50)
+        if r.model_id in {"gemini_google_search", "gemini_google_maps"}
+    ]
+    assert tool_rows == []
+
+    # use_maps=False unterdrückt google_maps selbst bei Restaurant-/Berlin-Query
+    calls.clear()
+    brain.ask(
+        "Top 10 vietnamesische Restaurants im Bereich Berlin-Mahlsdorf",
+        tier=BrainTier.PAID,
+        use_maps=False,
+    )
+    paid_no_maps = [c for c in calls if c["api_key"] == "AIzaSyPaidMapsKey" and c.get("tools")]
+    assert len(paid_no_maps) == 1
+    assert paid_no_maps[0]["tools"] == [{"type": "google_search"}]
+
+    # Älteres Gemini (< 3.5) kombiniert Search+Maps nicht, sondern nutzt gezielt google_maps
+    m31 = brain.repository.get_model("gemini-3.1-flash-lite")
+    assert m31 is not None
+    assert _resolve_synthesis_grounding_tools(
+        brain.repository, m31, BrainTier.PAID, allow_paid=True, citations=[], wants_maps=True
+    ) == [{"type": "google_maps"}]
+    brain.close()
+
+
+def test_paid_ask_with_exhausted_free_quota_allows_at_most_one_paid_grounding_and_bills_accurately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain.execution import _compute_billable_tool_units
+    from ai_brain.models import BrainCitation
+    from ai_brain.quotas import record_quota_usage
+
+    calls: list[dict[str, Any]] = []
+    fail_first_with_timeout = {"active": False}
+
+    class _ExhaustedQuotaClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            calls.append({"api_key": self.api_key, **kwargs})
+            if fail_first_with_timeout["active"] and self.api_key == "AIzaSyPaidExhaustKey" and kwargs.get("tools"):
+                fail_first_with_timeout["active"] = False
+                raise TimeoutError("ReadTimeout during grounded call")
+            return SimpleNamespace(
+                status="completed",
+                output_text="Synthese Ergebnis",
+                steps=[],
+                usage=SimpleNamespace(
+                    total_input_tokens=500,
+                    total_output_tokens=100,
+                    total_thought_tokens=0,
+                    total_tokens=600,
+                    grounding_tool_count=[
+                        SimpleNamespace(type="google_search", count=2),
+                        SimpleNamespace(type="google_maps", count=1),
+                    ]
+                    if kwargs.get("tools")
+                    else [],
+                ),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _ExhaustedQuotaClient)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_search_tool",
+        lambda tool, q, **_kw: [
+            BrainCitation(url=f"https://example.org/{tool.id}", title="T", snippet=q, source_tool=tool.id)
+        ],
+    )
+
+    secrets = BrainSecrets(gemini_free_api_key="AIzaSyFreeExhaustKey", gemini_paid_api_key="AIzaSyPaidExhaustKey")
+    brain = AIWebsearchBrain.for_dashboard(create_brain_repository(sqlite_path=tmp_path / "exhausted_paid.db"), secrets)
+    paid_seq = brain.get_sequence(BrainTier.PAID)
+    brain.update_sequence(
+        paid_seq.model_copy(
+            update={
+                "search_tool_sequence": ["wikipedia_api"],
+                "paid_search_tool_sequence": ["wikipedia_api"],
+                "slot1_model_sequence": ["gemini-4-hydrogen"],
+                "slot2_model_sequence": ["gemini-3.8-flash", "gemini-4-neon"],
+                "enable_page_scraping": False,
+                "manual_override": True,
+            }
+        )
+    )
+    record_quota_usage(brain.repository, tool_counts={"gemini_google_search": 5000, "gemini_google_maps": 5000})
+
+    res = brain.ask("Vietnamesische Restaurants Berlin-Mahlsdorf", tier=BrainTier.PAID, use_maps=True)
+    grounding_calls = [c for c in calls if c.get("tools")]
+    assert len(grounding_calls) == 1
+    assert grounding_calls[0]["api_key"] == "AIzaSyPaidExhaustKey"
+    assert grounding_calls[0]["tools"] == [{"type": "google_search"}, {"type": "google_maps"}]
+    tool_rows = {
+        r.model_id: r.estimated_cost_usd
+        for r in brain.repository.list_usage_daily(budget_kind="paid", limit=50)
+        if r.model_id in {"gemini_google_search", "gemini_google_maps"}
+    }
+    assert tool_rows["gemini_google_search"] == pytest.approx(0.028, abs=1e-6)
+    assert tool_rows["gemini_google_maps"] == pytest.approx(0.014, abs=1e-6)
+    assert res.estimated_cost_usd >= 0.042
+
+    # Grenzfall-Prüfung ohne Off-by-One: used=4999, count=3 -> genau 2 kostenpflichtige Einheiten
+    gs_spec = brain.get_tool("gemini_google_search")
+    assert gs_spec is not None
+    brain.reset_usage_quotas()
+    near_limit = record_quota_usage(brain.repository, tool_counts={"gemini_google_search": 4999})
+    assert _compute_billable_tool_units(gs_spec, 3, near_limit) == 2
+
+    # Fallback auf 2. Paid-Slot-Modell nach Timeout: zweites Modell bekommt tools=None (max 1 Versuch)
+    record_quota_usage(brain.repository, tool_counts={"gemini_google_search": 1, "gemini_google_maps": 5000})
+    calls.clear()
+    fail_first_with_timeout["active"] = True
+    res_retry = brain.ask("Vietnamesische Restaurants Berlin-Mahlsdorf 2", tier=BrainTier.PAID, use_maps=True)
+    assert res_retry.text
+    retry_grounding = [c for c in calls if c.get("tools")]
+    assert len(retry_grounding) == 1
+    paid_slot_calls = [c for c in calls if c["api_key"] == "AIzaSyPaidExhaustKey" and not c.get("tools")]
+    assert any(c["model"] == "gemini-4-neon" for c in paid_slot_calls)
+    brain.close()
+
+
+def test_free_tier_ask_strictly_zero_paid_grounding_even_when_quota_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain.models import BrainCitation
+    from ai_brain.quotas import record_quota_usage
+
+    calls: list[dict[str, Any]] = []
+
+    class _FreeGuardClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            calls.append({"api_key": self.api_key, **kwargs})
+            return SimpleNamespace(status="completed", output_text="Free Antwort", steps=[])
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _FreeGuardClient)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_search_tool",
+        lambda tool, q, **_kw: [
+            BrainCitation(url="https://example.org/wiki", title="Wiki", snippet=q, source_tool=tool.id)
+        ],
+    )
+    secrets = BrainSecrets(gemini_free_api_key="AIzaSyFreeOnly", gemini_paid_api_key="AIzaSyPaidNeverUsed")
+    brain = AIWebsearchBrain.for_dashboard(create_brain_repository(sqlite_path=tmp_path / "free_guard.db"), secrets)
+    free_seq = brain.get_sequence(BrainTier.FREE)
+    brain.update_sequence(
+        free_seq.model_copy(update={"search_tool_sequence": ["wikipedia_api"], "enable_page_scraping": False, "manual_override": True})
+    )
+    record_quota_usage(brain.repository, tool_counts={"gemini_google_search": 5000, "gemini_google_maps": 5000})
+
+    res = brain.ask("Top 10 vietnamesische Restaurants Berlin-Mahlsdorf", tier=BrainTier.FREE, use_maps=True)
+    assert res.estimated_cost_usd == 0.0
+    assert calls
+    assert all(c["api_key"] == "AIzaSyFreeOnly" for c in calls)
+    assert all(not c.get("tools") for c in calls)
+    brain.close()
+
+
+def test_paid_ask_free_first_skips_redundant_grounding_when_presearch_already_has_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain.models import BrainCitation
+
+    calls: list[dict[str, Any]] = []
+
+    class _SkipRedundantClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            calls.append({"api_key": self.api_key, **kwargs})
+            return SimpleNamespace(status="completed", output_text="Synthese komplett", steps=[])
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _SkipRedundantClient)
+
+    def _presearch_hits(tool: ToolSpec, q: str, **_kw: object) -> list[BrainCitation]:
+        if tool.id == "gemini_google_search":
+            return [
+                BrainCitation(url="https://example.org/gs1", title="GS1", snippet=q, source_tool="gemini_google_search"),
+                BrainCitation(url="https://example.org/gs2", title="GS2", snippet=q, source_tool="gemini_google_search"),
+            ]
+        if tool.id == "gemini_google_maps":
+            return [
+                BrainCitation(url="https://maps.google.com/?cid=1", title="Pho 1", snippet=q, source_tool="gemini_google_maps"),
+            ]
+        return [BrainCitation(url="https://example.org/other", title="Other", snippet=q, source_tool=tool.id)]
+
+    monkeypatch.setattr("ai_brain.execution.execute_search_tool", _presearch_hits)
+    secrets = BrainSecrets(gemini_free_api_key="AIzaSyFreePreKey", gemini_paid_api_key="AIzaSyPaidPreKey")
+    brain = AIWebsearchBrain.for_dashboard(create_brain_repository(sqlite_path=tmp_path / "skip_redundant.db"), secrets)
+    paid_seq = brain.get_sequence(BrainTier.PAID)
+    brain.update_sequence(
+        paid_seq.model_copy(
+            update={
+                "search_tool_sequence": ["gemini_google_search", "gemini_google_maps", "wikipedia_api"],
+                "enable_page_scraping": False,
+                "manual_override": True,
+            }
+        )
+    )
+
+    res = brain.ask("Restaurants in Berlin-Mahlsdorf", tier=BrainTier.PAID, use_maps=True)
+    assert res.text
+    assert calls
+    assert not any(c.get("tools") for c in calls)
+    brain.close()
+
+
+def test_paid_ask_non_gemini_paid_slot_uses_single_presearch_grounding_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+
+    from ai_brain.models import BrainCitation
+
+    genai_calls: list[dict[str, Any]] = []
+    oai_calls: list[dict[str, Any]] = []
+
+    class _FallbackGenAIClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            genai_calls.append({"api_key": self.api_key, **kwargs})
+            return SimpleNamespace(
+                status="completed",
+                output_text="1. An La No",
+                steps=[
+                    SimpleNamespace(
+                        type="google_maps_result",
+                        result=[
+                            SimpleNamespace(
+                                places=[
+                                    SimpleNamespace(
+                                        name="An La No",
+                                        url="https://maps.google.com/?cid=555",
+                                        review_snippets=[SimpleNamespace(title="4.8 Sterne")],
+                                    )
+                                ]
+                            )
+                        ],
+                    )
+                ],
+                usage=SimpleNamespace(
+                    total_input_tokens=150,
+                    total_output_tokens=60,
+                    total_thought_tokens=0,
+                    total_tokens=210,
+                    grounding_tool_count=[SimpleNamespace(type="google_maps", count=1)],
+                ),
+            )
+
+    def _fake_oai_http(method: str, url: str, **kwargs: Any) -> tuple[int, dict[str, str], str, bytes]:
+        oai_calls.append({"method": method, "url": url, **kwargs})
+        body = _json.dumps(
+            {
+                "choices": [{"message": {"content": "OpenAI-Compat Paid Synthese"}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 40},
+            }
+        ).encode("utf-8")
+        return 200, {}, url, body
+
+    from ai_brain.tools.registry import execute_search_tool as _real_execute_search_tool
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _FallbackGenAIClient)
+    monkeypatch.setattr("ai_brain.llm_runner.safe_http_request", _fake_oai_http)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_search_tool",
+        lambda tool, q, **kw: (
+            _real_execute_search_tool(tool, q, **kw)
+            if tool.executor_type in {"gemini_google_search", "gemini_google_maps"} and kw.get("allow_paid")
+            else (
+                []
+                if tool.executor_type in {"gemini_google_search", "gemini_google_maps"}
+                else [BrainCitation(url=f"https://example.org/{tool.id}", title="Wiki", snippet=q, source_tool=tool.id)]
+            )
+        ),
+    )
+
+    secrets = BrainSecrets(
+        gemini_free_api_key="AIzaSyFreeFallback",
+        gemini_paid_api_key="AIzaSyPaidFallback",
+        openrouter_paid_api_key="sk-or-paid-key",
+    )
+    brain = AIWebsearchBrain.for_dashboard(create_brain_repository(sqlite_path=tmp_path / "non_gemini_paid.db"), secrets)
+    oai_paid = AIModelSpec(
+        id="or/test-paid-model",
+        name="OR Test Paid",
+        provider=ModelProvider.OPENAI_COMPATIBLE,
+        model_id="test/paid-model",
+        is_free=False,
+        free_quota_period="none",
+        api_key_env="OPENROUTER_API_KEY",
+        paid_api_key_env="OPENROUTER_PAID_API_KEY",
+        base_url="https://openrouter.ai/api/v1",
+        last_status=ProbeStatus.OK,
+    )
+    brain.add_or_update_model(oai_paid)
+    paid_seq = brain.get_sequence(BrainTier.PAID)
+    brain.update_sequence(
+        paid_seq.model_copy(
+            update={
+                "search_tool_sequence": ["wikipedia_api"],
+                "paid_search_tool_sequence": ["wikipedia_api"],
+                "max_search_tools": 1,
+                "slot1_model_sequence": ["gemini-4-hydrogen"],
+                "slot2_model_sequence": ["or/test-paid-model"],
+                "enable_page_scraping": False,
+                "manual_override": True,
+            }
+        )
+    )
+
+    res = brain.ask("Vietnamesische Restaurants in Mahlsdorf", tier=BrainTier.PAID, use_maps=True)
+    assert "gemini_google_maps" in res.tools_executed
+    assert any(c.source_tool == "gemini_google_maps" for c in res.citations)
+    paid_grounding_calls = [c for c in genai_calls if c.get("tools")]
+    assert len(paid_grounding_calls) == 1
+    assert paid_grounding_calls[0]["api_key"] == "AIzaSyPaidFallback"
+    assert paid_grounding_calls[0]["tools"] == [{"type": "google_maps"}]
+    assert oai_calls
+    brain.close()
+
+
+def test_reconcile_grounding_tools_v1_heals_auto_excluded_but_respects_manual_and_prune_guard(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "heal_grounding.db"
+    repo = create_brain_repository(sqlite_path=db_file)
+    assert repo.delete_tool("gemini_google_search") is True
+    assert repo.delete_tool("gemini_google_maps") is True
+    repo.add_excluded_ids(
+        tool_ids=["gemini_google_maps"],
+        tool_reasons={"gemini_google_maps": "quota_limited"},
+    )
+    repo.add_excluded_ids(tool_ids=["gemini_google_search"])
+    repo.set_meta("grounding_tools_healed_v1", "0")
+    repo.close()
+
+    healed = create_brain_repository(sqlite_path=db_file)
+    assert healed.get_tool("gemini_google_search") is not None
+    assert healed.get_tool("gemini_google_maps") is not None
+    _, excl_t = healed.list_excluded_ids()
+    assert "gemini_google_search" not in excl_t
+    assert "gemini_google_maps" not in excl_t
+    assert healed.get_meta("grounding_tools_healed_v1") == "1"
+
+    # Manuelle Admin-Entfernung wird bei erneutem Sync respektiert
+    assert healed.delete_tool("gemini_google_maps") is True
+    healed.add_excluded_ids(tool_ids=["gemini_google_maps"], reason="manual")
+    healed.set_meta("grounding_tools_healed_v1", "0")
+    healed.close()
+
+    reopened = create_brain_repository(sqlite_path=db_file)
+    assert reopened.get_tool("gemini_google_maps") is None
+    assert "gemini_google_maps" in reopened.list_excluded_ids()[1]
+    reopened.close()
+
+    # Prune-Guard schützt Builtin-Grounding-Tools bei nicht-retired ProbeStatus.ERROR
+    guard_brain = AIWebsearchBrain.for_dashboard(
+        create_brain_repository(sqlite_path=tmp_path / "prune_guard.db"),
+        BrainSecrets(gemini_api_key="AIzaSyGuardTest"),
+    )
+    gs = guard_brain.get_tool("gemini_google_search")
+    assert gs is not None
+    guard_brain.add_or_update_tool(
+        gs.model_copy(update={"last_status": ProbeStatus.ERROR, "last_error": "API_KEY_INVALID temporary"})
+    )
+    _, rem_tools = guard_brain.cleanup_unhealthy_items()
+    assert "gemini_google_search" not in rem_tools
+    assert guard_brain.get_tool("gemini_google_search") is not None
+    guard_brain.close()

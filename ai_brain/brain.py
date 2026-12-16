@@ -211,7 +211,7 @@ def _should_clean_tool(
     *,
     fault_tolerant: bool = True,
 ) -> bool:
-    """Entscheidet fehlertolerant, ob ein Tool entfernt werden darf (HTTP-202 & dauerhafte Fehler; schont 429/5xx)."""
+    """Entfernt fehlertolerant nur dauerhaft defekte Einträge; schützt Builtin-Grounding & 429/5xx."""
     if include_http_202 and tool.last_status == ProbeStatus.BLOCKED and bool(_HTTP_202_RE.search(tool.last_error or "")):
         return True
     if tool.last_status not in bad:
@@ -221,6 +221,8 @@ def _should_clean_tool(
     # Bei temporärem 429 oder kurzzeitigem 5xx/Timeout keine API-/Builtin-Tools unwiderruflich vernichten
     if tool.last_status == ProbeStatus.QUOTA_LIMITED and tool.requires_api_key:
         return False
+    if tool.category == ToolCategory.AI_GROUNDING and tool.source == "builtin":
+        return _is_permanent_retired_error(tool.last_error)
     return not _is_transient_failure(tool.last_error)
 
 

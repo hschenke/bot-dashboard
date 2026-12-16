@@ -108,7 +108,7 @@ from ai_brain.thinking import (
 from ai_brain.unblock import UnblockSummary
 from ai_brain.video import VIDEO_QUOTA_COOLDOWN_SECONDS, preview_video_sequences
 
-__version__ = "0.44.1"
+__version__ = "0.44.2"
 
 connect = AIWebsearchBrain.connect
 is_configured = is_brain_configured

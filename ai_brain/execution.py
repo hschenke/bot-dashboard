@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime
 import logging
+import re
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -67,6 +69,11 @@ from ai_brain.tools.registry import (
 logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
 _AI_GROUNDING_SEARCH = frozenset({"gemini_google_search", "gemini_google_maps"})
+_GEMINI_COMBINED_GROUNDING_RE = re.compile(r"gemini-(?:[4-9]|3\.[5-9]|3\.\d{2,})(?:\b|-)", re.IGNORECASE)
+_GROUNDING_TOOL_MAP: tuple[tuple[str, str], ...] = (
+    ("google_search", "gemini_google_search"),
+    ("google_maps", "gemini_google_maps"),
+)
 
 
 def _resolve_timeout_seconds(tier: BrainTier, *, allow_paid: bool) -> float:
@@ -424,12 +431,14 @@ def execute_tiered_search(
                 continue
             if delta > 0:
                 usage_deltas[tool.id] = usage_deltas.get(tool.id, 0) + delta
-            if allow_paid and tool.paid_cost_per_1k > 0 and not evaluate_tool_quota(tool, usage_state).is_free_available:
-                record_tool_usage_cost(
-                    (tool.paid_cost_per_1k * max(1, delta)) / 1000.0,
-                    tool_id=tool.id,
-                    provider=("gemini" if tool.category == ToolCategory.AI_GROUNDING else tool.id),
-                )
+            if allow_paid and tool.paid_cost_per_1k > 0:
+                billable = _compute_billable_tool_units(tool, max(1, delta), usage_state)
+                if billable > 0:
+                    record_tool_usage_cost(
+                        (tool.paid_cost_per_1k * billable) / 1000.0,
+                        tool_id=tool.id,
+                        provider=("gemini" if tool.category == ToolCategory.AI_GROUNDING else tool.id),
+                    )
             if hits:
                 upd = _build_passive_tool_update(tool, ok=True, latency_ms=call_ms, result_count=len(hits))
                 if upd is not None:
@@ -857,23 +866,11 @@ def _execute_text_slot_chain(
                     synth_tools = None
                 else:
                     raise
+            grounding_tools_used: tuple[str, ...] = ()
             if synth_tools:
-                g_counts = pop_last_grounding_counts()
-                g_used = int(g_counts.get("google_search", 0))
-                if g_used > 0:
-                    record_quota_usage(repo, tool_counts={"gemini_google_search": g_used})
-                    gs_spec = repo.get_tool("gemini_google_search")
-                    if (
-                        use_paid
-                        and gs_spec is not None
-                        and gs_spec.paid_cost_per_1k > 0
-                        and not evaluate_tool_quota(gs_spec, repo.load_usage_quotas()).is_free_available
-                    ):
-                        record_tool_usage_cost(
-                            (gs_spec.paid_cost_per_1k * g_used) / 1000.0,
-                            tool_id="gemini_google_search",
-                            provider="gemini",
-                        )
+                grounding_tools_used = _record_synthesis_grounding_usage(
+                    repo, synth_tools=synth_tools, citations=citations, use_paid=use_paid
+                )
             if model.free_quota_limit > 0:
                 record_quota_usage(repo, model_counts={model.id: 1})
             return SlotOutcome(
@@ -887,6 +884,7 @@ def _execute_text_slot_chain(
                 latency_ms=int((time.monotonic() - t_start) * 1000),
                 warnings=tuple(warnings),
                 used_grounding=bool(synth_tools),
+                grounding_tools_used=grounding_tools_used,
             )
         except Exception as exc:  # noqa: BLE001
             reraise_if_cancelled(exc, cancel_check)
@@ -1164,6 +1162,88 @@ def execute_tiered_structured(
     return res.parsed, res.model_used
 
 
+def _supports_combined_search_and_maps(model: AIModelSpec) -> bool:
+    """Gemini 3.5+ und 4+ unterstützen `google_search` + `google_maps` gemeinsam in einem Call."""
+    return bool(_GEMINI_COMBINED_GROUNDING_RE.search(f"{model.id} {model.model_id}"))
+
+
+def _build_google_maps_tool_spec(latitude: float | None, longitude: float | None) -> dict[str, Any]:
+    spec: dict[str, Any] = {"type": "google_maps"}
+    if latitude is not None and longitude is not None:
+        spec["latitude"] = float(latitude)
+        spec["longitude"] = float(longitude)
+    return spec
+
+
+def _compute_billable_tool_units(
+    tool: ToolSpec,
+    used_units: int,
+    usage_state: dict[str, Any] | None,
+) -> int:
+    """Berechnet kostenpflichtige Einheiten oberhalb des verbleibenden Free-Kontingents."""
+    if used_units <= 0 or tool.paid_cost_per_1k <= 0.0:
+        return 0
+    q_snap = evaluate_tool_quota(tool, usage_state)
+    if not q_snap.is_free:
+        return used_units
+    if q_snap.limit <= 0 or q_snap.period == "unlimited":
+        return 0
+    return max(0, used_units - q_snap.remaining)
+
+
+class _PaidGroundingBudget:
+    """Thread-sicherer Guard für höchstens einen Paid-Grounding-Schritt pro `ask()`."""
+
+    def __init__(self, max_steps: int = 1) -> None:
+        self._lock = threading.Lock()
+        self._remaining = max(0, int(max_steps))
+
+    def try_consume(self) -> bool:
+        with self._lock:
+            if self._remaining <= 0:
+                return False
+            self._remaining -= 1
+            return True
+
+
+def _resolve_synthesis_grounding_tools(
+    repo: BrainRepository,
+    model: AIModelSpec,
+    tier: BrainTier,
+    *,
+    allow_paid: bool,
+    citations: list[BrainCitation],
+    usage_state: dict[str, Any] | None = None,
+    wants_maps: bool = False,
+    latitude: float | None = None,
+    longitude: float | None = None,
+) -> list[dict[str, Any]]:
+    """Ermittelt benötigte Search-/Maps-Grounding-Tools für Paid-Synthese (Free-First)."""
+    _ = usage_state
+    if not allow_paid or tier != BrainTier.PAID:
+        return []
+    if model.provider != ModelProvider.GOOGLE_GEMINI or not model.supports_google_search or model.is_deep_agent:
+        return []
+    gs_tool = repo.get_tool("gemini_google_search")
+    gm_tool = repo.get_tool("gemini_google_maps")
+    gs_enabled = gs_tool is not None and gs_tool.enabled
+    gm_enabled = gm_tool is not None and gm_tool.enabled
+    has_gs_hits = any(c.source_tool == "gemini_google_search" for c in citations)
+    has_gm_hits = any(c.source_tool == "gemini_google_maps" for c in citations)
+    need_gs = gs_enabled and ((not has_gs_hits) or len(citations) < 3)
+    need_gm = wants_maps and gm_enabled and (not has_gm_hits)
+    if not need_gs and not need_gm:
+        return []
+    maps_spec = _build_google_maps_tool_spec(latitude, longitude)
+    if need_gs and need_gm:
+        if _supports_combined_search_and_maps(model):
+            return [{"type": "google_search"}, maps_spec]
+        return [maps_spec]
+    if need_gm:
+        return [maps_spec]
+    return [{"type": "google_search"}]
+
+
 def _should_attach_synthesis_grounding(
     repo: BrainRepository,
     model: AIModelSpec,
@@ -1172,19 +1252,133 @@ def _should_attach_synthesis_grounding(
     allow_paid: bool,
     citations: list[BrainCitation],
     usage_state: dict[str, Any] | None = None,
+    wants_maps: bool = False,
 ) -> bool:
-    """Aktiviert natives Gemini Google-Search-Grounding im Paid-Modus kostenbewusst bei freiem Kontingent."""
-    if not allow_paid or tier != BrainTier.PAID:
-        return False
-    if model.provider != ModelProvider.GOOGLE_GEMINI or not model.supports_google_search or model.is_deep_agent:
-        return False
+    """Aktiviert natives Gemini Search-/Maps-Grounding im Paid-Modus kostenbewusst (Free-First)."""
+    return bool(
+        _resolve_synthesis_grounding_tools(
+            repo,
+            model,
+            tier,
+            allow_paid=allow_paid,
+            citations=citations,
+            usage_state=usage_state,
+            wants_maps=wants_maps,
+        )
+    )
+
+
+def _record_synthesis_grounding_usage(
+    repo: BrainRepository,
+    *,
+    synth_tools: list[dict[str, Any]],
+    citations: list[BrainCitation],
+    use_paid: bool,
+) -> tuple[str, ...]:
+    """Erfasst Free-Quota und Paid-Kosten für Search-/Maps-Grounding aus einem Synthese-Call."""
+    g_counts = pop_last_grounding_counts()
+    pre_usage = repo.load_usage_quotas()
+    attached_types = {str(t.get("type") or "").strip().lower() for t in synth_tools}
+    tool_counts: dict[str, int] = {}
+    used_tool_ids: list[str] = []
+    for g_key, tool_id in _GROUNDING_TOOL_MAP:
+        raw_cnt = int(g_counts.get(g_key, 0))
+        if raw_cnt <= 0 and g_key in attached_types and any(c.source_tool == tool_id for c in citations):
+            raw_cnt = 1
+        if raw_cnt > 0:
+            tool_counts[tool_id] = raw_cnt
+            spec = repo.get_tool(tool_id)
+            if use_paid and spec is not None and spec.paid_cost_per_1k > 0:
+                billable = _compute_billable_tool_units(spec, raw_cnt, pre_usage)
+                if billable > 0:
+                    record_tool_usage_cost(
+                        (spec.paid_cost_per_1k * billable) / 1000.0,
+                        tool_id=tool_id,
+                        provider="gemini",
+                    )
+        if g_key in attached_types or raw_cnt > 0:
+            used_tool_ids.append(tool_id)
+    if tool_counts:
+        record_quota_usage(repo, tool_counts=tool_counts)
+    return tuple(used_tool_ids)
+
+
+def _run_paid_presearch_grounding_fallback(
+    repo: BrainRepository,
+    secrets: BrainSecrets,
+    runner: UnifiedLLMRunner,
+    clean_q: str,
+    *,
+    language: str,
+    citations: list[BrainCitation],
+    wants_maps: bool,
+    latitude: float | None,
+    longitude: float | None,
+    usage_state: dict[str, Any] | None,
+    grounding_budget: _PaidGroundingBudget,
+    on_action: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> tuple[list[BrainCitation], str]:
+    """Führt höchstens 1 Paid-Grounding-Suche aus, wenn kein Gemini-Synthese-Slot verfügbar ist."""
+    if not clean_q:
+        return [], ""
+    has_gs_hits = any(c.source_tool == "gemini_google_search" for c in citations)
+    has_gm_hits = any(c.source_tool == "gemini_google_maps" for c in citations)
     gs_tool = repo.get_tool("gemini_google_search")
-    if gs_tool is None or not gs_tool.enabled:
-        return False
-    has_google_hits = any(c.source_tool == "gemini_google_search" for c in citations)
-    if not evaluate_tool_quota(gs_tool, usage_state).is_free_available:
-        return False
-    return (not has_google_hits) or len(citations) < 3
+    gm_tool = repo.get_tool("gemini_google_maps")
+    target_tool: ToolSpec | None = None
+    if wants_maps and not has_gm_hits and gm_tool is not None and gm_tool.enabled:
+        target_tool = gm_tool
+    elif ((not has_gs_hits) or len(citations) < 3) and gs_tool is not None and gs_tool.enabled:
+        target_tool = gs_tool
+    if target_tool is None or not secrets.has_tool_key(target_tool, allow_paid=True):
+        return [], ""
+    g_model = select_grounding_model(
+        repo.list_models(enabled_only=True),
+        secrets,
+        executor_type=target_tool.executor_type,
+        allow_paid=True,
+    )
+    if g_model is None or not grounding_budget.try_consume():
+        return [], ""
+    if on_action:
+        on_action(f"🔎 Paid-Grounding Fallback via {target_tool.name}...")
+    tool, hits, call_ms, delta, exc, _ = _run_single_search_tool(
+        target_tool,
+        clean_q,
+        language=language,
+        secrets=secrets,
+        runner=runner,
+        grounding_model=g_model,
+        latitude=latitude,
+        longitude=longitude,
+        allow_paid=True,
+        isolate_usage=False,
+        cancel_check=cancel_check,
+    )
+    if exc is not None:
+        reraise_if_cancelled(exc, cancel_check)
+        upd = _build_passive_tool_update(
+            tool, ok=False, latency_ms=call_ms, exc=exc if isinstance(exc, Exception) else None
+        )
+        if upd is not None:
+            _persist_passive_tool_health(repo, [upd])
+        return [], ""
+    if delta > 0:
+        record_quota_usage(repo, tool_counts={tool.id: delta})
+    if tool.paid_cost_per_1k > 0:
+        billable = _compute_billable_tool_units(tool, max(1, delta), usage_state)
+        if billable > 0:
+            record_tool_usage_cost(
+                (tool.paid_cost_per_1k * billable) / 1000.0,
+                tool_id=tool.id,
+                provider="gemini",
+            )
+    if hits:
+        upd = _build_passive_tool_update(tool, ok=True, latency_ms=call_ms, result_count=len(hits))
+        if upd is not None:
+            _persist_passive_tool_health(repo, [upd])
+    return hits, tool.id
 
 
 def execute_tiered_ask(
@@ -1210,6 +1404,10 @@ def execute_tiered_ask(
     t0 = time.monotonic()
     eff_paid = bool((allow_paid if paid_allowed is None else paid_allowed) and tier == BrainTier.PAID)
     seq = repo.get_sequence(tier)
+    clean_q = " ".join((query or "").split())[:240]
+    wants_maps = (use_maps is True) or (
+        use_maps is None and (is_geo_or_maps_query(clean_q) or (latitude is not None and longitude is not None))
+    )
     max_hits = 3 if probe_mode else (10 if eff_paid else 8)
     search_res = execute_tiered_search(
         repo,
@@ -1229,6 +1427,46 @@ def execute_tiered_ask(
 
     combined_citations = list(search_res.citations)
     tools_executed = list(search_res.tools_executed)
+
+    check_cancelled(cancel_check)
+    usage_state = repo.load_usage_quotas()
+    slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
+        repo, secrets, tier, paid_allowed=eff_paid, require_structured=False, usage_state=usage_state
+    )
+    grounding_budget = _PaidGroundingBudget(max_steps=1 if (eff_paid and not probe_mode) else 0)
+    grounding_slot = 2 if (slot2_cands and slot2_paid) else (1 if (slot1_cands and slot1_paid) else 0)
+    target_slot_cands = slot2_cands if grounding_slot == 2 else (slot1_cands if grounding_slot == 1 else [])
+    has_paid_gemini_synth = bool(
+        target_slot_cands
+        and target_slot_cands[0].provider == ModelProvider.GOOGLE_GEMINI
+        and target_slot_cands[0].supports_google_search
+        and not target_slot_cands[0].is_deep_agent
+    )
+    if eff_paid and not probe_mode and not has_paid_gemini_synth:
+        extra_hits, extra_tool_id = _run_paid_presearch_grounding_fallback(
+            repo,
+            secrets,
+            runner,
+            clean_q,
+            language=language,
+            citations=combined_citations,
+            wants_maps=wants_maps,
+            latitude=latitude,
+            longitude=longitude,
+            usage_state=usage_state,
+            grounding_budget=grounding_budget,
+            on_action=on_action,
+            cancel_check=cancel_check,
+        )
+        if extra_tool_id and extra_tool_id not in tools_executed:
+            tools_executed.append(extra_tool_id)
+        if extra_hits:
+            seen_urls = {c.url for c in combined_citations}
+            for hit in extra_hits:
+                if hit.url not in seen_urls:
+                    seen_urls.add(hit.url)
+                    combined_citations.append(hit)
+        usage_state = repo.load_usage_quotas()
 
     check_cancelled(cancel_check)
     pages: list[BrainFetchedPage] = []
@@ -1256,22 +1494,26 @@ def execute_tiered_ask(
     )
     sys_msg = system_instruction or _build_default_system_instruction(tier, allow_paid=eff_paid)
     timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
-
-    usage_state = repo.load_usage_quotas()
-    slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
-        repo, secrets, tier, paid_allowed=eff_paid, require_structured=False, usage_state=usage_state
-    )
     search_warnings = [f"{k}: {v}" for k, v in search_res.tool_errors.items()]
 
-    def _tools_for_slot(use_paid_slot: bool) -> Callable[[AIModelSpec], list[dict[str, Any]] | None]:
+    def _tools_for_slot(slot_idx: int, use_paid_slot: bool) -> Callable[[AIModelSpec], list[dict[str, Any]] | None]:
         def _resolve(model: AIModelSpec) -> list[dict[str, Any]] | None:
-            if probe_mode:
+            if probe_mode or not use_paid_slot or slot_idx != grounding_slot:
                 return None
-            if _should_attach_synthesis_grounding(
-                repo, model, tier, allow_paid=use_paid_slot, citations=combined_citations, usage_state=usage_state
-            ):
-                return [{"type": "google_search"}]
-            return None
+            tools_spec = _resolve_synthesis_grounding_tools(
+                repo,
+                model,
+                tier,
+                allow_paid=use_paid_slot,
+                citations=combined_citations,
+                usage_state=usage_state,
+                wants_maps=wants_maps,
+                latitude=latitude,
+                longitude=longitude,
+            )
+            if not tools_spec or not grounding_budget.try_consume():
+                return None
+            return tools_spec
 
         return _resolve
 
@@ -1302,7 +1544,7 @@ def execute_tiered_ask(
         tier=tier,
         system_instruction=sys_msg,
         timeout_seconds=timeout_s,
-        tools_fn=_tools_for_slot(slot1_paid),
+        tools_fn=_tools_for_slot(1, slot1_paid),
         probe_mode=probe_mode,
         on_action=on_action,
         cancel_check=cancel_check,
@@ -1318,7 +1560,7 @@ def execute_tiered_ask(
             tier=tier,
             system_instruction=sys_msg,
             timeout_seconds=timeout_s,
-            tools_fn=_tools_for_slot(slot2_paid),
+            tools_fn=_tools_for_slot(2, slot2_paid),
             probe_mode=probe_mode,
             on_action=on_action,
             cancel_check=cancel_check,
@@ -1359,8 +1601,15 @@ def execute_tiered_ask(
         on_action=on_action,
         cancel_check=cancel_check,
     )
-    if ((out1 and out1.used_grounding) or (out2 and out2.used_grounding)) and "gemini_google_search" not in tools_executed:
-        tools_executed.append("gemini_google_search")
+    for outcome in (out1, out2):
+        if outcome is None:
+            continue
+        if outcome.grounding_tools_used:
+            for g_tid in outcome.grounding_tools_used:
+                if g_tid not in tools_executed:
+                    tools_executed.append(g_tid)
+        elif outcome.used_grounding and "gemini_google_search" not in tools_executed:
+            tools_executed.append("gemini_google_search")
     all_cites = merge_citations(combined_citations, merged.citations)
     snap = peek_usage_snapshot()
     return BrainGenerationResult(

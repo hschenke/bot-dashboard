@@ -56,6 +56,7 @@ class SlotOutcome:
     latency_ms: int = 0
     warnings: tuple[str, ...] = ()
     used_grounding: bool = False
+    grounding_tools_used: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

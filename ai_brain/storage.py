@@ -340,6 +340,8 @@ class BrainRepository:
                 self.set_meta("cost_cap_v1_pruned", "1")
             if self.get_meta("two_tier_v1") != "1":
                 self._migrate_to_two_tiers()
+            if self.get_meta("grounding_tools_healed_v1") != "1":
+                self._reconcile_grounding_tools_v1()
             if self.get_meta("usage_daily_backfilled_v1") != "1":
                 self._backfill_usage_daily_from_logs()
             self.prune_expired_access_logs()
@@ -373,6 +375,7 @@ class BrainRepository:
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("hybrid_dual_v1", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("cost_cap_v1_pruned", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("two_tier_v1", "1")))
+        stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("grounding_tools_healed_v1", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("usage_daily_backfilled_v1", "1")))
         self._executor.execute_batch(stmts)
 
@@ -415,6 +418,47 @@ class BrainRepository:
                 self.upsert_sequence(seq)
         self.set_meta("paid_value_v1", "1")
         self.set_meta("hybrid_dual_v1", "1")
+
+    def _reconcile_grounding_tools_v1(self) -> None:
+        """Einmalige Heilung: stellt versehentlich ausgeschlossene Builtin-Grounding-Tools wieder her."""
+        from ai_brain.optimizer import optimize_tier_sequences
+
+        target_ids = {"gemini_google_search", "gemini_google_maps"}
+        excl_m, excl_t = self.list_excluded_ids()
+        m_reasons, t_reasons = self.list_excluded_reasons()
+        existing_by_id = {t.id: t for t in self.list_tools()}
+        healed_tools: list[ToolSpec] = []
+        excl_changed = False
+
+        for builtin in build_default_tools():
+            if builtin.id not in target_ids:
+                continue
+            if builtin.id in excl_t:
+                if t_reasons.get(builtin.id) == "manual":
+                    continue
+                excl_t.discard(builtin.id)
+                t_reasons.pop(builtin.id, None)
+                excl_changed = True
+            if builtin.id not in existing_by_id:
+                healed_tools.append(builtin)
+
+        if healed_tools:
+            self.upsert_tools_batch(healed_tools)
+        if excl_changed:
+            self._save_excluded_ids(excl_m, excl_t)
+            self._save_excluded_reasons(m_reasons, t_reasons)
+        if healed_tools or excl_changed:
+            seqs = optimize_tier_sequences(
+                self.list_models(),
+                self.list_tools(),
+                self.list_sequences(),
+                force_overwrite=False,
+                usage_state=self.load_usage_quotas(),
+            )
+            for seq in seqs.values():
+                if not seq.manual_override:
+                    self.upsert_sequence(seq)
+        self.set_meta("grounding_tools_healed_v1", "1")
 
     def _backfill_usage_daily_from_logs(self) -> None:
         """Überträgt bestehende Paid-Log-Einträge einmalig in `brain_usage_daily`."""
