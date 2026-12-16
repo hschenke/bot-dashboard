@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import threading
@@ -26,6 +27,7 @@ from ai_brain.thinking import next_fallback_generation_config
 from ai_brain.tools.http_utils import API_HEADERS, safe_http_request
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
+logger = logging.getLogger(__name__)
 _GROUNDING_LOCAL = threading.local()
 _USAGE_LOCAL = threading.local()
 _CANCEL_LOCK = threading.Lock()
@@ -63,6 +65,13 @@ def reraise_if_cancelled(
     if cancel_check is not None:
         check_cancelled(cancel_check)
 _LONG_CONTEXT_THRESHOLD_TOKENS = 200_000
+_TIMEOUT_ERROR_MARKERS = (
+    "timeout",
+    "timed out",
+    "readtimeout",
+    "deadline_exceeded",
+    "deadline exceeded",
+)
 _QUOTA_MARKERS = ("429", "quota", "resource_exhausted", "too_many_requests", "ratelimit")
 _PERMANENT_ERROR_MARKERS = (
     "400",
@@ -116,6 +125,14 @@ def is_transient_error_text(message: str) -> bool:
     if any(tok in msg for tok in _PERMANENT_ERROR_MARKERS):
         return False
     return any(tok in msg for tok in _TRANSIENT_ERROR_MARKERS)
+
+
+def is_timeout_error(exc: BaseException) -> bool:
+    """Erkennt Timeout-Fehler (inkl. ReadTimeout / DeadlineExceeded)."""
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _TIMEOUT_ERROR_MARKERS)
 
 
 def is_transient_llm_error(exc: Exception) -> bool:
@@ -226,6 +243,9 @@ def extract_interaction_token_usage(
     )
     thought_tok = extract_interaction_thought_tokens(interaction)
     eff_out = out_tok + thought_tok
+    total_tok = _safe_int_attr(usage, "total_tokens", "total_token_count") if usage is not None else 0
+    if total_tok > (in_tok + eff_out):
+        in_tok += total_tok - (in_tok + eff_out)
     if in_tok <= 0 and fallback_prompt:
         in_tok = max(1, len(fallback_prompt) // 4)
     if eff_out <= 0 and fallback_output:
@@ -302,6 +322,7 @@ def record_llm_usage(
         in_rate, out_rate = resolve_model_token_costs(model)
         if (
             model.provider in {ModelProvider.GOOGLE_GEMINI, ModelProvider.GEMINI_DEEP_AGENT}
+            and "gemini-4-" not in model.model_id.lower()
             and in_t > _LONG_CONTEXT_THRESHOLD_TOKENS
         ):
             in_rate *= 2.0
@@ -322,6 +343,24 @@ def record_llm_usage(
             thought_tokens=thought_t,
             cost_usd=round(call_cost, 6) if allow_paid else 0.0,
         )
+    )
+
+
+def _record_paid_timeout_fallback(
+    model: AIModelSpec,
+    *,
+    allow_paid: bool,
+    prompt_text: str,
+) -> None:
+    """Erfasst konservative Input-Tokens, wenn ein Paid-Call nach Versand per Timeout abbricht."""
+    if not allow_paid:
+        return
+    est_in = max(1, len(prompt_text) // 4)
+    record_llm_usage(model, input_tokens=est_in, output_tokens=0, allow_paid=True)
+    logger.warning(
+        "Paid call to %s timed out; recorded fallback input_tokens=%d",
+        model.model_id,
+        est_in,
     )
 
 
@@ -543,7 +582,7 @@ class UnifiedLLMRunner:
     ) -> None:
         self._secrets = secrets
         self._genai_client = genai_client
-        self._genai_clients: dict[str, genai.Client] = {}
+        self._genai_clients: dict[tuple[str, int], genai.Client] = {}
         self._rate_limiter = rate_limiter or get_global_rate_limiter(paid=False)
         self._paid_rate_limiter = paid_rate_limiter or rate_limiter or get_global_rate_limiter(paid=True)
 
@@ -569,15 +608,17 @@ class UnifiedLLMRunner:
             key, missing_env = self._secrets.resolve_gemini_key(allow_paid=allow_paid)
         if not key:
             raise BrainProviderError(f"Kein gültiger {missing_env or 'GEMINI_API_KEY'} konfiguriert.")
-        cached = self._genai_clients.get(key)
+        hop_timeout_ms = max(60_000, int(timeout_seconds * 1000))
+        cache_key = (key, hop_timeout_ms)
+        cached = self._genai_clients.get(cache_key)
         if cached is not None:
             return cached
-        http_opts = {"timeout": max(60_000, int(timeout_seconds * 1000)), "retry_options": {"attempts": 1}}
+        http_opts = {"timeout": hop_timeout_ms, "retry_options": {"attempts": 1}}
         try:
             client = genai.Client(api_key=key, http_options=http_opts)
         except TypeError:
             client = genai.Client(api_key=key)
-        self._genai_clients[key] = client
+        self._genai_clients[cache_key] = client
         return client
 
     def _run_with_transient_retry(
@@ -605,6 +646,12 @@ class UnifiedLLMRunner:
             except Exception as exc:
                 reraise_if_cancelled(exc, cancel_check)
                 last_exc = exc
+                if paid and is_timeout_error(exc):
+                    logger.warning(
+                        "Paid LLM call timed out; skipping retry to avoid duplicate billing: %s",
+                        str(exc)[:160],
+                    )
+                    raise
                 if is_quota_error(exc):
                     limiter.notify_rate_limit(2.0 if paid else 5.0)
                     raise
@@ -636,6 +683,24 @@ class UnifiedLLMRunner:
                 if next_gc:
                     cur_kwargs["generation_config"] = next_gc
         return client.interactions.create(**cur_kwargs)
+
+    def _create_interaction_tracked(
+        self,
+        client: Any,
+        kwargs: dict[str, Any],
+        model: AIModelSpec,
+        *,
+        effective_paid: bool,
+        prompt_text: str,
+    ) -> Any:
+        try:
+            return self._create_interaction_with_fallbacks(client, kwargs)
+        except Exception as exc:
+            if effective_paid and is_timeout_error(exc):
+                _record_paid_timeout_fallback(
+                    model, allow_paid=True, prompt_text=prompt_text
+                )
+            raise
 
     def run_text(
         self,
@@ -706,7 +771,10 @@ class UnifiedLLMRunner:
             kwargs["generation_config"] = dict(generation_config)
 
         def _invoke() -> tuple[str, list[BrainCitation]]:
-            interaction = self._create_interaction_with_fallbacks(client, kwargs)
+            prompt_txt = f"{system_instruction}\n{prompt}"
+            interaction = self._create_interaction_tracked(
+                client, kwargs, model, effective_paid=effective_paid, prompt_text=prompt_txt
+            )
             fail_reason = _describe_failed_interaction(interaction)
             if fail_reason:
                 _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
@@ -720,7 +788,9 @@ class UnifiedLLMRunner:
                 retry_kwargs = {k: v for k, v in kwargs.items() if k != "generation_config"}
                 if uncapped_gc:
                     retry_kwargs["generation_config"] = uncapped_gc
-                interaction = self._create_interaction_with_fallbacks(client, retry_kwargs)
+                interaction = self._create_interaction_tracked(
+                    client, retry_kwargs, model, effective_paid=effective_paid, prompt_text=prompt_txt
+                )
                 fail_reason = _describe_failed_interaction(interaction)
                 if fail_reason:
                     _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
@@ -825,7 +895,13 @@ class UnifiedLLMRunner:
             kwargs["generation_config"] = dict(generation_config)
 
         def _invoke() -> ModelT:
-            interaction = self._create_interaction_with_fallbacks(client, kwargs)
+            interaction = self._create_interaction_tracked(
+                client,
+                kwargs,
+                model,
+                effective_paid=effective_paid,
+                prompt_text=f"{system_instruction}\n{prompt}",
+            )
             fail_reason = _describe_failed_interaction(interaction)
             if fail_reason:
                 _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)
@@ -906,7 +982,13 @@ class UnifiedLLMRunner:
             kwargs["generation_config"] = dict(generation_config)
 
         def _invoke() -> str:
-            interaction = self._create_interaction_with_fallbacks(client, kwargs)
+            interaction = self._create_interaction_tracked(
+                client,
+                kwargs,
+                model,
+                effective_paid=effective_paid,
+                prompt_text=f"{system_instruction}\n{fallback_prompt_text}",
+            )
             fail_reason = _describe_failed_interaction(interaction)
             if fail_reason:
                 _record_interaction_usage_if_present(interaction, model, allow_paid=effective_paid)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import math
 import re
 
@@ -60,6 +61,11 @@ _KNOWN_TOKEN_RATES_PER_1M: tuple[tuple[str, tuple[float, float]], ...] = (
 _MINI_WORD_RE = re.compile(r"(?:^|[-_/: ])mini(?:$|[-_/: ])")
 _PAID_ONLY_PRO_RE = re.compile(r"(?:^|[-_/: ])pro(?:$|[-_/: ])")
 _PAID_ONLY_MARKERS = ("deep-research", "argon", "carbon", "neon", "ultra")
+_FLASH_INTRO_END_DATE = datetime.date(2026, 12, 31)
+_FLASH_3X_INTRO_KEYS = frozenset(
+    {"gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash", "gemini-3.9-flash"}
+)
+_FLASH_3X_STANDARD_RATES = (1.50, 7.50)
 
 # Realistische Referenzgröße pro typischer Bot-Abfrage (3.000 Input + 1.000 Output Tokens = 4k Tokens).
 TYPICAL_QUERY_INPUT_TOKENS = 3000
@@ -91,7 +97,26 @@ __all__ = [
 ]
 
 
-def resolve_model_token_costs(model: AIModelSpec) -> tuple[float, float]:
+def _resolve_known_token_rates(
+    slug: str,
+    *,
+    as_of: datetime.date | None = None,
+) -> tuple[float, float] | None:
+    """Sucht bekannte Token-Preise inkl. Stichtagswechsel für Gemini 3.6–3.9 Flash."""
+    ref_date = as_of or datetime.datetime.now(datetime.UTC).date()
+    for key, rates in _KNOWN_TOKEN_RATES_PER_1M:
+        if key in slug:
+            if key in _FLASH_3X_INTRO_KEYS and ref_date > _FLASH_INTRO_END_DATE:
+                return _FLASH_3X_STANDARD_RATES
+            return rates
+    return None
+
+
+def resolve_model_token_costs(
+    model: AIModelSpec,
+    *,
+    as_of: datetime.date | None = None,
+) -> tuple[float, float]:
     """Ermittelt (Input-USD/1M, Output-USD/1M) aus explizitem Wert, Preistabelle oder Tier-Heuristik."""
     if model.input_cost_per_1m is not None or model.output_cost_per_1m is not None:
         return float(model.input_cost_per_1m or 0.0), float(model.output_cost_per_1m or 0.0)
@@ -102,9 +127,9 @@ def resolve_model_token_costs(model: AIModelSpec) -> tuple[float, float]:
     if "gemma-" in slug:
         return 0.0, 0.0
 
-    for key, rates in _KNOWN_TOKEN_RATES_PER_1M:
-        if key in slug:
-            return rates
+    known = _resolve_known_token_rates(slug, as_of=as_of)
+    if known is not None:
+        return known
 
     if "flash-lite" in slug:
         return 0.25, 1.25

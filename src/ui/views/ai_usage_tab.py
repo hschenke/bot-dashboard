@@ -134,8 +134,8 @@ def _render_status_and_kpis(summary: PaidUsageSummary) -> None:
         f"Thought {_format_tokens(summary.total_paid_thought_tokens)})"
     )
     st.caption(
-        "Schätzung (USD netto) für alle über ai_brain gerouteten Paid-Calls · "
-        "Externe/ältere Key-Aufrufe & MwSt. siehe Google AI Studio."
+        "Schätzung (USD netto) für abgeschlossene ai_brain Paid-Calls inkl. Timeout-Input-Fallback · "
+        "Abgebrochene In-Flight-Calls, externe/ältere Keys, EUR-Kurs & 19 % MwSt. siehe Google AI Studio / Cloud Billing."
     )
 
     if (

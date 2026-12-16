@@ -1573,13 +1573,27 @@ def test_v041_stateless_tabs_nonblocking_swr_and_live_poller(
     assert tool_snap.events[0].is_paid is True
     assert abs(tool_snap.cost_usd - 0.035) < 1e-6
 
+    from ai_brain import AIModelSpec
+
     gemini_model = create_dashboard_brain(settings).get_model("gemini-4-neon")
     assert gemini_model is not None and gemini_model.provider == ModelProvider.GOOGLE_GEMINI
     reset_usage_accumulator()
     record_llm_usage(gemini_model, input_tokens=250_000, output_tokens=10_000, allow_paid=True)
     lc_snap = pop_usage_snapshot()
-    # 250k * (3.00*2.0)/1M + 10k * (15.00*1.5)/1M = 1.50 + 0.225 = 1.725
-    assert abs(lc_snap.cost_usd - 1.725) < 1e-5
+    # Gemini 4 nutzt einheitlichen 1M-Kontext-Preis ohne >200k-Aufschlag: 250k * $3.00/1M + 10k * $15.00/1M = $0.90
+    assert abs(lc_snap.cost_usd - 0.90) < 1e-5
+
+    pro_model = AIModelSpec(
+        id="gemini-3.1-pro",
+        name="Gemini 3.1 Pro",
+        provider=ModelProvider.GOOGLE_GEMINI,
+        model_id="gemini-3.1-pro",
+    )
+    reset_usage_accumulator()
+    record_llm_usage(pro_model, input_tokens=250_000, output_tokens=10_000, allow_paid=True)
+    pro_snap = pop_usage_snapshot()
+    # Gemini 3.1 Pro >200k-Aufschlag: 250k * ($2.00*2.0)/1M + 10k * ($12.00*1.5)/1M = 1.00 + 0.18 = $1.18
+    assert abs(pro_snap.cost_usd - 1.18) < 1e-5
 
     probe_db = tmp_path / "paid_probe_persist.db"
     monkeypatch.setenv("BRAIN_SQLITE_PATH", str(probe_db))

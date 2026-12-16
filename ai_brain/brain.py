@@ -908,41 +908,49 @@ class AIWebsearchBrain:
             target_models = [self._select_quick_verify_model(target_models)]
 
         probe_timeout = 25.0 if quick_verify else 30.0
-        for model in target_models:
-            um, entry = bench.probe_model(
-                model,
-                usage_state=usage_state,
-                include_paid=is_paid_key,
-                force_paid_key=is_paid_key,
-                timeout_seconds=probe_timeout,
-            )
-            if um != model:
-                self._repo.upsert_model(um)
-            entries.append(entry)
-
-        target_tools = (
-            []
-            if (quick_verify and target_models)
-            else [t for t in self._repo.list_tools(enabled_only=True) if _tool_matches_secret_env(t, clean_name)]
-        )
-        if target_tools:
-            all_models = self._repo.list_models(enabled_only=True)
-            for tool in target_tools:
-                g_model = select_grounding_model(
-                    all_models, self._secrets, executor_type=tool.executor_type, allow_paid=is_paid_key
-                )
-                ut, entry = bench.probe_tool(
-                    tool,
-                    DEFAULT_TEST_QUERY,
-                    DEFAULT_TEST_URL,
-                    g_model,
+        reset_usage_accumulator()
+        try:
+            for model in target_models:
+                um, entry = bench.probe_model(
+                    model,
                     usage_state=usage_state,
                     include_paid=is_paid_key,
-                    include_quota_tools=True,
+                    force_paid_key=is_paid_key,
+                    timeout_seconds=probe_timeout,
                 )
-                if ut != tool:
-                    self._repo.upsert_tool(ut)
+                if um != model:
+                    self._repo.upsert_model(um)
                 entries.append(entry)
+
+            target_tools = (
+                []
+                if (quick_verify and target_models)
+                else [t for t in self._repo.list_tools(enabled_only=True) if _tool_matches_secret_env(t, clean_name)]
+            )
+            if target_tools:
+                all_models = self._repo.list_models(enabled_only=True)
+                for tool in target_tools:
+                    g_model = select_grounding_model(
+                        all_models, self._secrets, executor_type=tool.executor_type, allow_paid=is_paid_key
+                    )
+                    ut, entry = bench.probe_tool(
+                        tool,
+                        DEFAULT_TEST_QUERY,
+                        DEFAULT_TEST_URL,
+                        g_model,
+                        usage_state=usage_state,
+                        include_paid=is_paid_key,
+                        include_quota_tools=True,
+                    )
+                    if ut != tool:
+                        self._repo.upsert_tool(ut)
+                    entries.append(entry)
+        finally:
+            self._record_usage_from_snapshot(
+                action="probe",
+                tier=("paid" if is_paid_key else ""),
+                snap=pop_usage_snapshot(),
+            )
 
         updated_seqs = self._repo.list_sequences()
         if any(e.status == ProbeStatus.OK for e in entries):

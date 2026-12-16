@@ -19,6 +19,7 @@ from ai_brain.llm_runner import (
     check_cancelled,
     is_cancel_exception,
     is_quota_error,
+    is_timeout_error,
     merge_usage_snapshot,
     peek_usage_snapshot,
     pop_last_grounding_counts,
@@ -70,7 +71,7 @@ _AI_GROUNDING_SEARCH = frozenset({"gemini_google_search", "gemini_google_maps"})
 
 def _resolve_timeout_seconds(tier: BrainTier, *, allow_paid: bool) -> float:
     if tier == BrainTier.PAID and allow_paid:
-        return 75.0
+        return 180.0
     return 45.0
 
 
@@ -840,7 +841,7 @@ def _execute_text_slot_chain(
                 )
             except Exception as exc:
                 reraise_if_cancelled(exc, cancel_check)
-                if synth_tools and not is_quota_error(exc):
+                if synth_tools and not is_quota_error(exc) and not (use_paid and is_timeout_error(exc)):
                     check_cancelled(cancel_check)
                     text, citations = runner.run_text(
                         model,
@@ -1178,10 +1179,10 @@ def _should_attach_synthesis_grounding(
     if model.provider != ModelProvider.GOOGLE_GEMINI or not model.supports_google_search or model.is_deep_agent:
         return False
     gs_tool = repo.get_tool("gemini_google_search")
-    if gs_tool is not None and not gs_tool.enabled:
+    if gs_tool is None or not gs_tool.enabled:
         return False
     has_google_hits = any(c.source_tool == "gemini_google_search" for c in citations)
-    if gs_tool is not None and not evaluate_tool_quota(gs_tool, usage_state).is_free_available:
+    if not evaluate_tool_quota(gs_tool, usage_state).is_free_available:
         return False
     return (not has_google_hits) or len(citations) < 3
 

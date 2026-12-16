@@ -5472,3 +5472,230 @@ def test_v044_two_tier_free_paid_migration_legacy_normalization_and_media_base_a
         assert [m.id for m in paid_s1[:2]] == ["gemini-4-hydrogen", "gemini-3.8-flash"]
         assert paid_s2[0].id == "gemini-4-neon"
     migrated.close()
+
+
+def test_paid_timeout_does_not_retry_and_records_fallback_usage() -> None:
+    from ai_brain.llm_runner import UnifiedLLMRunner, pop_usage_snapshot, reset_usage_accumulator
+
+    spec = AIModelSpec(
+        id="gemini-4-hydrogen",
+        name="Gemini 4 Hydrogen",
+        provider=ModelProvider.GOOGLE_GEMINI,
+        model_id="gemini-4-hydrogen",
+        paid_api_key_env="GEMINI_PAID_API_KEY",
+    )
+    mock_client = MagicMock()
+    mock_client.interactions.create.side_effect = TimeoutError("Read timed out")
+    runner = UnifiedLLMRunner(
+        BrainSecrets(gemini_paid_api_key="AIzaSyPaidTestKey"),
+        genai_client=mock_client,
+    )
+
+    reset_usage_accumulator()
+    with pytest.raises(TimeoutError):
+        runner.run_text(spec, "Analysiere ausführlich " * 40, allow_paid=True, max_attempts=3)
+    assert mock_client.interactions.create.call_count == 1
+    snap = pop_usage_snapshot()
+    assert snap.input_tokens > 0
+    assert snap.cost_usd > 0.0
+    assert len(snap.events) == 1
+    assert snap.events[0].is_paid is True
+
+    # 503 Service Unavailable wird im Paid-Modus weiterhin wiederholt
+    flaky_calls = {"count": 0}
+
+    def _flaky_503(**_kwargs: Any) -> SimpleNamespace:
+        flaky_calls["count"] += 1
+        if flaky_calls["count"] == 1:
+            raise RuntimeError("503 UNAVAILABLE temporary spike")
+        return SimpleNamespace(status="completed", output_text="OK", steps=[])
+
+    mock_client.interactions.create.side_effect = _flaky_503
+    txt, _ = runner.run_text(spec, "Ping", allow_paid=True, max_attempts=3)
+    assert txt == "OK"
+    assert flaky_calls["count"] == 2
+    pop_usage_snapshot()
+
+
+def test_genai_client_cache_respects_larger_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_brain.llm_runner import UnifiedLLMRunner
+
+    created: list[dict[str, Any]] = []
+
+    class _RecordingClient:
+        def __init__(self, api_key: str, http_options: dict[str, Any] | None = None) -> None:
+            created.append({"api_key": api_key, "http_options": http_options})
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _RecordingClient)
+    runner = UnifiedLLMRunner(BrainSecrets(gemini_paid_api_key="AIzaSyPaidTimeoutTest"))
+    c1 = runner.get_genai_client(timeout_seconds=30.0, allow_paid=True)
+    c2 = runner.get_genai_client(timeout_seconds=180.0, allow_paid=True)
+    c3 = runner.get_genai_client(timeout_seconds=180.0, allow_paid=True)
+    assert c1 is not c2
+    assert c2 is c3
+    assert len(created) == 2
+    assert created[0]["http_options"]["timeout"] == 60_000
+    assert created[1]["http_options"]["timeout"] == 180_000
+
+
+def test_excluded_google_search_not_attached_and_paid_timeout_skips_notools_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain.exceptions import BrainProviderError
+    from ai_brain.execution import _execute_text_slot_chain, _should_attach_synthesis_grounding
+    from ai_brain.llm_runner import UnifiedLLMRunner, pop_usage_snapshot, reset_usage_accumulator
+    from ai_brain.models import BrainCitation
+
+    recorded_calls: list[dict[str, Any]] = []
+
+    class _FakeGenAIClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+
+        def _create(self, **kwargs: Any) -> SimpleNamespace:
+            recorded_calls.append({"api_key": self.api_key, **kwargs})
+            if kwargs.get("response_format"):
+                return SimpleNamespace(status="completed", output_text='{"ok": true}', steps=[])
+            return SimpleNamespace(status="completed", output_text="Synthese fertig", steps=[])
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _FakeGenAIClient)
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_search_tool",
+        lambda tool, q, **_kw: [
+            BrainCitation(url="https://example.org/1", title="Quelle", snippet=q, source_tool=tool.id)
+        ],
+    )
+    monkeypatch.setattr(
+        "ai_brain.execution.execute_extractor_tool",
+        lambda tool, url, **_kw: SimpleNamespace(
+            url=url, title="Seite", text_content="Inhalt " * 20, extractor_used=tool.id, latency_ms=10
+        ),
+    )
+
+    secrets = BrainSecrets(
+        gemini_free_api_key="AIzaSyFreeKey",
+        gemini_paid_api_key="AIzaSyPaidKey",
+    )
+    brain = AIWebsearchBrain.for_dashboard(
+        create_brain_repository(sqlite_path=tmp_path / "excluded_gs.db"),
+        secrets,
+    )
+    paid_seq = brain.get_sequence(BrainTier.PAID)
+    brain.update_sequence(
+        paid_seq.model_copy(
+            update={
+                "search_tool_sequence": ["wikipedia_api"],
+                "paid_search_tool_sequence": ["wikipedia_api"],
+                "manual_override": True,
+            }
+        )
+    )
+    assert brain.repository.delete_tool("gemini_google_search") is True
+    hydrogen = brain.repository.get_model("gemini-4-hydrogen")
+    assert hydrogen is not None
+    assert (
+        _should_attach_synthesis_grounding(
+            brain.repository,
+            hydrogen,
+            BrainTier.PAID,
+            allow_paid=True,
+            citations=[],
+        )
+        is False
+    )
+
+    brain.ask("Test ohne ausgeschlossenes Google Search", tier=BrainTier.PAID)
+    assert recorded_calls
+    assert not any(c.get("tools") == [{"type": "google_search"}] for c in recorded_calls)
+
+    # Wenn Grounding aktiviert ist und Paid per Timeout scheitert, kein zweiter Call ohne Tools
+    timeout_client = MagicMock()
+    timeout_client.interactions.create.side_effect = TimeoutError("ReadTimeout")
+    runner = UnifiedLLMRunner(secrets, genai_client=timeout_client)
+    reset_usage_accumulator()
+    with pytest.raises(BrainProviderError):
+        _execute_text_slot_chain(
+            brain.repository,
+            runner,
+            [hydrogen],
+            slot_name="Slot 2",
+            use_paid=True,
+            prompt="Suche etwas",
+            tier=BrainTier.PAID,
+            system_instruction="Kurz",
+            timeout_seconds=180.0,
+            tools_fn=lambda _m: [{"type": "google_search"}],
+        )
+    assert timeout_client.interactions.create.call_count == 1
+    pop_usage_snapshot()
+    brain.close()
+
+
+def test_extract_interaction_token_usage_accounts_for_total_tokens_overhead() -> None:
+    from ai_brain.llm_runner import extract_interaction_token_usage
+
+    interaction = SimpleNamespace(
+        usage=SimpleNamespace(
+            total_input_tokens=4000,
+            total_output_tokens=1000,
+            total_thought_tokens=2000,
+            total_tokens=15000,
+        )
+    )
+    in_tok, eff_out = extract_interaction_token_usage(interaction)
+    assert in_tok == 12000
+    assert eff_out == 3000
+
+
+def test_probe_items_for_secret_records_paid_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _UsageClient:
+        def __init__(self, api_key: str, **_kw: object) -> None:
+            self.api_key = api_key
+            self.interactions = SimpleNamespace(create=self._create)
+            self.models = SimpleNamespace(list=lambda: [])
+
+        def _create(self, **_kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                status="completed",
+                output_text="OK",
+                steps=[],
+                usage=SimpleNamespace(
+                    total_input_tokens=250,
+                    total_output_tokens=20,
+                    total_thought_tokens=10,
+                    total_tokens=280,
+                ),
+            )
+
+    monkeypatch.setattr("ai_brain.llm_runner.genai.Client", _UsageClient)
+    brain = AIWebsearchBrain.for_dashboard(
+        create_brain_repository(sqlite_path=tmp_path / "probe_secret_usage.db"),
+        BrainSecrets(gemini_paid_api_key="AIzaSyPaidSecretProbe"),
+    )
+    entries = brain.probe_items_for_secret("GEMINI_PAID_API_KEY", quick_verify=True)
+    assert entries
+    rows = brain.repository.list_usage_daily(budget_kind="paid", limit=50)
+    probe_rows = [r for r in rows if r.action == "probe"]
+    assert probe_rows
+    assert sum(r.call_count for r in probe_rows) >= 1
+    assert sum(r.estimated_cost_usd for r in probe_rows) > 0.0
+    brain.close()
+
+
+def test_flash_36_38_pricing_switches_on_2027_01_01() -> None:
+    import datetime
+
+    from ai_brain.pricing import resolve_model_token_costs
+
+    for mid in ("gemini-3.6-flash", "gemini-3.8-flash"):
+        spec = AIModelSpec(
+            id=mid,
+            name=mid,
+            provider=ModelProvider.GOOGLE_GEMINI,
+            model_id=mid,
+        )
+        assert resolve_model_token_costs(spec, as_of=datetime.date(2026, 12, 31)) == (0.75, 3.75)
+        assert resolve_model_token_costs(spec, as_of=datetime.date(2027, 1, 1)) == (1.50, 7.50)
