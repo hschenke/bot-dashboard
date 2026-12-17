@@ -49,6 +49,7 @@ def resolve_thinking_level(
     video: bool = False,
     media_kind: MediaKind | None = None,
     merge: bool = False,
+    override_level: str = "",
 ) -> str | None:
     """Bestimmt das optimale `thinking_level` je Modell, Tier, Merge-Pass und Medien-Modus."""
     if model.provider != ModelProvider.GOOGLE_GEMINI or model.is_deep_agent:
@@ -60,7 +61,10 @@ def resolve_thinking_level(
     is_carbon_or_argon = "carbon" in low_id or "argon" in low_id
     is_media = bool(video or media_kind is not None)
 
-    if merge or (is_media and structured):
+    clean_override = (override_level or "").strip().lower()
+    if clean_override:
+        desired = clean_override
+    elif merge or (is_media and structured):
         desired = "low"
     elif tier == BrainTier.FREE or not allow_paid or structured:
         desired = "medium"
@@ -104,6 +108,7 @@ def build_inference_generation_config(
     video: bool = False,
     media_kind: MediaKind | None = None,
     merge: bool = False,
+    override_level: str = "",
 ) -> dict[str, Any] | None:
     """Erstellt die optimale `generation_config` für produktive Text-/Ask-/Merge-/Media-Calls."""
     level = resolve_thinking_level(
@@ -114,6 +119,7 @@ def build_inference_generation_config(
         video=video,
         media_kind=media_kind,
         merge=merge,
+        override_level=override_level,
     )
     return {"thinking_level": level} if level else None
 

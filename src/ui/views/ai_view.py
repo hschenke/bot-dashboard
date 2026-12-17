@@ -272,7 +272,15 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
 
         tab_seq, tab_mod, tab_tool, tab_vault, tab_usage, tab_logs = _open_ai_tabs()
         with tab_seq:
-            render_sequences_tab(brain, is_admin=is_admin, models=models, tools=tools, sequences=seqs)
+            render_sequences_tab(
+                brain,
+                is_admin=is_admin,
+                models=models,
+                tools=tools,
+                sequences=seqs,
+                app_profiles=ui_state.app_profiles,
+                latest_brain_version=ui_state.latest_brain_version,
+            )
         with tab_mod:
             render_models_tab(brain, is_admin=is_admin, models=models)
         with tab_tool:

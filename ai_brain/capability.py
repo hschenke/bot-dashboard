@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from ai_brain.enums import BrainTier
+from ai_brain.enums import BrainTier, MediaKind, ModelProvider
 from ai_brain.models import AIModelSpec
 
 _GEMINI_VER_RE = re.compile(r"gemini-(\d+)(?:\.(\d+))?")
@@ -184,3 +184,28 @@ def resolve_effective_tier(model: AIModelSpec) -> BrainTier:
 def compute_capability_adjustment(model: AIModelSpec) -> float:
     """Kompatibler, zentrierter Kapazitäts-Offset gegenüber einem 70-Punkte-Standardmodell."""
     return round(estimate_model_capability(model) - 70.0, 1)
+
+
+_MEDIA_SKIP_MODEL_MARKERS: tuple[str, ...] = (
+    "tts",
+    "embedding",
+    "imagen",
+    "veo",
+    "transcribe",
+    "aqa",
+)
+
+
+def is_media_capable_model(
+    model: AIModelSpec,
+    media_kind: MediaKind = MediaKind.VIDEO,  # noqa: ARG001
+    *,
+    require_structured: bool = False,
+) -> bool:
+    """Checks whether a brain model supports native multimodal Gemini understanding."""
+    if model.provider != ModelProvider.GOOGLE_GEMINI or model.is_deep_agent:
+        return False
+    low = model.model_id.strip().lower()
+    if not low.startswith("gemini-") or any(tok in low for tok in _MEDIA_SKIP_MODEL_MARKERS):
+        return False
+    return not require_structured or model.supports_structured_output

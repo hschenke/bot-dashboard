@@ -695,6 +695,43 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
     font-size: 0.76rem;
     color: #cbd5e1;
     line-height: 1.42;
+    overflow-wrap: anywhere;
+}
+.ai-task-card {
+    margin: 0.45rem 0 0.35rem 0;
+    padding: 0.65rem 0.8rem;
+    border-radius: 12px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(15, 23, 42, 0.36);
+    overflow-wrap: anywhere;
+}
+.ai-task-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+    margin-bottom: 0.28rem;
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: #f8fafc;
+}
+.ai-task-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+}
+.ai-seq-pill--badge {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.38);
+    color: #bae6fd;
+    font-weight: 600;
+}
+.ai-seq-pill--custom {
+    background: rgba(245, 158, 11, 0.18);
+    border-color: rgba(245, 158, 11, 0.50);
+    color: #fde68a;
+    font-weight: 700;
 }
 details.ai-seq-more {
     display: inline-block;

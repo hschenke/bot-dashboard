@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -27,14 +28,19 @@ from ai_brain.models import (
     ToolSpec,
     default_app_policy,
 )
+from ai_brain.profiles import AppProfileSpec
 from ai_brain.quotas import USAGE_QUOTAS_META_KEY, parse_usage_quotas
 from ai_brain.security import validate_identifier
+from ai_brain.version import LATEST_VERSION_META_KEY, is_version_newer
+
+logger = logging.getLogger(__name__)
 
 _INITIALIZED_BACKENDS: set[str] = set()
 _INITIALIZED_LOCK = threading.Lock()
 ACCESS_LOG_RETENTION_DAYS: int = 90
 MAX_ACCESS_LOG_ENTRIES: int = 5000
 APP_POLICIES_META_KEY: str = "app_policies"
+APP_PROFILES_META_KEY: str = "app_profiles_v1"
 LATEST_BASIC_CHECK_META_KEY: str = "latest_basic_check_v1"
 PAID_BUDGET_POLICY_META_KEY: str = "paid_budget_policy_v1"
 
@@ -56,6 +62,8 @@ class BrainDashboardState:
     latest_basic_check: BasicCheckReport | None = None
     usage_daily: list[PaidUsageRow] = field(default_factory=list)
     paid_budget_policy: PaidBudgetPolicy = field(default_factory=PaidBudgetPolicy)
+    app_profiles: list[AppProfileSpec] = field(default_factory=list)
+    latest_brain_version: str = ""
 
 
 _SCHEMA_SQL: tuple[str, ...] = (
@@ -997,6 +1005,76 @@ class BrainRepository:
         return policy
 
     @staticmethod
+    def _parse_app_profiles_payload(raw_json: str) -> dict[str, AppProfileSpec]:
+        try:
+            raw = json.loads(raw_json or "{}")
+        except json.JSONDecodeError as exc:
+            logger.debug("Skipping malformed app_profiles payload: %s", exc)
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        parsed: dict[str, AppProfileSpec] = {}
+        for key, val in raw.items():
+            clean_key = str(key).strip().lower()
+            if clean_key and isinstance(val, dict):
+                try:
+                    parsed[clean_key] = AppProfileSpec.model_validate(val)
+                except ValueError as exc:
+                    logger.debug("Skipping invalid app profile '%s': %s", clean_key, exc)
+        return parsed
+
+    def _load_app_profiles_map(self) -> dict[str, AppProfileSpec]:
+        return self._parse_app_profiles_payload(self.get_meta(APP_PROFILES_META_KEY, "{}"))
+
+    def load_app_profiles(self) -> list[AppProfileSpec]:
+        """Loads all registered app profiles sorted by display name."""
+        return sorted(
+            self._load_app_profiles_map().values(),
+            key=lambda p: (p.display_name or p.app_id).strip().lower(),
+        )
+
+    def get_app_profile(self, app_id: str) -> AppProfileSpec | None:
+        """Returns a registered app profile by normalized app_id, or None."""
+        key = (app_id or "").strip().lower()
+        if not key:
+            return None
+        return self._load_app_profiles_map().get(key)
+
+    def save_app_profile(self, profile: AppProfileSpec) -> AppProfileSpec:
+        """Persists an app profile into brain_meta."""
+        key = (profile.app_id or "").strip().lower()
+        normalized = profile.model_copy(update={"app_id": key})
+        all_profiles = self._load_app_profiles_map()
+        all_profiles[key] = normalized
+        payload = {k: p.model_dump(mode="json") for k, p in sorted(all_profiles.items())}
+        self.set_meta(APP_PROFILES_META_KEY, json.dumps(payload))
+        return normalized
+
+    def delete_app_profile(self, app_id: str) -> bool:
+        """Deletes a registered app profile by app_id."""
+        key = (app_id or "").strip().lower()
+        all_profiles = self._load_app_profiles_map()
+        if key not in all_profiles:
+            return False
+        del all_profiles[key]
+        payload = {k: p.model_dump(mode="json") for k, p in sorted(all_profiles.items())}
+        self.set_meta(APP_PROFILES_META_KEY, json.dumps(payload))
+        return True
+
+    def get_latest_brain_version(self) -> str:
+        """Returns the latest known AI-Brain version recorded by the dashboard."""
+        return self.get_meta(LATEST_VERSION_META_KEY, "").strip()
+
+    def publish_latest_brain_version(self, version: str) -> str:
+        """Updates latest_brain_version_v1 if candidate is strictly newer (never downgrades)."""
+        clean = (version or "").strip()
+        stored = self.get_latest_brain_version()
+        if is_version_newer(clean, stored):
+            self.set_meta(LATEST_VERSION_META_KEY, clean)
+            return clean
+        return stored or clean
+
+    @staticmethod
     def _retention_cutoff_iso(retention_days: int = ACCESS_LOG_RETENTION_DAYS) -> str:
         safe_days = max(1, int(retention_days))
         cutoff = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=safe_days)
@@ -1274,13 +1352,15 @@ class BrainRepository:
             ("SELECT payload_json FROM brain_benchmark_runs ORDER BY started_at DESC LIMIT 1", ()),
             ("SELECT env_name, updated_at FROM brain_secrets ORDER BY env_name ASC", ()),
             (
-                "SELECT key, value FROM brain_meta WHERE key IN (?, ?, ?, ?, ?)",
+                "SELECT key, value FROM brain_meta WHERE key IN (?, ?, ?, ?, ?, ?, ?)",
                 (
                     "excluded_ids",
                     "excluded_reasons",
                     USAGE_QUOTAS_META_KEY,
                     LATEST_BASIC_CHECK_META_KEY,
                     PAID_BUDGET_POLICY_META_KEY,
+                    APP_PROFILES_META_KEY,
+                    LATEST_VERSION_META_KEY,
                 ),
             ),
             ("SELECT app_id, token_hash, enabled, created_at, last_used_at FROM brain_app_clients WHERE app_id = ?", (FLEET_CLIENT_ID,)),
@@ -1355,6 +1435,11 @@ class BrainRepository:
             }
         access_logs = [_row_to_access_log(r) for r in res_logs.rows]
         usage_daily = [_row_to_usage_daily(r) for r in res_usage.rows]
+        app_profiles = sorted(
+            self._parse_app_profiles_payload(meta_map.get(APP_PROFILES_META_KEY, "{}")).values(),
+            key=lambda p: (p.display_name or p.app_id).strip().lower(),
+        )
+        latest_brain_version = str(meta_map.get(LATEST_VERSION_META_KEY, "") or "").strip()
         return BrainDashboardState(
             models=models,
             tools=tools,
@@ -1369,6 +1454,8 @@ class BrainRepository:
             latest_basic_check=latest_basic,
             usage_daily=usage_daily,
             paid_budget_policy=paid_budget,
+            app_profiles=app_profiles,
+            latest_brain_version=latest_brain_version,
         )
 
     def close(self) -> None:

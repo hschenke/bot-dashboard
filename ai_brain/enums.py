@@ -81,3 +81,61 @@ class MediaModalityTask(StrEnum):
 
     ANALYZE = "analyze"
     GENERATE = "generate"
+
+
+class TaskModality(StrEnum):
+    """Target modality of a registered bot task."""
+
+    TEXT = "text"
+    STRUCTURED = "structured"
+    VIDEO = "video"
+    AUDIO = "audio"
+    IMAGE = "image"
+
+
+class ExecutionMode(StrEnum):
+    """Execution strategy for an LLM slot chain."""
+
+    SINGLE = "single"
+    DUAL_MERGE = "dual_merge"
+
+
+class ModelPreference(StrEnum):
+    """Cost/latency vs. quality trade-off for model selection."""
+
+    FAST_CHEAP = "fast_cheap"
+    BALANCED = "balanced"
+    QUALITY = "quality"
+
+
+class ToolSelectionMode(StrEnum):
+    """Search tool ordering strategy."""
+
+    PRIORITY = "priority"
+    DIVERSE = "diverse"
+
+
+class PaidSearchMode(StrEnum):
+    """Controls paid search/grounding tool eligibility for a task."""
+
+    OFF = "off"
+    FREE_FIRST = "free_first"
+    ON = "on"
+
+
+class ScrapeMode(StrEnum):
+    """Controls page scraping after search results arrive."""
+
+    OFF = "off"
+    ON_DEMAND = "on_demand"
+    ALWAYS = "always"
+
+
+class SourceScope(StrEnum):
+    """Semantic search scope selecting appropriate tool categories."""
+
+    GENERAL = "general"
+    LOCAL = "local"
+    NEWS = "news"
+    TECH = "tech"
+    ACADEMIC = "academic"

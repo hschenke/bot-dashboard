@@ -37,6 +37,7 @@ from ai_brain.models import (
     BrainVideoResult,
     TierSequenceConfig,
 )
+from ai_brain.profiles import TaskProfileSpec
 from ai_brain.storage import BrainRepository
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -142,6 +143,7 @@ def execute_tiered_video_structured_with_details(
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
+    task_profile: TaskProfileSpec | None = None,
     on_action: Callable[[str], None] | None = None,
 ) -> BrainVideoResult[ModelT]:
     """Analysiert ein Video multimodal via Gemini Files API und liefert Schema + Telemetrie."""
@@ -158,6 +160,7 @@ def execute_tiered_video_structured_with_details(
         system_instruction=system_instruction,
         allow_paid=allow_paid,
         paid_allowed=paid_allowed,
+        task_profile=task_profile,
         on_action=on_action,
     )
     if isinstance(res, BrainVideoResult):
@@ -178,6 +181,7 @@ def execute_tiered_video_structured(
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
+    task_profile: TaskProfileSpec | None = None,
     on_action: Callable[[str], None] | None = None,
 ) -> tuple[ModelT, str]:
     """Analysiert ein Video multimodal via Gemini Files API und liefert strukturiertes JSON."""
@@ -193,6 +197,7 @@ def execute_tiered_video_structured(
         system_instruction=system_instruction,
         allow_paid=allow_paid,
         paid_allowed=paid_allowed,
+        task_profile=task_profile,
         on_action=on_action,
     )
     return res.parsed, res.model_used
@@ -210,6 +215,7 @@ def execute_tiered_video_text(
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
+    task_profile: TaskProfileSpec | None = None,
     on_action: Callable[[str], None] | None = None,
 ) -> BrainGenerationResult:
     """Analysiert ein Video multimodal via Gemini Files API und liefert freien Text."""
@@ -225,5 +231,6 @@ def execute_tiered_video_text(
         system_instruction=system_instruction,
         allow_paid=allow_paid,
         paid_allowed=paid_allowed,
+        task_profile=task_profile,
         on_action=on_action,
     )

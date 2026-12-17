@@ -12,6 +12,7 @@ import streamlit as st
 from ai_brain import (
     AIModelSpec,
     AIWebsearchBrain,
+    AppProfileSpec,
     BrainDashboardState,
     BrainTier,
     DiscoverySummary,
@@ -91,6 +92,8 @@ def _is_compatible_cached_state(ui_state: object, secret_statuses: object) -> bo
     if ui_state.usage_daily and not isinstance(ui_state.usage_daily[0], PaidUsageRow):
         return False
     if ui_state.models and not isinstance(ui_state.models[0], AIModelSpec):
+        return False
+    if ui_state.app_profiles and not isinstance(ui_state.app_profiles[0], AppProfileSpec):
         return False
     return not secret_statuses or isinstance(secret_statuses[0], SecretStatusEntry)
 

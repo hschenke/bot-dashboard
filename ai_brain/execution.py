@@ -13,7 +13,15 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from ai_brain.enums import BrainTier, ModelProvider, ProbeStatus, ToolCategory
+from ai_brain.enums import (
+    BrainTier,
+    ModelProvider,
+    PaidSearchMode,
+    ProbeStatus,
+    ScrapeMode,
+    SourceScope,
+    ToolCategory,
+)
 from ai_brain.exceptions import BrainProviderError, BrainSSRFError
 from ai_brain.llm_runner import (
     UnifiedLLMRunner,
@@ -50,6 +58,12 @@ from ai_brain.models import (
     ToolSpec,
 )
 from ai_brain.optimizer import _demote_duplicate_model, compute_tool_quality
+from ai_brain.profile_resolver import (
+    apply_source_scope,
+    resolve_task_plan,
+    select_tools_for_search_policy,
+)
+from ai_brain.profiles import SearchPolicySpec, TaskProfileSpec
 from ai_brain.quotas import (
     evaluate_model_quota,
     evaluate_tool_quota,
@@ -74,6 +88,62 @@ _GROUNDING_TOOL_MAP: tuple[tuple[str, str], ...] = (
     ("google_search", "gemini_google_search"),
     ("google_maps", "gemini_google_maps"),
 )
+_RERANK_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem",
+        "einer", "und", "oder", "für", "mit", "von", "zu", "im", "in", "am", "an",
+        "auf", "ist", "sind", "war", "waren", "wie", "was", "wer", "wo", "wann",
+        "welche", "welcher", "welchem", "top", "best", "beste", "besten", "near",
+        "the", "and", "for", "with", "of", "to", "on", "is", "are", "what",
+        "where", "when", "which",
+    }
+)
+
+
+def _rerank_citations_globally(
+    query: str,
+    citations: list[BrainCitation],
+    tool_rank: dict[str, int],
+) -> list[BrainCitation]:
+    """Deterministically ranks all collected citations without dropping zero-overlap items."""
+    if len(citations) <= 1:
+        return citations
+    tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9äöüß]+", (query or "").lower())
+        if len(tok) >= 3 and tok not in _RERANK_STOPWORDS
+    }
+    scored: list[tuple[int, int, int, int, BrainCitation]] = []
+    for idx, c in enumerate(citations):
+        haystack = f"{c.title} {c.snippet} {c.url}".lower()
+        tok_hits = sum(1 for tok in tokens if tok in haystack) if tokens else 0
+        rich_bonus = 1 if (c.source_tool in _AI_GROUNDING_SEARCH or len((c.snippet or "").strip()) >= 40) else 0
+        t_rank = tool_rank.get(c.source_tool, 999)
+        scored.append((-tok_hits, -rich_bonus, t_rank, idx, c))
+    scored.sort(key=lambda item: item[:4])
+    return [item[4] for item in scored]
+
+
+def _has_sufficient_early_stop_hits(citations: list[BrainCitation], min_hits: int) -> bool:
+    if min_hits <= 0:
+        return False
+    quality_hits = sum(
+        1
+        for c in citations
+        if c.source_tool in _AI_GROUNDING_SEARCH or len((c.snippet or "").strip()) >= 40
+    )
+    return quality_hits >= min_hits
+
+
+def _should_scrape_pages(policy: SearchPolicySpec, citations: list[BrainCitation]) -> bool:
+    if not citations or policy.scrape_mode == ScrapeMode.OFF or policy.max_pages_to_scrape <= 0:
+        return False
+    if policy.scrape_mode == ScrapeMode.ALWAYS:
+        return True
+    if len(citations) < 3:
+        return True
+    top_snippets = [len((c.snippet or "").strip()) for c in citations[:3]]
+    return (sum(top_snippets) / len(top_snippets)) < 140.0
 
 
 def _resolve_timeout_seconds(tier: BrainTier, *, allow_paid: bool) -> float:
@@ -303,6 +373,8 @@ def execute_tiered_search(
     use_maps: bool | None = None,
     latitude: float | None = None,
     longitude: float | None = None,
+    search_policy: SearchPolicySpec | None = None,
+    source_scope: SourceScope | str | None = None,
     on_action: Callable[[str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> BrainSearchResult:
@@ -315,24 +387,61 @@ def execute_tiered_search(
 
     seq = repo.get_sequence(tier)
     usage_state = repo.load_usage_quotas()
-    wants_maps = (use_maps is True) or (
-        use_maps is None and (is_geo_or_maps_query(clean_q) or (latitude is not None and longitude is not None))
+    eff_policy: SearchPolicySpec | None = None
+    if search_policy is not None or source_scope is not None:
+        base_policy = search_policy or SearchPolicySpec(
+            enabled=True,
+            max_search_tools=seq.max_search_tools,
+            allow_trailing_tools=True,
+            maps_mode="auto",
+            paid_search=PaidSearchMode.ON if allow_paid else PaidSearchMode.OFF,
+        )
+        eff_policy = apply_source_scope(base_policy, source_scope)
+        if not eff_policy.enabled or eff_policy.max_search_tools <= 0:
+            return BrainSearchResult(query=clean_q, tier=tier, latency_ms=int((time.monotonic() - t0) * 1000))
+        max_tools = eff_policy.max_search_tools
+        early_stop_min_hits = eff_policy.early_stop_min_hits
+        eff_use_maps: bool | None = (
+            use_maps
+            if use_maps is not None
+            else (True if eff_policy.maps_mode == "always" else (False if eff_policy.maps_mode == "off" else None))
+        )
+        ordered = select_tools_for_search_policy(
+            repo.list_tools(enabled_only=True),
+            seq,
+            eff_policy,
+            allow_paid=allow_paid,
+            usage_state=usage_state,
+        )
+    else:
+        max_tools = seq.max_search_tools
+        early_stop_min_hits = 0
+        eff_use_maps = use_maps
+        ordered = _ordered_tools(repo, seq, is_search_capable, is_search=True, allow_paid=allow_paid, usage_state=usage_state)
+
+    wants_maps = (eff_use_maps is True) or (
+        eff_use_maps is None and (is_geo_or_maps_query(clean_q) or (latitude is not None and longitude is not None))
     )
-    ordered = _ordered_tools(repo, seq, is_search_capable, is_search=True, allow_paid=allow_paid, usage_state=usage_state)
-    candidates = _prioritize_maps_tools(ordered, wants_maps=wants_maps, max_search_tools=seq.max_search_tools)
+    candidates = _prioritize_maps_tools(ordered, wants_maps=wants_maps, max_search_tools=max_tools)
     enabled_models = repo.list_models(enabled_only=True)
 
-    eligible: list[tuple[ToolSpec, AIModelSpec | None]] = []
+    eligible: list[tuple[ToolSpec, AIModelSpec | None, bool]] = []
     for tool in candidates:
-        if tool.requires_api_key and not secrets.has_tool_key(tool, allow_paid=allow_paid):
+        free_ok = (
+            tool.is_free
+            and evaluate_tool_quota(tool, usage_state).is_free_available
+            and (not tool.requires_api_key or secrets.has_tool_key(tool, allow_paid=False))
+        )
+        tool_paid = False if (not allow_paid or (eff_policy is not None and eff_policy.paid_search == PaidSearchMode.FREE_FIRST and free_ok)) else allow_paid
+        if tool.requires_api_key and not secrets.has_tool_key(tool, allow_paid=tool_paid):
             continue
         etype = tool.executor_type.strip().lower()
         g_model: AIModelSpec | None = None
         if etype in _AI_GROUNDING_SEARCH:
-            g_model = select_grounding_model(enabled_models, secrets, executor_type=etype, allow_paid=allow_paid)
+            g_model = select_grounding_model(enabled_models, secrets, executor_type=etype, allow_paid=tool_paid)
             if g_model is None:
                 continue
-        eligible.append((tool, g_model))
+        eligible.append((tool, g_model, tool_paid))
 
     citations: list[BrainCitation] = []
     seen_urls: set[str] = set()
@@ -343,24 +452,24 @@ def execute_tiered_search(
     tools_with_hits = 0
     cursor = 0
 
-    while cursor < len(eligible) and tools_with_hits < seq.max_search_tools:
+    while cursor < len(eligible) and tools_with_hits < max_tools:
         check_cancelled(cancel_check)
-        needed = seq.max_search_tools - tools_with_hits
+        needed = max_tools - tools_with_hits
         wave = eligible[cursor : cursor + needed]
         cursor += len(wave)
         if not wave:
             break
         if on_action:
-            names = ", ".join(t.name for t, _ in wave[:3])
+            names = ", ".join(t.name for t, _, _ in wave[:3])
             on_action(f"🔎 Suche parallel via {names}...")
 
         if len(wave) == 1:
-            t_one, gm_one = wave[0]
+            t_one, gm_one, tp_one = wave[0]
             wave_results = [
                 _run_single_search_tool(
                     t_one, clean_q, language=language, secrets=secrets, runner=runner,
                     grounding_model=gm_one, latitude=latitude, longitude=longitude,
-                    allow_paid=allow_paid, isolate_usage=False, cancel_check=cancel_check,
+                    allow_paid=tp_one, isolate_usage=False, cancel_check=cancel_check,
                 )
             ]
         else:
@@ -373,9 +482,9 @@ def execute_tiered_search(
                         _run_single_search_tool,
                         tool, clean_q, language=language, secrets=secrets, runner=runner,
                         grounding_model=gm, latitude=latitude, longitude=longitude,
-                        allow_paid=allow_paid, isolate_usage=True, cancel_check=cancel_check,
+                        allow_paid=tp, isolate_usage=True, cancel_check=cancel_check,
                     )
-                    for tool, gm in wave
+                    for tool, gm, tp in wave
                 ]
                 for fut in as_completed(futs):
                     res_item = fut.result()
@@ -451,15 +560,19 @@ def execute_tiered_search(
                     added_here += 1
             if added_here > 0:
                 tools_with_hits += 1
+        if early_stop_min_hits > 0 and _has_sufficient_early_stop_hits(citations, early_stop_min_hits):
+            break
 
     if usage_deltas:
         record_quota_usage(repo, tool_counts=usage_deltas)
     _persist_passive_tool_health(repo, health_updates)
 
+    tool_rank = {t.id: idx for idx, t in enumerate(ordered)}
+    ranked_citations = _rerank_citations_globally(clean_q, citations, tool_rank)
     return BrainSearchResult(
         query=clean_q,
         tier=tier,
-        citations=citations[:max_results],
+        citations=ranked_citations[:max_results],
         tools_executed=executed,
         tool_errors=errors,
         latency_ms=int((time.monotonic() - t0) * 1000),
@@ -814,6 +927,7 @@ def _execute_text_slot_chain(
     timeout_seconds: float,
     tools_fn: Callable[[AIModelSpec], list[dict[str, Any]] | None] | None = None,
     probe_mode: bool = False,
+    thinking_override: str = "",
     on_action: Callable[[str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> SlotOutcome:
@@ -826,7 +940,7 @@ def _execute_text_slot_chain(
         gen_cfg = (
             build_probe_generation_config(model)
             if probe_mode
-            else build_inference_generation_config(model, tier, allow_paid=use_paid)
+            else build_inference_generation_config(model, tier, allow_paid=use_paid, override_level=thinking_override)
         )
         thinking = str((gen_cfg or {}).get("thinking_level") or "")
         synth_tools = tools_fn(model) if tools_fn is not None else None
@@ -906,6 +1020,7 @@ def _execute_structured_slot_chain(
     system_instruction: str,
     timeout_seconds: float,
     probe_mode: bool = False,
+    thinking_override: str = "",
     cancel_check: Callable[[], None] | None = None,
 ) -> SlotOutcome:
     warnings: list[str] = []
@@ -917,7 +1032,9 @@ def _execute_structured_slot_chain(
         gen_cfg = (
             build_probe_generation_config(model)
             if probe_mode
-            else build_inference_generation_config(model, tier, allow_paid=use_paid, structured=True)
+            else build_inference_generation_config(
+                model, tier, allow_paid=use_paid, structured=True, override_level=thinking_override
+            )
         )
         thinking = str((gen_cfg or {}).get("thinking_level") or "")
         t_start = time.monotonic()
@@ -962,6 +1079,7 @@ def execute_tiered_text(
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
     probe_mode: bool = False,
+    task_profile: TaskProfileSpec | None = None,
     on_action: Callable[[str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> BrainGenerationResult:
@@ -969,9 +1087,20 @@ def execute_tiered_text(
     t0 = time.monotonic()
     eff_paid = bool((allow_paid if paid_allowed is None else paid_allowed) and tier == BrainTier.PAID)
     usage_state = repo.load_usage_quotas()
-    slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
-        repo, secrets, tier, paid_allowed=eff_paid, require_structured=False, usage_state=usage_state
-    )
+    thinking_override = ""
+    if task_profile is not None:
+        plan = resolve_task_plan(
+            repo.list_models(), repo.list_tools(), repo.list_sequences(), task_profile, tier,
+            paid_allowed=eff_paid, usage_state=usage_state, secrets=secrets, require_structured=False,
+        )
+        slot1_cands, slot1_paid = list(plan.slot1_models), plan.slot1_paid
+        slot2_cands, slot2_paid = list(plan.slot2_models), plan.slot2_paid
+        merge_cands = list(plan.merge_models)
+        thinking_override = plan.thinking_level
+    else:
+        slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
+            repo, secrets, tier, paid_allowed=eff_paid, require_structured=False, usage_state=usage_state
+        )
     if not slot1_cands and not slot2_cands:
         raise BrainProviderError(f"Alle Modelle für Tier '{tier.value}' fehlgeschlagen: Kein Modell mit API-Key.")
 
@@ -988,6 +1117,7 @@ def execute_tiered_text(
         system_instruction=system_instruction,
         timeout_seconds=timeout_s,
         probe_mode=probe_mode,
+        thinking_override=thinking_override,
         on_action=on_action,
         cancel_check=cancel_check,
     )
@@ -1003,6 +1133,7 @@ def execute_tiered_text(
             system_instruction=system_instruction,
             timeout_seconds=timeout_s,
             probe_mode=probe_mode,
+            thinking_override=thinking_override,
             on_action=on_action,
             cancel_check=cancel_check,
         )
@@ -1055,15 +1186,27 @@ def execute_tiered_structured_with_details(
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
     probe_mode: bool = False,
+    task_profile: TaskProfileSpec | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> BrainStructuredResult[ModelT]:
     check_cancelled(cancel_check)
     t0 = time.monotonic()
     eff_paid = bool((allow_paid if paid_allowed is None else paid_allowed) and tier == BrainTier.PAID)
     usage_state = repo.load_usage_quotas()
-    slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
-        repo, secrets, tier, paid_allowed=eff_paid, require_structured=True, usage_state=usage_state
-    )
+    thinking_override = ""
+    if task_profile is not None:
+        plan = resolve_task_plan(
+            repo.list_models(), repo.list_tools(), repo.list_sequences(), task_profile, tier,
+            paid_allowed=eff_paid, usage_state=usage_state, secrets=secrets, require_structured=True,
+        )
+        slot1_cands, slot1_paid = list(plan.slot1_models), plan.slot1_paid
+        slot2_cands, slot2_paid = list(plan.slot2_models), plan.slot2_paid
+        merge_cands = list(plan.merge_models)
+        thinking_override = plan.thinking_level
+    else:
+        slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
+            repo, secrets, tier, paid_allowed=eff_paid, require_structured=True, usage_state=usage_state
+        )
     if not slot1_cands and not slot2_cands:
         raise BrainProviderError("Structured Output fehlgeschlagen: Kein geeignetes Modell mit API-Key.")
 
@@ -1081,6 +1224,7 @@ def execute_tiered_structured_with_details(
         system_instruction=system_instruction,
         timeout_seconds=timeout_s,
         probe_mode=probe_mode,
+        thinking_override=thinking_override,
         cancel_check=cancel_check,
     )
     s2_fn = (
@@ -1096,6 +1240,7 @@ def execute_tiered_structured_with_details(
             system_instruction=system_instruction,
             timeout_seconds=timeout_s,
             probe_mode=probe_mode,
+            thinking_override=thinking_override,
             cancel_check=cancel_check,
         )
     ) if slot2_cands else None
@@ -1145,6 +1290,7 @@ def execute_tiered_structured(
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
+    task_profile: TaskProfileSpec | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> tuple[ModelT, str]:
     res = execute_tiered_structured_with_details(
@@ -1157,6 +1303,7 @@ def execute_tiered_structured(
         system_instruction=system_instruction,
         allow_paid=allow_paid,
         paid_allowed=paid_allowed,
+        task_profile=task_profile,
         cancel_check=cancel_check,
     )
     return res.parsed, res.model_used
@@ -1396,6 +1543,8 @@ def execute_tiered_ask(
     latitude: float | None = None,
     longitude: float | None = None,
     probe_mode: bool = False,
+    task_profile: TaskProfileSpec | None = None,
+    source_scope: SourceScope | str | None = None,
     on_action: Callable[[str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> BrainGenerationResult:
@@ -1405,35 +1554,99 @@ def execute_tiered_ask(
     eff_paid = bool((allow_paid if paid_allowed is None else paid_allowed) and tier == BrainTier.PAID)
     seq = repo.get_sequence(tier)
     clean_q = " ".join((query or "").split())[:240]
-    wants_maps = (use_maps is True) or (
-        use_maps is None and (is_geo_or_maps_query(clean_q) or (latitude is not None and longitude is not None))
+    usage_state = repo.load_usage_quotas()
+    thinking_override = ""
+    plan = (
+        resolve_task_plan(
+            repo.list_models(), repo.list_tools(), repo.list_sequences(), task_profile, tier,
+            paid_allowed=eff_paid, source_scope=source_scope, usage_state=usage_state,
+            secrets=secrets, require_structured=False,
+        )
+        if task_profile is not None
+        else None
+    )
+    eff_search_policy: SearchPolicySpec | None = (
+        plan.effective_search
+        if plan is not None
+        else (
+            apply_source_scope(
+                SearchPolicySpec(
+                    enabled=True,
+                    max_search_tools=seq.max_search_tools,
+                    allow_trailing_tools=True,
+                    maps_mode="auto",
+                    paid_search=PaidSearchMode.FREE_FIRST if eff_paid else PaidSearchMode.OFF,
+                    scrape_mode=ScrapeMode.ALWAYS if seq.enable_page_scraping else ScrapeMode.OFF,
+                    max_pages_to_scrape=seq.max_pages_to_scrape,
+                ),
+                source_scope,
+            )
+            if source_scope is not None
+            else None
+        )
+    )
+    eff_use_maps = (
+        use_maps
+        if use_maps is not None
+        else (
+            True
+            if (eff_search_policy is not None and eff_search_policy.maps_mode == "always")
+            else (False if (eff_search_policy is not None and eff_search_policy.maps_mode == "off") else None)
+        )
+    )
+    wants_maps = (eff_use_maps is True) or (
+        eff_use_maps is None and (is_geo_or_maps_query(clean_q) or (latitude is not None and longitude is not None))
     )
     max_hits = 3 if probe_mode else (10 if eff_paid else 8)
-    search_res = execute_tiered_search(
-        repo,
-        secrets,
-        query,
-        tier,
-        language=language,
-        max_results=max_hits,
-        runner=runner,
-        allow_paid=False,
-        use_maps=use_maps,
-        latitude=latitude,
-        longitude=longitude,
-        on_action=on_action,
-        cancel_check=cancel_check,
-    )
+    if eff_search_policy is not None and not eff_search_policy.enabled:
+        search_res = BrainSearchResult(query=clean_q, tier=tier, latency_ms=0)
+    else:
+        search_allow_paid = bool(
+            eff_paid
+            and eff_search_policy is not None
+            and eff_search_policy.paid_search in {PaidSearchMode.FREE_FIRST, PaidSearchMode.ON}
+        )
+        search_res = execute_tiered_search(
+            repo,
+            secrets,
+            query,
+            tier,
+            language=language,
+            max_results=max_hits,
+            runner=runner,
+            allow_paid=search_allow_paid,
+            use_maps=eff_use_maps,
+            latitude=latitude,
+            longitude=longitude,
+            search_policy=eff_search_policy,
+            source_scope=source_scope,
+            on_action=on_action,
+            cancel_check=cancel_check,
+        )
 
     combined_citations = list(search_res.citations)
     tools_executed = list(search_res.tools_executed)
 
     check_cancelled(cancel_check)
     usage_state = repo.load_usage_quotas()
-    slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
-        repo, secrets, tier, paid_allowed=eff_paid, require_structured=False, usage_state=usage_state
+    if plan is not None:
+        slot1_cands, slot1_paid = list(plan.slot1_models), plan.slot1_paid
+        slot2_cands, slot2_paid = list(plan.slot2_models), plan.slot2_paid
+        merge_cands = list(plan.merge_models)
+        thinking_override = plan.thinking_level
+    else:
+        slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands = resolve_tier_slot_plans(
+            repo, secrets, tier, paid_allowed=eff_paid, require_structured=False, usage_state=usage_state
+        )
+    allow_paid_grounding = bool(
+        eff_paid
+        and not probe_mode
+        and (
+            eff_search_policy is None
+            or (eff_search_policy.enabled and eff_search_policy.paid_search != PaidSearchMode.OFF)
+        )
     )
-    grounding_budget = _PaidGroundingBudget(max_steps=1 if (eff_paid and not probe_mode) else 0)
+    grounding_budget = _PaidGroundingBudget(max_steps=1 if allow_paid_grounding else 0)
     grounding_slot = 2 if (slot2_cands and slot2_paid) else (1 if (slot1_cands and slot1_paid) else 0)
     target_slot_cands = slot2_cands if grounding_slot == 2 else (slot1_cands if grounding_slot == 1 else [])
     has_paid_gemini_synth = bool(
@@ -1442,7 +1655,7 @@ def execute_tiered_ask(
         and target_slot_cands[0].supports_google_search
         and not target_slot_cands[0].is_deep_agent
     )
-    if eff_paid and not probe_mode and not has_paid_gemini_synth:
+    if allow_paid_grounding and not has_paid_gemini_synth:
         extra_hits, extra_tool_id = _run_paid_presearch_grounding_fallback(
             repo,
             secrets,
@@ -1470,7 +1683,14 @@ def execute_tiered_ask(
 
     check_cancelled(cancel_check)
     pages: list[BrainFetchedPage] = []
-    if seq.enable_page_scraping and seq.max_pages_to_scrape > 0 and combined_citations:
+    if eff_search_policy is not None:
+        if eff_search_policy.enabled and _should_scrape_pages(eff_search_policy, combined_citations):
+            target_pages = 1 if probe_mode else eff_search_policy.max_pages_to_scrape
+            urls_to_fetch = [c.url for c in combined_citations[: min(8, target_pages)]]
+            pages = _fetch_pages_parallel(
+                repo, secrets, urls_to_fetch, allow_paid=False, on_action=on_action, cancel_check=cancel_check
+            )
+    elif seq.enable_page_scraping and seq.max_pages_to_scrape > 0 and combined_citations:
         target_pages = 1 if probe_mode else (seq.max_pages_to_scrape + (1 if eff_paid else 0))
         urls_to_fetch = [c.url for c in combined_citations[: min(8, target_pages)]]
         pages = _fetch_pages_parallel(
@@ -1546,6 +1766,7 @@ def execute_tiered_ask(
         timeout_seconds=timeout_s,
         tools_fn=_tools_for_slot(1, slot1_paid),
         probe_mode=probe_mode,
+        thinking_override=thinking_override,
         on_action=on_action,
         cancel_check=cancel_check,
     )
@@ -1562,6 +1783,7 @@ def execute_tiered_ask(
             timeout_seconds=timeout_s,
             tools_fn=_tools_for_slot(2, slot2_paid),
             probe_mode=probe_mode,
+            thinking_override=thinking_override,
             on_action=on_action,
             cancel_check=cancel_check,
         )

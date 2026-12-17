@@ -102,30 +102,14 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert ai_tc.proto.tab_container.query_param_key == ""
     assert "ai_brain_tabs" in ai_tc.proto.id
 
-    # Tab 0 (Sequencing): 2 Sequence-Boxen (Free, Paid) + 3 Multimodal-Expander mit schlanken Titeln
-    seq_exps = [e for e in at.tabs[0].expander if any(t in e.label for t in ("🌱 Free", "💰 Paid"))]
-    assert [e.label for e in at.tabs[0].expander] == [
-        "🌱 Free",
-        "💰 Paid",
-        "🎬 Video",
-        "🎙️ Audio",
-        "🖼️ Image",
-    ]
-    for exp in seq_exps:
-        assert exp.proto.expanded is False
-
-    video_exps = [e for e in at.tabs[0].expander if e.label == "🎬 Video"]
-    audio_exps = [e for e in at.tabs[0].expander if e.label.startswith("🎙️ Audio")]
-    image_exps = [e for e in at.tabs[0].expander if e.label.startswith("🖼️ Image")]
-    assert len(video_exps) == 1
-    assert len(audio_exps) == 1
-    assert len(image_exps) == 1
-    assert video_exps[0].proto.expanded is False
-    video_html = "\n".join(m.value for m in video_exps[0].markdown)
-    assert "gemini-3.8-flash" in video_html
-    assert "gemini-4-hydrogen" in video_html
-    assert "gemini-4-neon" in video_html
-    assert "thinking: low" in video_html
+    # Tab 0 (Sequencing): Default Fallback Expander (keine separaten Video/Audio/Image-Expander mehr)
+    assert [e.label for e in at.tabs[0].expander] == ["⚙️ Default Fallback"]
+    fallback_exp = at.tabs[0].expander[0]
+    assert fallback_exp.proto.expanded is True
+    fallback_html = "\n".join(m.value for m in fallback_exp.markdown)
+    assert "🌱 Free" in fallback_html
+    assert "💰 Paid" in fallback_html
+    assert "ai-seq-grid" in fallback_html
 
     # Tab 1 (AI) & Tab 2 (Tools): ohne Tier-/Latenz-/ID-Spalten, mit USD-Kosten/Abfrage & Einzel-Test-Button
     assert not any("0%-Standard" in c.value for c in at.tabs[1].caption)
@@ -1069,14 +1053,8 @@ def test_v036_usage_tab_budget_controls_multimodal_sequences_and_zero_extra_brai
         assert "gemini-4-carbon" in list(usage_tab.dataframe[1].value["Modell"])
         assert "Deep" in list(usage_tab.dataframe[2].value["Modus"])
 
-        # Sequencing zeigt ausschließlich die sauberen Kurz-Titel (Free & Paid) + Merge-Bar
-        assert [e.label for e in at.tabs[0].expander] == [
-            "🌱 Free",
-            "💰 Paid",
-            "🎬 Video",
-            "🎙️ Audio",
-            "🖼️ Image",
-        ]
+        # Sequencing zeigt Default Fallback Expander ohne eigenstaendige Media-Expander
+        assert [e.label for e in at.tabs[0].expander] == ["⚙️ Default Fallback"]
         assert ".st-key-ai_usage_kpi_row" in _STATIC_CSS
         assert ".ai-seq-merge-bar" in _STATIC_CSS
 
@@ -1807,3 +1785,107 @@ def test_v042_ui_options_basic_test_toggle_quota_always_on_cost_cap_and_no_manua
     assert kw["run_basic_check"] is True
     assert kw["include_quota_tools"] is True
     assert abs(kw["max_cost_per_query_usd"] - 0.015) < 1e-6
+
+
+def test_v045_app_profiles_sequencing_tab_and_override_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies per-app expanders, version badges, admin override save/reset, and read-only hiding."""
+    from ai_brain import (
+        BRAIN_VERSION,
+        AppProfileSpec,
+        ExecutionMode,
+        build_task_preset,
+    )
+    from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
+    from streamlit.testing.v1 import AppTest
+
+    invalidate_ai_ui_cache()
+    db_file = tmp_path / "v045_app_seq.db"
+    repo = create_brain_repository(sqlite_path=db_file)
+    repo.publish_latest_brain_version(BRAIN_VERSION)
+    repo.save_app_profile(
+        AppProfileSpec(
+            app_id="research-bot",
+            display_name="Research-Bot",
+            icon="🔬",
+            description="Autonomous web research",
+            app_version="0.25.0",
+            installed_brain_version=BRAIN_VERSION,
+            tasks=[
+                build_task_preset("structured_fast", task_id="plan", label="Plan"),
+                build_task_preset("structured_quality", task_id="synthesize", label="Synthesize", paid_execution_mode=ExecutionMode.DUAL_MERGE),
+            ],
+        )
+    )
+    repo.save_app_profile(
+        AppProfileSpec(
+            app_id="youtube-upload-bot",
+            display_name="YouTube-Upload-Bot",
+            icon="🎬",
+            description="Video metadata extraction",
+            app_version="0.18.1",
+            installed_brain_version="0.44.2",
+            tasks=[
+                build_task_preset("video_analysis", task_id="video_metadata", label="Video Metadata"),
+            ],
+        )
+    )
+    repo.close()
+
+    monkeypatch.setenv("BRAIN_SQLITE_PATH", str(db_file))
+
+    def _app_admin() -> None:
+        import os
+
+        from src.config.settings import AppSettings
+        from src.domain.enums import AuthRole
+        from src.ui.views.ai_view import render_ai_view
+
+        render_ai_view(AppSettings(brain_sqlite_path=os.environ["BRAIN_SQLITE_PATH"]), role=AuthRole.ADMIN)
+
+    at = AppTest.from_function(_app_admin).run(timeout=15)
+    assert not at.exception
+    labels = [e.label for e in at.tabs[0].expander]
+    assert any("Research-Bot" in lbl and "2 Tasks" in lbl and "🟢 Up to date" in lbl for lbl in labels)
+    assert any("YouTube-Upload-Bot" in lbl and "1 Task" in lbl and "🟠 Update available" in lbl for lbl in labels)
+    assert "⚙️ Default Fallback" in labels
+    assert not any(lbl in {"🎬 Video", "🎙️ Audio", "🖼️ Image"} for lbl in labels)
+
+    yt_exp = next(e for e in at.tabs[0].expander if "YouTube-Upload-Bot" in e.label)
+    yt_html = "\n".join(m.value for m in yt_exp.markdown)
+    assert "🎬 Video" in yt_html
+    assert "Single" in yt_html
+    assert any("Manage app" in w.value for w in yt_exp.warning)
+
+    # Admin override save & reset via UI controls inside popover
+    plan_mode_sel = next(s for s in at.tabs[0].selectbox if s.key == "ai_task_cfg_research-bot_plan_mode")
+    plan_mode_sel.set_value("dual_merge")
+    plan_save_btn = next(b for b in at.tabs[0].button if b.key == "ai_task_cfg_research-bot_plan_save")
+    at = plan_save_btn.click().run(timeout=15)
+    assert not at.exception
+    assert any("Research-Bot" in e.label and "Customized" in e.label for e in at.tabs[0].expander)
+
+    # Read-only view hides edit buttons while keeping Customized badge
+    def _app_readonly() -> None:
+        import os
+
+        from src.config.settings import AppSettings
+        from src.domain.enums import AuthRole
+        from src.ui.views.ai_view import render_ai_view
+
+        render_ai_view(AppSettings(brain_sqlite_path=os.environ["BRAIN_SQLITE_PATH"]), role=AuthRole.READONLY)
+
+    invalidate_ai_ui_cache()
+    at_ro = AppTest.from_function(_app_readonly).run(timeout=15)
+    assert not at_ro.exception
+    assert any("Research-Bot" in e.label and "Customized" in e.label for e in at_ro.tabs[0].expander)
+    assert not any(b.label in {"Save", "Reset to default", "Confirm removal"} for b in at_ro.tabs[0].button)
+
+    # Admin Reset to default restores clean label
+    invalidate_ai_ui_cache()
+    at_adm2 = AppTest.from_function(_app_admin).run(timeout=15)
+    reset_btn = next(b for b in at_adm2.tabs[0].button if b.key == "ai_task_cfg_research-bot_plan_reset")
+    at_adm2 = reset_btn.click().run(timeout=15)
+    assert not at_adm2.exception
+    assert not any("Customized" in e.label for e in at_adm2.tabs[0].expander)

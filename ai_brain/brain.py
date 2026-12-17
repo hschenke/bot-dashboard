@@ -8,7 +8,7 @@ import os
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -26,7 +26,15 @@ from ai_brain.basic_check import run_basic_function_check
 from ai_brain.benchmark import BrainBenchmarkRunner
 from ai_brain.connection import encode_connection_key, resolve_connection_config
 from ai_brain.discovery import DiscoverySummary, auto_sync_catalog
-from ai_brain.enums import BrainTier, MediaKind, ProbeStatus, ToolCategory, normalize_brain_tier
+from ai_brain.enums import (
+    BrainTier,
+    MediaKind,
+    PaidSearchMode,
+    ProbeStatus,
+    SourceScope,
+    ToolCategory,
+    normalize_brain_tier,
+)
 from ai_brain.exceptions import BrainAuthError, BrainValidationError
 from ai_brain.execution import (
     execute_tiered_ask,
@@ -76,6 +84,14 @@ from ai_brain.models import (
 )
 from ai_brain.optimizer import DEFAULT_TEST_QUERY, DEFAULT_TEST_URL, optimize_tier_sequences
 from ai_brain.pricing import exceeds_query_cost_limit
+from ai_brain.profile_resolver import apply_source_scope, normalize_source_scope
+from ai_brain.profiles import (
+    AppProfileSpec,
+    TaskOverrideSpec,
+    TaskProfileSpec,
+    merge_app_profile_registration,
+    should_skip_profile_write,
+)
 from ai_brain.rate_limiter import LlmRateLimiter, get_global_rate_limiter
 from ai_brain.secrets_vault import encrypt_secret_value, validate_secret_env_name
 from ai_brain.security import validate_safe_external_url
@@ -94,6 +110,12 @@ from ai_brain.telemetry import (
 )
 from ai_brain.unblock import UnblockSummary
 from ai_brain.unblock import resolve_blocked_tools as _resolve_blocked_tools_impl
+from ai_brain.version import (
+    BRAIN_VERSION,
+    BrainVersionStatus,
+    build_version_status,
+    is_version_newer,
+)
 from ai_brain.video import (
     DEFAULT_VIDEO_MIME_TYPE,
     execute_tiered_video_structured_with_details,
@@ -1048,6 +1070,9 @@ class AIWebsearchBrain:
     def load_ui_state(self) -> tuple[Any, list[SecretStatusEntry]]:
         """Lädt den gesamten Dashboard-Zustand in einem DB-Batch plus abgeleitete Secret-Metadaten."""
         state = self._repo.load_dashboard_state()
+        if self._is_admin_client and is_version_newer(BRAIN_VERSION, state.latest_brain_version):
+            published = self._repo.publish_latest_brain_version(BRAIN_VERSION)
+            state = replace(state, latest_brain_version=published)
         statuses = self.list_secret_statuses(
             models=state.models,
             tools=state.tools,
@@ -1247,6 +1272,8 @@ class AIWebsearchBrain:
                 executed.append("basic_check")
             cursor += span
 
+        if self._is_admin_client:
+            self._repo.publish_latest_brain_version(BRAIN_VERSION)
         if on_progress:
             on_progress(1.0, "AI-Brain Ablauf & Basic Check abgeschlossen.")
         return PipelineSummary(
@@ -1459,6 +1486,128 @@ class AIWebsearchBrain:
         )
         return resolved_tier, resolved_paid, resolved_maps
 
+    # --- App-Profile, Task-Overrides & Versionsstatus ---
+    def register_app_profile(self, profile: AppProfileSpec) -> AppProfileSpec:
+        """Registers or updates an app's declarative task profile while preserving admin overrides."""
+        raw_id = (profile.app_id or "").strip() or self._caller_app
+        canonical_label = normalize_caller_label(raw_id) or raw_id
+        target_key = canonical_label.lower()
+        caller_key = (self._caller_app or "").strip().lower()
+        if not self._is_admin_client and target_key != caller_key:
+            raise BrainAuthError(
+                f"Access denied: '{self._caller_app}' cannot register profile for '{canonical_label}'."
+            )
+        normalized_incoming = profile.model_copy(
+            update={
+                "app_id": target_key,
+                "display_name": profile.display_name.strip() or canonical_label,
+            }
+        )
+        existing = self._repo.get_app_profile(target_key)
+        now_iso = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+        merged, changed = merge_app_profile_registration(
+            existing,
+            normalized_incoming,
+            brain_version=BRAIN_VERSION,
+            now_iso=now_iso,
+        )
+        if should_skip_profile_write(existing, changed, now_iso=now_iso):
+            return existing  # type: ignore[return-value]
+        saved = self._repo.save_app_profile(merged)
+        if changed:
+            self._record_access(
+                action="profile_register",
+                status="Success",
+                allow_paid=False,
+                result_count=len(saved.tasks),
+                summary=f"{saved.display_name}: {len(saved.tasks)} tasks (v{BRAIN_VERSION})",
+            )
+        return saved
+
+    def list_app_profiles(self) -> list[AppProfileSpec]:
+        """Lists all registered app profiles."""
+        return self._repo.load_app_profiles()
+
+    def get_app_profile(self, app_id: str = "") -> AppProfileSpec | None:
+        """Returns a registered app profile for app_id or the current caller app."""
+        target = normalize_caller_label(app_id) if app_id.strip() else self._caller_app
+        return self._repo.get_app_profile(target.lower())
+
+    def set_task_override(
+        self,
+        app_id: str,
+        task_id: str,
+        override: TaskOverrideSpec | None,
+    ) -> AppProfileSpec:
+        """Saves or clears a dashboard admin override for a registered app task."""
+        self._require_admin()
+        key = (normalize_caller_label(app_id) or app_id).strip().lower()
+        existing = self._repo.get_app_profile(key)
+        if existing is None:
+            raise BrainValidationError(f"App profile '{app_id}' is not registered.")
+        clean_tid = (task_id or "").strip().lower()
+        if existing.get_task(clean_tid) is None:
+            raise BrainValidationError(f"Task '{task_id}' not found in app profile '{existing.display_name}'.")
+        overrides = dict(existing.overrides)
+        if override is None or override.is_empty():
+            overrides.pop(clean_tid, None)
+            state_lbl = "reset"
+        else:
+            now_iso = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+            overrides[clean_tid] = override.model_copy(update={"updated_at": now_iso})
+            state_lbl = "updated"
+        saved = self._repo.save_app_profile(existing.model_copy(update={"overrides": overrides}))
+        self._record_access(
+            action="profile_override",
+            status="Success",
+            allow_paid=False,
+            summary=f"{saved.display_name}.{clean_tid}: {state_lbl}",
+        )
+        return saved
+
+    def delete_app_profile(self, app_id: str) -> bool:
+        """Removes a registered app profile (dashboard admin only)."""
+        self._require_admin()
+        key = (normalize_caller_label(app_id) or app_id).strip().lower()
+        return self._repo.delete_app_profile(key)
+
+    def get_version_status(self) -> BrainVersionStatus:
+        """Compares the locally installed AI-Brain version against the latest known version."""
+        latest = self._repo.get_latest_brain_version()
+        return build_version_status(BRAIN_VERSION, latest)
+
+    def _resolve_task_profile(
+        self, task: str | TaskProfileSpec | None
+    ) -> TaskProfileSpec | None:
+        if task is None:
+            return None
+        if isinstance(task, TaskProfileSpec):
+            return task
+        clean = str(task).strip().lower()
+        if not clean:
+            return None
+        profile = self._repo.get_app_profile(self._caller_app.lower())
+        if profile is None:
+            return None
+        return profile.effective_task(clean)
+
+    @staticmethod
+    def _format_task_tag(
+        task_prof: TaskProfileSpec | None,
+        task: str | TaskProfileSpec | None,
+        *,
+        source_scope: SourceScope | str | None = None,
+    ) -> str:
+        parts: list[str] = []
+        if task_prof is not None:
+            parts.append(task_prof.task_id)
+        elif isinstance(task, str) and task.strip():
+            parts.append(task.strip().lower())
+        norm_scope = normalize_source_scope(source_scope)
+        if norm_scope is not None:
+            parts.append(f"scope={norm_scope.value}")
+        return f"[{' · '.join(parts)}] " if parts else ""
+
     # --- Einheitliche Ausführungs-API für alle Anfragen ---
     def search(
         self,
@@ -1472,6 +1621,8 @@ class AIWebsearchBrain:
         use_maps: bool | None = None,
         latitude: float | None = None,
         longitude: float | None = None,
+        task: str | TaskProfileSpec | None = None,
+        source_scope: SourceScope | str | None = None,
         on_action: Callable[[str], None] | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> BrainSearchResult:
@@ -1479,6 +1630,21 @@ class AIWebsearchBrain:
         tier_enum, eff_paid, eff_maps = self._resolve_call_policy(
             tier, allow_paid, for_search=True, use_maps=use_maps, free_only=free_only
         )
+        task_prof = self._resolve_task_profile(task)
+        eff_search_policy = (
+            apply_source_scope(task_prof.search, source_scope)
+            if task_prof is not None
+            else None
+        )
+        if (
+            eff_search_policy is not None
+            and eff_search_policy.paid_search in {PaidSearchMode.FREE_FIRST, PaidSearchMode.ON}
+            and tier_enum == BrainTier.PAID
+        ):
+            search_allow_paid = self._resolve_paid_availability(free_only=free_only)[0]
+        else:
+            search_allow_paid = False
+        task_tag = self._format_task_tag(task_prof, task, source_scope=source_scope)
         reset_usage_accumulator()
         try:
             check_cancelled(cancel_check)
@@ -1490,10 +1656,12 @@ class AIWebsearchBrain:
                 language=language,
                 max_results=max_results,
                 runner=self._runner,
-                allow_paid=False,
+                allow_paid=search_allow_paid,
                 use_maps=eff_maps,
                 latitude=latitude,
                 longitude=longitude,
+                search_policy=eff_search_policy,
+                source_scope=source_scope,
                 on_action=on_action,
                 cancel_check=cancel_check,
             )
@@ -1504,28 +1672,29 @@ class AIWebsearchBrain:
                 action="search",
                 status="Cancelled" if is_cancel_exception(exc) else "Failed",
                 tier=tier_enum.value,
-                allow_paid=eff_paid,
+                allow_paid=eff_paid or search_allow_paid,
                 latency_ms=int((time.monotonic() - started) * 1000),
                 input_tokens=snap.input_tokens,
                 output_tokens=snap.output_tokens,
                 estimated_cost_usd=snap.cost_usd,
-                summary=f"{query[:60]} · {exc}",
+                summary=f"{task_tag}{query[:60]} · {exc}",
             )
             raise
         snap = pop_usage_snapshot()
         self._record_usage_from_snapshot(action="search", tier=res.tier.value, snap=snap)
+        used_paid = snap.cost_usd > 0.0 or any(ev.is_paid for ev in snap.events)
         self._record_access(
             action="search",
             status="Success",
             tier=res.tier.value,
-            allow_paid=eff_paid,
+            allow_paid=used_paid,
             latency_ms=res.latency_ms or int((time.monotonic() - started) * 1000),
             tools_used=res.tools_executed,
             result_count=len(res.citations),
             input_tokens=snap.input_tokens,
             output_tokens=snap.output_tokens,
             estimated_cost_usd=snap.cost_usd,
-            summary=f"{len(res.citations)} Treffer · {query[:90]}",
+            summary=f"{task_tag}{len(res.citations)} Treffer · {query[:80]}",
         )
         return res
 
@@ -1592,6 +1761,7 @@ class AIWebsearchBrain:
         allow_paid: bool | None = None,
         free_only: bool = False,
         probe_mode: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> BrainGenerationResult:
@@ -1599,6 +1769,8 @@ class AIWebsearchBrain:
         tier_enum, eff_paid, _ = self._resolve_call_policy(
             tier, allow_paid, for_search=False, free_only=free_only
         )
+        task_prof = self._resolve_task_profile(task)
+        task_tag = f"[{task_prof.task_id}] " if task_prof is not None else ""
         reset_usage_accumulator()
         try:
             check_cancelled(cancel_check)
@@ -1611,6 +1783,7 @@ class AIWebsearchBrain:
                 system_instruction=system_instruction,
                 paid_allowed=eff_paid,
                 probe_mode=probe_mode,
+                task_profile=task_prof,
                 on_action=on_action,
                 cancel_check=cancel_check,
             )
@@ -1626,7 +1799,7 @@ class AIWebsearchBrain:
                 input_tokens=snap.input_tokens,
                 output_tokens=snap.output_tokens,
                 estimated_cost_usd=snap.cost_usd,
-                summary=f"Prompt ({len(prompt)} Zeichen) · {exc}",
+                summary=f"{task_tag}Prompt ({len(prompt)} Zeichen) · {exc}",
             )
             raise
         snap = pop_usage_snapshot()
@@ -1644,7 +1817,7 @@ class AIWebsearchBrain:
             input_tokens=res.input_tokens or snap.input_tokens,
             output_tokens=res.output_tokens or snap.output_tokens,
             estimated_cost_usd=res.estimated_cost_usd or snap.cost_usd,
-            summary=f"Antwort ({len(res.text)} Zeichen)",
+            summary=f"{task_tag}Antwort ({len(res.text)} Zeichen)",
         )
         return res
 
@@ -1657,12 +1830,15 @@ class AIWebsearchBrain:
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> tuple[ModelT, str]:
         started = time.monotonic()
         tier_enum, eff_paid, _ = self._resolve_call_policy(
             tier, allow_paid, for_search=False, free_only=free_only
         )
+        task_prof = self._resolve_task_profile(task)
+        task_tag = f"[{task_prof.task_id}] " if task_prof is not None else ""
         schema_name = getattr(schema_cls, "__name__", "Schema")
         reset_usage_accumulator()
         try:
@@ -1676,6 +1852,7 @@ class AIWebsearchBrain:
                 tier=tier_enum,
                 system_instruction=system_instruction,
                 paid_allowed=eff_paid,
+                task_profile=task_prof,
                 cancel_check=cancel_check,
             )
         except BaseException as exc:
@@ -1690,7 +1867,7 @@ class AIWebsearchBrain:
                 input_tokens=snap.input_tokens,
                 output_tokens=snap.output_tokens,
                 estimated_cost_usd=snap.cost_usd,
-                summary=f"Schema: {schema_name} · {exc}",
+                summary=f"{task_tag}Schema: {schema_name} · {exc}",
             )
             raise
         snap = pop_usage_snapshot()
@@ -1713,7 +1890,7 @@ class AIWebsearchBrain:
             input_tokens=snap.input_tokens,
             output_tokens=snap.output_tokens,
             estimated_cost_usd=snap.cost_usd,
-            summary=f"Schema: {schema_name}",
+            summary=f"{task_tag}Schema: {schema_name}",
         )
         return obj, model_used
 
@@ -1727,6 +1904,7 @@ class AIWebsearchBrain:
         allow_paid: bool | None = None,
         free_only: bool = False,
         probe_mode: bool = False,
+        task: str | TaskProfileSpec | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> BrainStructuredResult[ModelT]:
         """Erzeugt strukturiertes Pydantic-JSON inkl. direkter Token-, Thinking- & Kosten-Telemetrie."""
@@ -1734,6 +1912,8 @@ class AIWebsearchBrain:
         tier_enum, eff_paid, _ = self._resolve_call_policy(
             tier, allow_paid, for_search=False, free_only=free_only
         )
+        task_prof = self._resolve_task_profile(task)
+        task_tag = f"[{task_prof.task_id}] " if task_prof is not None else ""
         schema_name = getattr(schema_cls, "__name__", "Schema")
         reset_usage_accumulator()
         try:
@@ -1748,6 +1928,7 @@ class AIWebsearchBrain:
                 system_instruction=system_instruction,
                 paid_allowed=eff_paid,
                 probe_mode=probe_mode,
+                task_profile=task_prof,
                 cancel_check=cancel_check,
             )
         except BaseException as exc:
@@ -1762,7 +1943,7 @@ class AIWebsearchBrain:
                 input_tokens=snap.input_tokens,
                 output_tokens=snap.output_tokens,
                 estimated_cost_usd=snap.cost_usd,
-                summary=f"Schema: {schema_name} · {exc}",
+                summary=f"{task_tag}Schema: {schema_name} · {exc}",
             )
             raise
         snap = pop_usage_snapshot()
@@ -1780,7 +1961,7 @@ class AIWebsearchBrain:
             input_tokens=res.input_tokens or snap.input_tokens,
             output_tokens=res.output_tokens or snap.output_tokens,
             estimated_cost_usd=res.estimated_cost_usd or snap.cost_usd,
-            summary=f"Schema: {schema_name}",
+            summary=f"{task_tag}Schema: {schema_name}",
         )
         return res
 
@@ -1796,6 +1977,7 @@ class AIWebsearchBrain:
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainMediaResult[ModelT]:
         """Analysiert Video/Audio/Bild multimodal via Gemini und liefert Schema + direkte Telemetrie."""
@@ -1803,6 +1985,8 @@ class AIWebsearchBrain:
         tier_enum, eff_paid, _ = self._resolve_call_policy(
             tier, allow_paid, for_search=False, free_only=free_only
         )
+        task_prof = self._resolve_task_profile(task)
+        task_tag = f"[{task_prof.task_id}] " if task_prof is not None else ""
         schema_name = getattr(schema_cls, "__name__", "Schema")
         file_label = (
             f"{media_kind.value}_bytes"
@@ -1824,6 +2008,7 @@ class AIWebsearchBrain:
                     tier=tier_enum,
                     system_instruction=system_instruction,
                     paid_allowed=eff_paid,
+                    task_profile=task_prof,
                     on_action=on_action,
                 )
             else:
@@ -1839,6 +2024,7 @@ class AIWebsearchBrain:
                     tier=tier_enum,
                     system_instruction=system_instruction,
                     paid_allowed=eff_paid,
+                    task_profile=task_prof,
                     on_action=on_action,
                 )
         except Exception as exc:
@@ -1853,7 +2039,7 @@ class AIWebsearchBrain:
                 input_tokens=snap.input_tokens,
                 output_tokens=snap.output_tokens,
                 estimated_cost_usd=snap.cost_usd,
-                summary=f"{file_label} ({schema_name}) · {exc}",
+                summary=f"{task_tag}{file_label} ({schema_name}) · {exc}",
             )
             raise
         snap = pop_usage_snapshot()
@@ -1871,7 +2057,7 @@ class AIWebsearchBrain:
             input_tokens=res.input_tokens or snap.input_tokens,
             output_tokens=res.output_tokens or snap.output_tokens,
             estimated_cost_usd=res.estimated_cost_usd or snap.cost_usd,
-            summary=f"{file_label} · Schema: {schema_name}",
+            summary=f"{task_tag}{file_label} · Schema: {schema_name}",
         )
         return res
 
@@ -1886,6 +2072,7 @@ class AIWebsearchBrain:
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainGenerationResult:
         """Analysiert Video/Audio/Bild multimodal via Gemini und liefert freien Text."""
@@ -1893,6 +2080,8 @@ class AIWebsearchBrain:
         tier_enum, eff_paid, _ = self._resolve_call_policy(
             tier, allow_paid, for_search=False, free_only=free_only
         )
+        task_prof = self._resolve_task_profile(task)
+        task_tag = f"[{task_prof.task_id}] " if task_prof is not None else ""
         file_label = (
             f"{media_kind.value}_bytes"
             if isinstance(source, (bytes, bytearray))
@@ -1912,6 +2101,7 @@ class AIWebsearchBrain:
                     tier=tier_enum,
                     system_instruction=system_instruction,
                     paid_allowed=eff_paid,
+                    task_profile=task_prof,
                     on_action=on_action,
                 )
             else:
@@ -1926,6 +2116,7 @@ class AIWebsearchBrain:
                     tier=tier_enum,
                     system_instruction=system_instruction,
                     paid_allowed=eff_paid,
+                    task_profile=task_prof,
                     on_action=on_action,
                 )
         except Exception as exc:
@@ -1940,7 +2131,7 @@ class AIWebsearchBrain:
                 input_tokens=snap.input_tokens,
                 output_tokens=snap.output_tokens,
                 estimated_cost_usd=snap.cost_usd,
-                summary=f"{file_label} · {exc}",
+                summary=f"{task_tag}{file_label} · {exc}",
             )
             raise
         snap = pop_usage_snapshot()
@@ -1958,7 +2149,7 @@ class AIWebsearchBrain:
             input_tokens=res.input_tokens or snap.input_tokens,
             output_tokens=res.output_tokens or snap.output_tokens,
             estimated_cost_usd=res.estimated_cost_usd or snap.cost_usd,
-            summary=f"{file_label} ({len(res.text)} Zeichen)",
+            summary=f"{task_tag}{file_label} ({len(res.text)} Zeichen)",
         )
         return res
 
@@ -1973,6 +2164,7 @@ class AIWebsearchBrain:
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainVideoResult[ModelT]:
         """Analysiert eine Videodatei multimodal via Gemini und liefert Schema + direkte Telemetrie."""
@@ -1986,6 +2178,7 @@ class AIWebsearchBrain:
             system_instruction=system_instruction,
             allow_paid=allow_paid,
             free_only=free_only,
+            task=task,
             on_action=on_action,
         )
         return res if isinstance(res, BrainVideoResult) else BrainVideoResult(**res.model_dump())
@@ -2001,6 +2194,7 @@ class AIWebsearchBrain:
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> tuple[ModelT, str]:
         """Analysiert eine Videodatei multimodal über Gemini und liefert ein Pydantic-Schema."""
@@ -2013,6 +2207,7 @@ class AIWebsearchBrain:
             system_instruction=system_instruction,
             allow_paid=allow_paid,
             free_only=free_only,
+            task=task,
             on_action=on_action,
         )
         return res.parsed, res.model_used
@@ -2027,6 +2222,7 @@ class AIWebsearchBrain:
         system_instruction: str = "",
         allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainGenerationResult:
         """Analysiert eine Videodatei multimodal über Gemini und liefert freien Text."""
@@ -2039,6 +2235,7 @@ class AIWebsearchBrain:
             system_instruction=system_instruction,
             allow_paid=allow_paid,
             free_only=free_only,
+            task=task,
             on_action=on_action,
         )
 
@@ -2051,7 +2248,9 @@ class AIWebsearchBrain:
         mime_type: str = "",
         tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
+        allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainMediaResult[ModelT]:
         """Analysiert Audio (Pfad oder Bytes) multimodal via Gemini inkl. Telemetrie."""
@@ -2063,7 +2262,9 @@ class AIWebsearchBrain:
             mime_type=mime_type or DEFAULT_AUDIO_MIME_TYPE if isinstance(source, (bytes, bytearray)) else mime_type,
             tier=tier,
             system_instruction=system_instruction,
+            allow_paid=allow_paid,
             free_only=free_only,
+            task=task,
             on_action=on_action,
         )
 
@@ -2076,7 +2277,9 @@ class AIWebsearchBrain:
         mime_type: str = "",
         tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
+        allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> tuple[ModelT, str]:
         """Analysiert Audio multimodal und liefert `(parsed, model_used)`."""
@@ -2087,7 +2290,9 @@ class AIWebsearchBrain:
             mime_type=mime_type,
             tier=tier,
             system_instruction=system_instruction,
+            allow_paid=allow_paid,
             free_only=free_only,
+            task=task,
             on_action=on_action,
         )
         return res.parsed, res.model_used
@@ -2100,7 +2305,9 @@ class AIWebsearchBrain:
         mime_type: str = "",
         tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
+        allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainGenerationResult:
         """Analysiert Audio (Pfad oder Bytes) multimodal und liefert freien Text."""
@@ -2111,7 +2318,9 @@ class AIWebsearchBrain:
             mime_type=mime_type or DEFAULT_AUDIO_MIME_TYPE if isinstance(source, (bytes, bytearray)) else mime_type,
             tier=tier,
             system_instruction=system_instruction,
+            allow_paid=allow_paid,
             free_only=free_only,
+            task=task,
             on_action=on_action,
         )
 
@@ -2124,7 +2333,9 @@ class AIWebsearchBrain:
         mime_type: str = "",
         tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
+        allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainMediaResult[ModelT]:
         """Analysiert ein Bild (Pfad oder Bytes) multimodal via Gemini inkl. Telemetrie."""
@@ -2136,7 +2347,9 @@ class AIWebsearchBrain:
             mime_type=mime_type or DEFAULT_IMAGE_MIME_TYPE if isinstance(source, (bytes, bytearray)) else mime_type,
             tier=tier,
             system_instruction=system_instruction,
+            allow_paid=allow_paid,
             free_only=free_only,
+            task=task,
             on_action=on_action,
         )
 
@@ -2149,7 +2362,9 @@ class AIWebsearchBrain:
         mime_type: str = "",
         tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
+        allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> tuple[ModelT, str]:
         """Analysiert ein Bild multimodal und liefert `(parsed, model_used)`."""
@@ -2160,7 +2375,9 @@ class AIWebsearchBrain:
             mime_type=mime_type,
             tier=tier,
             system_instruction=system_instruction,
+            allow_paid=allow_paid,
             free_only=free_only,
+            task=task,
             on_action=on_action,
         )
         return res.parsed, res.model_used
@@ -2173,7 +2390,9 @@ class AIWebsearchBrain:
         mime_type: str = "",
         tier: BrainTier | str = BrainTier.FREE,
         system_instruction: str = "",
+        allow_paid: bool | None = None,
         free_only: bool = False,
+        task: str | TaskProfileSpec | None = None,
         on_action: Callable[[str], None] | None = None,
     ) -> BrainGenerationResult:
         """Analysiert ein Bild (Pfad oder Bytes) multimodal und liefert freien Text."""
@@ -2184,7 +2403,9 @@ class AIWebsearchBrain:
             mime_type=mime_type or DEFAULT_IMAGE_MIME_TYPE if isinstance(source, (bytes, bytearray)) else mime_type,
             tier=tier,
             system_instruction=system_instruction,
+            allow_paid=allow_paid,
             free_only=free_only,
+            task=task,
             on_action=on_action,
         )
 
@@ -2212,6 +2433,8 @@ class AIWebsearchBrain:
         latitude: float | None = None,
         longitude: float | None = None,
         probe_mode: bool = False,
+        task: str | TaskProfileSpec | None = None,
+        source_scope: SourceScope | str | None = None,
         on_action: Callable[[str], None] | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> BrainGenerationResult:
@@ -2219,6 +2442,8 @@ class AIWebsearchBrain:
         tier_enum, eff_paid, eff_maps = self._resolve_call_policy(
             tier, allow_paid, for_search=False, use_maps=use_maps, free_only=free_only
         )
+        task_prof = self._resolve_task_profile(task)
+        task_tag = self._format_task_tag(task_prof, task, source_scope=source_scope)
         reset_usage_accumulator()
         try:
             check_cancelled(cancel_check)
@@ -2235,6 +2460,8 @@ class AIWebsearchBrain:
                 latitude=latitude,
                 longitude=longitude,
                 probe_mode=probe_mode,
+                task_profile=task_prof,
+                source_scope=source_scope,
                 on_action=on_action,
                 cancel_check=cancel_check,
             )
@@ -2250,7 +2477,7 @@ class AIWebsearchBrain:
                 input_tokens=snap.input_tokens,
                 output_tokens=snap.output_tokens,
                 estimated_cost_usd=snap.cost_usd,
-                summary=f"{query[:60]} · {exc}",
+                summary=f"{task_tag}{query[:60]} · {exc}",
             )
             raise
         snap = pop_usage_snapshot()
@@ -2269,7 +2496,7 @@ class AIWebsearchBrain:
             input_tokens=res.input_tokens or snap.input_tokens,
             output_tokens=res.output_tokens or snap.output_tokens,
             estimated_cost_usd=res.estimated_cost_usd or snap.cost_usd,
-            summary=f"{len(res.citations)} Quellen · {query[:85]}",
+            summary=f"{task_tag}{len(res.citations)} Quellen · {query[:75]}",
         )
         return res
 

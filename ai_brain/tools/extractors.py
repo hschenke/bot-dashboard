@@ -20,6 +20,41 @@ _ALLOWED_TEXT_TYPES = ("text/html", "text/plain", "application/xhtml+xml")
 _NOISE_TAGS = ("script", "style", "noscript", "svg", "iframe", "nav", "footer", "header", "aside", "form")
 _BLANK_LINES = re.compile(r"\n{3,}")
 _ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
+_RSS_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "der", "die", "das", "und", "oder", "für", "mit", "von", "zu", "im",
+        "in", "am", "an", "auf", "ist", "the", "and", "for", "with", "of",
+        "to", "on",
+    }
+)
+
+
+def _filter_and_rank_rss_entries(
+    entries: list[BrainCitation],
+    query: str,
+    limit: int,
+) -> list[BrainCitation]:
+    """Filters RSS/Atom items by query token match (min 2 tokens, no unrelated fallback)."""
+    tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9äöüß]+", (query or "").lower())
+        if len(tok) >= 2 and tok not in _RSS_STOPWORDS
+    }
+    if not tokens:
+        return []
+    required = min(2, len(tokens))
+    scored: list[tuple[int, int, BrainCitation]] = []
+    for idx, citation in enumerate(entries):
+        haystack = f"{citation.title} {citation.snippet}".lower()
+        matches = sum(
+            1
+            for tok in tokens
+            if (re.search(rf"\b{re.escape(tok)}\b", haystack) if len(tok) == 2 else tok in haystack)
+        )
+        if matches >= required:
+            scored.append((matches, idx, citation))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [citation for _matches, _idx, citation in scored[:limit]]
 
 
 def extract_clean_text_from_html(html_text: str, max_chars: int = 8000) -> tuple[str, str]:
@@ -326,7 +361,6 @@ def execute_custom_rss_feed(tool: ToolSpec, query: str, limit: int = 5) -> list[
         root = ET.fromstring(body.decode("utf-8", errors="replace"))
     except ET.ParseError:
         return []
-    tokens = [t.lower() for t in query.split() if len(t) >= 3]
     all_entries: list[BrainCitation] = []
     for node in root.findall(".//item"):
         link = sanitize_display_url((node.findtext("link") or "").strip())
@@ -342,5 +376,4 @@ def execute_custom_rss_feed(tool: ToolSpec, query: str, limit: int = 5) -> list[
         title = (tnode.text or "").strip()[:180] if tnode is not None else ""
         if link != "#" and title:
             all_entries.append(BrainCitation(url=link, title=title, snippet="", source_tool=tool.id))
-    matched = [c for c in all_entries if not tokens or any(tok in f"{c.title} {c.snippet}".lower() for tok in tokens)]
-    return (matched or all_entries)[:limit]
+    return _filter_and_rank_rss_entries(all_entries, query, limit)

@@ -10,7 +10,8 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from ai_brain.enums import BrainTier, MediaKind, ModelProvider, ProbeStatus
+from ai_brain.capability import is_media_capable_model
+from ai_brain.enums import BrainTier, ExecutionMode, MediaKind, ProbeStatus
 from ai_brain.exceptions import BrainProviderError
 from ai_brain.execution import resolve_tier_slot_plans
 from ai_brain.llm_runner import (
@@ -41,6 +42,8 @@ from ai_brain.models import (
     TierSequenceConfig,
 )
 from ai_brain.optimizer import _demote_duplicate_model
+from ai_brain.profile_resolver import resolve_task_plan
+from ai_brain.profiles import TaskProfileSpec
 from ai_brain.quotas import record_quota_usage
 from ai_brain.storage import BrainRepository
 from ai_brain.thinking import build_inference_generation_config
@@ -50,14 +53,6 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 MEDIA_INTERACTION_TIMEOUT_SECONDS: float = 120.0
 MEDIA_QUOTA_COOLDOWN_SECONDS: float = 900.0  # 15 Min Cooldown bei temporärem 429
 
-_MEDIA_SKIP_MODEL_MARKERS: tuple[str, ...] = (
-    "tts",
-    "embedding",
-    "imagen",
-    "veo",
-    "transcribe",
-    "aqa",
-)
 _MEDIA_PERMANENT_ERROR_MARKERS: tuple[str, ...] = (
     "400",
     "401",
@@ -81,21 +76,6 @@ _MEDIA_LABELS: dict[MediaKind, tuple[str, str]] = {
     MediaKind.AUDIO: ("🎙️", "Audioanalyse"),
     MediaKind.IMAGE: ("🖼️", "Bildanalyse"),
 }
-
-
-def is_media_capable_model(
-    model: AIModelSpec,
-    media_kind: MediaKind = MediaKind.VIDEO,  # noqa: ARG001
-    *,
-    require_structured: bool = False,
-) -> bool:
-    """Prüft, ob ein Brain-Modell natives multimodales Gemini-Understanding unterstützt."""
-    if model.provider != ModelProvider.GOOGLE_GEMINI or model.is_deep_agent:
-        return False
-    low = model.model_id.strip().lower()
-    if not low.startswith("gemini-") or any(tok in low for tok in _MEDIA_SKIP_MODEL_MARKERS):
-        return False
-    return not require_structured or model.supports_structured_output
 
 
 def _is_quota_cooldown_active(
@@ -296,6 +276,7 @@ def _execute_media_slot_chain(
     system_instruction: str,
     upload_session: MediaUploadSession,
     max_attempts: int = 2,
+    thinking_override: str = "",
     on_action: Callable[[str], None] | None = None,
 ) -> SlotOutcome:
     icon, label = _MEDIA_LABELS[media.kind]
@@ -307,6 +288,7 @@ def _execute_media_slot_chain(
             allow_paid=use_paid,
             structured=(schema_cls is not None),
             media_kind=media.kind,
+            override_level=thinking_override,
         )
         thinking = str((gen_cfg or {}).get("thinking_level") or "")
         if on_action:
@@ -354,10 +336,48 @@ def _resolve_media_slot_plans(
     paid_allowed: bool,
     require_structured: bool,
     usage_state: dict[str, Any] | None,
-) -> tuple[list[AIModelSpec], bool, list[AIModelSpec], bool]:
-    """Leitet die Medien-Slots direkt aus den optimierten Grundmodell-Sequenzen (`FREE`/`PAID`) ab."""
+    task_profile: TaskProfileSpec | None = None,
+) -> tuple[list[AIModelSpec], bool, list[AIModelSpec], bool, list[tuple[AIModelSpec, bool]], str]:
+    """Leitet die Medien-Slots aus dem Task-Profil oder den optimierten Grundmodell-Sequenzen ab."""
     eff_paid = bool(paid_allowed and tier == BrainTier.PAID)
-    s1_base, s1_paid, s2_base, s2_paid, _ = resolve_tier_slot_plans(
+    if task_profile is not None:
+        plan = resolve_task_plan(
+            repo.list_models(),
+            repo.list_tools(),
+            repo.list_sequences(),
+            task_profile,
+            tier,
+            paid_allowed=eff_paid,
+            usage_state=usage_state,
+            secrets=secrets,
+            require_structured=require_structured,
+        )
+        s1 = rank_media_models(
+            list(plan.slot1_models),
+            tier,
+            media_kind=media_kind,
+            allow_paid=plan.slot1_paid,
+            secrets=secrets,
+            strict_paid_key=plan.slot1_paid,
+            require_structured=require_structured,
+        )
+        if plan.execution_mode == ExecutionMode.SINGLE or not eff_paid:
+            return s1, plan.slot1_paid, [], False, [], plan.thinking_level
+        s2_raw = rank_media_models(
+            list(plan.slot2_models),
+            tier,
+            media_kind=media_kind,
+            allow_paid=plan.slot2_paid,
+            secrets=secrets,
+            strict_paid_key=plan.slot2_paid,
+            require_structured=require_structured,
+        )
+        s2 = _demote_duplicate_model(s2_raw, s1[0] if s1 else None)
+        if not s1 and s2:
+            return s2, plan.slot2_paid, [], False, [], plan.thinking_level
+        return s1, plan.slot1_paid, s2, (plan.slot2_paid and bool(s2)), list(plan.merge_models), plan.thinking_level
+
+    s1_base, s1_paid, s2_base, s2_paid, merge_cands = resolve_tier_slot_plans(
         repo,
         secrets,
         tier,
@@ -375,7 +395,7 @@ def _resolve_media_slot_plans(
         require_structured=require_structured,
     )
     if tier == BrainTier.FREE or not eff_paid:
-        return slot1_cands, False, [], False
+        return slot1_cands, False, [], False, [], ""
 
     slot2_raw = rank_media_models(
         s2_base,
@@ -388,8 +408,8 @@ def _resolve_media_slot_plans(
     )
     slot2_cands = _demote_duplicate_model(slot2_raw, slot1_cands[0] if slot1_cands else None)
     if not slot1_cands and slot2_cands:
-        return slot2_cands, s2_paid, [], False
-    return slot1_cands, s1_paid, slot2_cands, (s2_paid and bool(slot2_cands))
+        return slot2_cands, s2_paid, [], False, merge_cands, ""
+    return slot1_cands, s1_paid, slot2_cands, (s2_paid and bool(slot2_cands)), merge_cands, ""
 
 
 def execute_tiered_media_structured_with_details(
@@ -406,14 +426,15 @@ def execute_tiered_media_structured_with_details(
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
+    task_profile: TaskProfileSpec | None = None,
     on_action: Callable[[str], None] | None = None,
 ) -> BrainMediaResult[ModelT]:
-    """Analysiert Video/Audio/Bild strukturiert (`FREE`=Free-Sequencing, `PAID`=Dual-Slot + JSON-Merge)."""
+    """Analysiert Video/Audio/Bild strukturiert (`FREE`=Free-Sequencing, `PAID`=Single/Dual-Merge)."""
     t0 = time.monotonic()
     eff_paid = bool((allow_paid if paid_allowed is None else paid_allowed) and tier == BrainTier.PAID)
     media = validate_media_input(source, media_kind, mime_type)
     usage_state = repo.load_usage_quotas()
-    slot1_cands, slot1_paid, slot2_cands, slot2_paid = _resolve_media_slot_plans(
+    slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands, thinking_override = _resolve_media_slot_plans(
         repo,
         secrets,
         tier,
@@ -421,6 +442,7 @@ def execute_tiered_media_structured_with_details(
         paid_allowed=eff_paid,
         require_structured=True,
         usage_state=usage_state,
+        task_profile=task_profile,
     )
     if not slot1_cands and not slot2_cands:
         raise BrainProviderError(
@@ -442,6 +464,7 @@ def execute_tiered_media_structured_with_details(
             tier=tier,
             system_instruction=system_instruction,
             upload_session=upload_session,
+            thinking_override=thinking_override,
             on_action=on_action,
         )
         s2_fn = (
@@ -458,14 +481,12 @@ def execute_tiered_media_structured_with_details(
                 tier=tier,
                 system_instruction=system_instruction,
                 upload_session=upload_session,
+                thinking_override=thinking_override,
                 on_action=on_action,
             )
         ) if slot2_cands else None
         out1, out2, prior_warn = run_parallel_slots(s1_fn, s2_fn)
 
-    _, _, _, _, merge_cands = resolve_tier_slot_plans(
-        repo, secrets, tier, paid_allowed=eff_paid, require_structured=True, usage_state=usage_state
-    )
     merged = merge_structured_outcomes(
         out1,
         out2,
@@ -473,7 +494,7 @@ def execute_tiered_media_structured_with_details(
         schema_cls=schema_cls,
         runner=runner,
         tier=tier,
-        merge_candidates=merge_cands,
+        merge_candidates=merge_cands if slot2_cands else [],
         system_instruction=system_instruction,
         timeout_seconds=MEDIA_INTERACTION_TIMEOUT_SECONDS,
         prior_warnings=prior_warn,
@@ -511,14 +532,15 @@ def execute_tiered_media_text(
     system_instruction: str = "",
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
+    task_profile: TaskProfileSpec | None = None,
     on_action: Callable[[str], None] | None = None,
 ) -> BrainGenerationResult:
-    """Analysiert Video/Audio/Bild als freien Text (`FREE`=Free-Sequencing, `PAID`=Dual-Slot + Text-Merge)."""
+    """Analysiert Video/Audio/Bild als freien Text (`FREE`=Free-Sequencing, `PAID`=Single/Dual-Merge)."""
     t0 = time.monotonic()
     eff_paid = bool((allow_paid if paid_allowed is None else paid_allowed) and tier == BrainTier.PAID)
     media = validate_media_input(source, media_kind, mime_type)
     usage_state = repo.load_usage_quotas()
-    slot1_cands, slot1_paid, slot2_cands, slot2_paid = _resolve_media_slot_plans(
+    slot1_cands, slot1_paid, slot2_cands, slot2_paid, merge_cands, thinking_override = _resolve_media_slot_plans(
         repo,
         secrets,
         tier,
@@ -526,6 +548,7 @@ def execute_tiered_media_text(
         paid_allowed=eff_paid,
         require_structured=False,
         usage_state=usage_state,
+        task_profile=task_profile,
     )
     if not slot1_cands and not slot2_cands:
         raise BrainProviderError(
@@ -546,6 +569,7 @@ def execute_tiered_media_text(
             tier=tier,
             system_instruction=system_instruction,
             upload_session=upload_session,
+            thinking_override=thinking_override,
             on_action=on_action,
         )
         s2_fn = (
@@ -562,21 +586,19 @@ def execute_tiered_media_text(
                 tier=tier,
                 system_instruction=system_instruction,
                 upload_session=upload_session,
+                thinking_override=thinking_override,
                 on_action=on_action,
             )
         ) if slot2_cands else None
         out1, out2, prior_warn = run_parallel_slots(s1_fn, s2_fn)
 
-    _, _, _, _, merge_cands = resolve_tier_slot_plans(
-        repo, secrets, tier, paid_allowed=eff_paid, require_structured=False, usage_state=usage_state
-    )
     merged = merge_text_outcomes(
         out1,
         out2,
         original_prompt=prompt,
         runner=runner,
         tier=tier,
-        merge_candidates=merge_cands,
+        merge_candidates=merge_cands if slot2_cands else [],
         system_instruction=system_instruction,
         timeout_seconds=MEDIA_INTERACTION_TIMEOUT_SECONDS,
         prior_warnings=prior_warn,
