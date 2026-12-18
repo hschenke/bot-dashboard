@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import time
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlparse
@@ -135,11 +136,20 @@ def resolve_safe_sqlite_path(base_dir: Path, raw_path: str) -> Path:
     return candidate
 
 
-def read_bounded_response(response: requests.Response, max_bytes: int = 1_500_000) -> bytes:
-    """Liest HTTP-Response-Body speicherbegrenzt gegen DoS-Payloads."""
+def read_bounded_response(
+    response: requests.Response,
+    max_bytes: int = 1_500_000,
+    *,
+    deadline_monotonic: float | None = None,
+) -> bytes:
+    """Liest HTTP-Response-Body speicher- und zeitbegrenzt gegen DoS-/Slowloris-Payloads."""
+    if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+        raise TimeoutError("HTTP response body read exceeded total timeout.")
     chunks: list[bytes] = []
     total = 0
     for chunk in response.iter_content(chunk_size=16_384):
+        if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+            raise TimeoutError("HTTP response body read exceeded total timeout.")
         if not chunk:
             continue
         total += len(chunk)

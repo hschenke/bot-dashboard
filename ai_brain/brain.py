@@ -1831,6 +1831,7 @@ class AIWebsearchBrain:
         allow_paid: bool | None = None,
         free_only: bool = False,
         task: str | TaskProfileSpec | None = None,
+        on_action: Callable[[str], None] | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> tuple[ModelT, str]:
         started = time.monotonic()
@@ -1843,6 +1844,7 @@ class AIWebsearchBrain:
         reset_usage_accumulator()
         try:
             check_cancelled(cancel_check)
+            extra_kw: dict[str, Any] = {"on_action": on_action} if on_action is not None else {}
             obj, model_used = execute_tiered_structured(
                 self._repo,
                 self._secrets,
@@ -1854,6 +1856,7 @@ class AIWebsearchBrain:
                 paid_allowed=eff_paid,
                 task_profile=task_prof,
                 cancel_check=cancel_check,
+                **extra_kw,
             )
         except BaseException as exc:
             snap = pop_usage_snapshot()
@@ -1905,6 +1908,7 @@ class AIWebsearchBrain:
         free_only: bool = False,
         probe_mode: bool = False,
         task: str | TaskProfileSpec | None = None,
+        on_action: Callable[[str], None] | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> BrainStructuredResult[ModelT]:
         """Erzeugt strukturiertes Pydantic-JSON inkl. direkter Token-, Thinking- & Kosten-Telemetrie."""
@@ -1918,6 +1922,7 @@ class AIWebsearchBrain:
         reset_usage_accumulator()
         try:
             check_cancelled(cancel_check)
+            extra_kw: dict[str, Any] = {"on_action": on_action} if on_action is not None else {}
             res = execute_tiered_structured_with_details(
                 self._repo,
                 self._secrets,
@@ -1930,6 +1935,7 @@ class AIWebsearchBrain:
                 probe_mode=probe_mode,
                 task_profile=task_prof,
                 cancel_check=cancel_check,
+                **extra_kw,
             )
         except BaseException as exc:
             snap = pop_usage_snapshot()

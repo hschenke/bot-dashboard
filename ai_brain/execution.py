@@ -84,6 +84,9 @@ logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
 _AI_GROUNDING_SEARCH = frozenset({"gemini_google_search", "gemini_google_maps"})
 _GEMINI_COMBINED_GROUNDING_RE = re.compile(r"gemini-(?:[4-9]|3\.[5-9]|3\.\d{2,})(?:\b|-)", re.IGNORECASE)
+FREE_SLOT_BUDGET_SECONDS: float = 120.0
+PAID_SLOT_BUDGET_SECONDS: float = 240.0
+SECONDARY_SLOT_GRACE_SECONDS: float = 45.0
 _GROUNDING_TOOL_MAP: tuple[tuple[str, str], ...] = (
     ("google_search", "gemini_google_search"),
     ("google_maps", "gemini_google_maps"),
@@ -150,6 +153,45 @@ def _resolve_timeout_seconds(tier: BrainTier, *, allow_paid: bool) -> float:
     if tier == BrainTier.PAID and allow_paid:
         return 180.0
     return 45.0
+
+
+def _resolve_slot_budget_seconds(use_paid: bool) -> float:
+    return PAID_SLOT_BUDGET_SECONDS if use_paid else FREE_SLOT_BUDGET_SECONDS
+
+
+def _order_candidates_for_runner(
+    runner: Any,
+    candidates: list[AIModelSpec],
+    *,
+    use_paid: bool,
+) -> list[AIModelSpec]:
+    order_fn = getattr(runner, "order_candidates_with_cooldown", None)
+    if callable(order_fn):
+        ordered = order_fn(candidates, paid=use_paid)
+        if isinstance(ordered, list):
+            return ordered
+    return list(candidates)
+
+
+def _record_slot_failure(
+    model_id: str,
+    exc: Exception,
+    *,
+    runner: Any,
+    use_paid: bool,
+    failed_models: set[str] | None,
+    failed_lock: threading.Lock | None,
+) -> None:
+    if failed_models is not None:
+        if failed_lock is not None:
+            with failed_lock:
+                failed_models.add(model_id)
+        else:
+            failed_models.add(model_id)
+    if is_timeout_error(exc):
+        mark_fn = getattr(runner, "mark_model_timeout", None)
+        if callable(mark_fn):
+            mark_fn(model_id, paid=use_paid)
 
 
 def _build_default_system_instruction(tier: BrainTier, *, allow_paid: bool) -> str:
@@ -930,13 +972,26 @@ def _execute_text_slot_chain(
     thinking_override: str = "",
     on_action: Callable[[str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
+    failed_models: set[str] | None = None,
+    failed_lock: threading.Lock | None = None,
+    stop_event: threading.Event | None = None,
+    slot_budget_seconds: float | None = None,
 ) -> SlotOutcome:
     warnings: list[str] = []
     cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
-    for model in candidates:
+    ordered = _order_candidates_for_runner(runner, candidates, use_paid=use_paid)
+    chain_start = time.monotonic()
+    tried = 0
+    for model in ordered:
         check_cancelled(cancel_check)
         if model.is_deep_agent:
             continue
+        if stop_event is not None and stop_event.is_set():
+            break
+        if tried > 0 and slot_budget_seconds is not None and (time.monotonic() - chain_start) >= slot_budget_seconds:
+            warnings.append(f"{slot_name} Zeitbudget ({int(slot_budget_seconds)}s) ausgeschöpft.")
+            break
+        tried += 1
         gen_cfg = (
             build_probe_generation_config(model)
             if probe_mode
@@ -1002,6 +1057,14 @@ def _execute_text_slot_chain(
             )
         except Exception as exc:  # noqa: BLE001
             reraise_if_cancelled(exc, cancel_check)
+            _record_slot_failure(
+                model.id,
+                exc,
+                runner=runner,
+                use_paid=use_paid,
+                failed_models=failed_models,
+                failed_lock=failed_lock,
+            )
             kind = "Quota 429" if is_quota_error(exc) else "Fehler"
             warnings.append(f"{model.id}: {kind} ({str(exc)[:120]})")
     raise BrainProviderError(f"{slot_name} fehlgeschlagen: {'; '.join(warnings)}")
@@ -1021,14 +1084,28 @@ def _execute_structured_slot_chain(
     timeout_seconds: float,
     probe_mode: bool = False,
     thinking_override: str = "",
+    on_action: Callable[[str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
+    failed_models: set[str] | None = None,
+    failed_lock: threading.Lock | None = None,
+    stop_event: threading.Event | None = None,
+    slot_budget_seconds: float | None = None,
 ) -> SlotOutcome:
     warnings: list[str] = []
     cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
-    for model in candidates:
+    ordered = _order_candidates_for_runner(runner, candidates, use_paid=use_paid)
+    chain_start = time.monotonic()
+    tried = 0
+    for model in ordered:
         check_cancelled(cancel_check)
         if not model.supports_structured_output:
             continue
+        if stop_event is not None and stop_event.is_set():
+            break
+        if tried > 0 and slot_budget_seconds is not None and (time.monotonic() - chain_start) >= slot_budget_seconds:
+            warnings.append(f"{slot_name} Zeitbudget ({int(slot_budget_seconds)}s) ausgeschöpft.")
+            break
+        tried += 1
         gen_cfg = (
             build_probe_generation_config(model)
             if probe_mode
@@ -1037,6 +1114,10 @@ def _execute_structured_slot_chain(
             )
         )
         thinking = str((gen_cfg or {}).get("thinking_level") or "")
+        if on_action:
+            t_lbl = f" · thinking={thinking}" if thinking else ""
+            b_lbl = "Paid" if use_paid else "Free"
+            on_action(f"🧩 {slot_name} ({b_lbl}) via {model.name}{t_lbl}...")
         t_start = time.monotonic()
         try:
             parsed = runner.run_structured(
@@ -1064,6 +1145,14 @@ def _execute_structured_slot_chain(
             )
         except Exception as exc:  # noqa: BLE001
             reraise_if_cancelled(exc, cancel_check)
+            _record_slot_failure(
+                model.id,
+                exc,
+                runner=runner,
+                use_paid=use_paid,
+                failed_models=failed_models,
+                failed_lock=failed_lock,
+            )
             warnings.append(f"{model.id}: {str(exc)[:120]}")
     raise BrainProviderError(f"{slot_name} fehlgeschlagen: {'; '.join(warnings)}")
 
@@ -1105,7 +1194,13 @@ def execute_tiered_text(
         raise BrainProviderError(f"Alle Modelle für Tier '{tier.value}' fehlgeschlagen: Kein Modell mit API-Key.")
 
     check_cancelled(cancel_check)
-    timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
+    slot1_timeout_s = _resolve_timeout_seconds(tier, allow_paid=slot1_paid)
+    slot2_timeout_s = _resolve_timeout_seconds(tier, allow_paid=slot2_paid)
+    free_merge_timeout_s = _resolve_timeout_seconds(BrainTier.FREE, allow_paid=False)
+    paid_merge_timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
+    failed_models: set[str] = set()
+    failed_lock = threading.Lock()
+    slot_stop_event = threading.Event()
     s1_fn = lambda: _execute_text_slot_chain(  # noqa: E731
         repo,
         runner,
@@ -1115,11 +1210,15 @@ def execute_tiered_text(
         prompt=prompt,
         tier=tier,
         system_instruction=system_instruction,
-        timeout_seconds=timeout_s,
+        timeout_seconds=slot1_timeout_s,
         probe_mode=probe_mode,
         thinking_override=thinking_override,
         on_action=on_action,
         cancel_check=cancel_check,
+        failed_models=failed_models,
+        failed_lock=failed_lock,
+        stop_event=slot_stop_event,
+        slot_budget_seconds=_resolve_slot_budget_seconds(slot1_paid),
     )
     s2_fn = (
         lambda: _execute_text_slot_chain(  # noqa: E731
@@ -1131,15 +1230,25 @@ def execute_tiered_text(
             prompt=prompt,
             tier=tier,
             system_instruction=system_instruction,
-            timeout_seconds=timeout_s,
+            timeout_seconds=slot2_timeout_s,
             probe_mode=probe_mode,
             thinking_override=thinking_override,
             on_action=on_action,
             cancel_check=cancel_check,
+            failed_models=failed_models,
+            failed_lock=failed_lock,
+            stop_event=slot_stop_event,
+            slot_budget_seconds=_resolve_slot_budget_seconds(slot2_paid),
         )
     ) if slot2_cands else None
 
-    out1, out2, prior_warnings = run_parallel_slots(s1_fn, s2_fn, cancel_check=cancel_check)
+    out1, out2, prior_warnings = run_parallel_slots(
+        s1_fn,
+        s2_fn,
+        cancel_check=cancel_check,
+        secondary_wait_seconds=SECONDARY_SLOT_GRACE_SECONDS,
+        stop_event=slot_stop_event,
+    )
     merged = merge_text_outcomes(
         out1,
         out2,
@@ -1148,7 +1257,9 @@ def execute_tiered_text(
         tier=tier,
         merge_candidates=merge_cands,
         system_instruction=system_instruction,
-        timeout_seconds=timeout_s,
+        timeout_seconds=paid_merge_timeout_s,
+        free_timeout_seconds=free_merge_timeout_s,
+        failed_model_ids=frozenset(failed_models),
         prior_warnings=prior_warnings,
         probe_mode=probe_mode,
         on_action=on_action,
@@ -1187,6 +1298,7 @@ def execute_tiered_structured_with_details(
     paid_allowed: bool | None = None,
     probe_mode: bool = False,
     task_profile: TaskProfileSpec | None = None,
+    on_action: Callable[[str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> BrainStructuredResult[ModelT]:
     check_cancelled(cancel_check)
@@ -1211,7 +1323,13 @@ def execute_tiered_structured_with_details(
         raise BrainProviderError("Structured Output fehlgeschlagen: Kein geeignetes Modell mit API-Key.")
 
     check_cancelled(cancel_check)
-    timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
+    slot1_timeout_s = _resolve_timeout_seconds(tier, allow_paid=slot1_paid)
+    slot2_timeout_s = _resolve_timeout_seconds(tier, allow_paid=slot2_paid)
+    free_merge_timeout_s = _resolve_timeout_seconds(BrainTier.FREE, allow_paid=False)
+    paid_merge_timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
+    failed_models: set[str] = set()
+    failed_lock = threading.Lock()
+    slot_stop_event = threading.Event()
     s1_fn = lambda: _execute_structured_slot_chain(  # noqa: E731
         repo,
         runner,
@@ -1222,10 +1340,15 @@ def execute_tiered_structured_with_details(
         schema_cls=schema_cls,
         tier=tier,
         system_instruction=system_instruction,
-        timeout_seconds=timeout_s,
+        timeout_seconds=slot1_timeout_s,
         probe_mode=probe_mode,
         thinking_override=thinking_override,
+        on_action=on_action,
         cancel_check=cancel_check,
+        failed_models=failed_models,
+        failed_lock=failed_lock,
+        stop_event=slot_stop_event,
+        slot_budget_seconds=_resolve_slot_budget_seconds(slot1_paid),
     )
     s2_fn = (
         lambda: _execute_structured_slot_chain(  # noqa: E731
@@ -1238,14 +1361,25 @@ def execute_tiered_structured_with_details(
             schema_cls=schema_cls,
             tier=tier,
             system_instruction=system_instruction,
-            timeout_seconds=timeout_s,
+            timeout_seconds=slot2_timeout_s,
             probe_mode=probe_mode,
             thinking_override=thinking_override,
+            on_action=on_action,
             cancel_check=cancel_check,
+            failed_models=failed_models,
+            failed_lock=failed_lock,
+            stop_event=slot_stop_event,
+            slot_budget_seconds=_resolve_slot_budget_seconds(slot2_paid),
         )
     ) if slot2_cands else None
 
-    out1, out2, prior_warnings = run_parallel_slots(s1_fn, s2_fn, cancel_check=cancel_check)
+    out1, out2, prior_warnings = run_parallel_slots(
+        s1_fn,
+        s2_fn,
+        cancel_check=cancel_check,
+        secondary_wait_seconds=SECONDARY_SLOT_GRACE_SECONDS,
+        stop_event=slot_stop_event,
+    )
     merged = merge_structured_outcomes(
         out1,
         out2,
@@ -1255,9 +1389,12 @@ def execute_tiered_structured_with_details(
         tier=tier,
         merge_candidates=merge_cands,
         system_instruction=system_instruction,
-        timeout_seconds=timeout_s,
+        timeout_seconds=paid_merge_timeout_s,
+        free_timeout_seconds=free_merge_timeout_s,
+        failed_model_ids=frozenset(failed_models),
         prior_warnings=prior_warnings,
         probe_mode=probe_mode,
+        on_action=on_action,
         cancel_check=cancel_check,
     )
     snap = peek_usage_snapshot()
@@ -1291,6 +1428,7 @@ def execute_tiered_structured(
     allow_paid: bool = False,
     paid_allowed: bool | None = None,
     task_profile: TaskProfileSpec | None = None,
+    on_action: Callable[[str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> tuple[ModelT, str]:
     res = execute_tiered_structured_with_details(
@@ -1304,6 +1442,7 @@ def execute_tiered_structured(
         allow_paid=allow_paid,
         paid_allowed=paid_allowed,
         task_profile=task_profile,
+        on_action=on_action,
         cancel_check=cancel_check,
     )
     return res.parsed, res.model_used
@@ -1713,7 +1852,6 @@ def execute_tiered_ask(
         + (f"\n\nExtrahierte Seiteninhalte:\n{pages_block}" if pages_block else "")
     )
     sys_msg = system_instruction or _build_default_system_instruction(tier, allow_paid=eff_paid)
-    timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
     search_warnings = [f"{k}: {v}" for k, v in search_res.tool_errors.items()]
 
     def _tools_for_slot(slot_idx: int, use_paid_slot: bool) -> Callable[[AIModelSpec], list[dict[str, Any]] | None]:
@@ -1754,6 +1892,13 @@ def execute_tiered_ask(
         )
 
     check_cancelled(cancel_check)
+    slot1_timeout_s = _resolve_timeout_seconds(tier, allow_paid=slot1_paid)
+    slot2_timeout_s = _resolve_timeout_seconds(tier, allow_paid=slot2_paid)
+    free_merge_timeout_s = _resolve_timeout_seconds(BrainTier.FREE, allow_paid=False)
+    paid_merge_timeout_s = _resolve_timeout_seconds(tier, allow_paid=eff_paid)
+    failed_models: set[str] = set()
+    failed_lock = threading.Lock()
+    slot_stop_event = threading.Event()
     s1_fn = lambda: _execute_text_slot_chain(  # noqa: E731
         repo,
         runner,
@@ -1763,12 +1908,16 @@ def execute_tiered_ask(
         prompt=full_prompt,
         tier=tier,
         system_instruction=sys_msg,
-        timeout_seconds=timeout_s,
+        timeout_seconds=slot1_timeout_s,
         tools_fn=_tools_for_slot(1, slot1_paid),
         probe_mode=probe_mode,
         thinking_override=thinking_override,
         on_action=on_action,
         cancel_check=cancel_check,
+        failed_models=failed_models,
+        failed_lock=failed_lock,
+        stop_event=slot_stop_event,
+        slot_budget_seconds=_resolve_slot_budget_seconds(slot1_paid),
     )
     s2_fn = (
         lambda: _execute_text_slot_chain(  # noqa: E731
@@ -1780,16 +1929,26 @@ def execute_tiered_ask(
             prompt=full_prompt,
             tier=tier,
             system_instruction=sys_msg,
-            timeout_seconds=timeout_s,
+            timeout_seconds=slot2_timeout_s,
             tools_fn=_tools_for_slot(2, slot2_paid),
             probe_mode=probe_mode,
             thinking_override=thinking_override,
             on_action=on_action,
             cancel_check=cancel_check,
+            failed_models=failed_models,
+            failed_lock=failed_lock,
+            stop_event=slot_stop_event,
+            slot_budget_seconds=_resolve_slot_budget_seconds(slot2_paid),
         )
     ) if slot2_cands else None
 
-    out1, out2, slot_warnings = run_parallel_slots(s1_fn, s2_fn, cancel_check=cancel_check)
+    out1, out2, slot_warnings = run_parallel_slots(
+        s1_fn,
+        s2_fn,
+        cancel_check=cancel_check,
+        secondary_wait_seconds=SECONDARY_SLOT_GRACE_SECONDS,
+        stop_event=slot_stop_event,
+    )
     check_cancelled(cancel_check)
     all_warnings = [*search_warnings, *slot_warnings]
     if out1 is None and out2 is None:
@@ -1816,7 +1975,9 @@ def execute_tiered_ask(
         tier=tier,
         merge_candidates=merge_cands,
         system_instruction=sys_msg,
-        timeout_seconds=timeout_s,
+        timeout_seconds=paid_merge_timeout_s,
+        free_timeout_seconds=free_merge_timeout_s,
+        failed_model_ids=frozenset(failed_models),
         preserve_citations=True,
         prior_warnings=all_warnings,
         probe_mode=probe_mode,

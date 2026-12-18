@@ -10,7 +10,7 @@ import re
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -34,6 +34,7 @@ _CANCEL_LOCK = threading.Lock()
 _CANCEL_EXCEPTIONS: weakref.WeakSet[BaseException] = weakref.WeakSet()
 _DEEP_AGENT_POLL_STEP_SECONDS = 0.5
 _DEEP_AGENT_POLL_STEPS = 6
+MODEL_TIMEOUT_COOLDOWN_SECONDS: float = 300.0
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
@@ -585,6 +586,46 @@ class UnifiedLLMRunner:
         self._genai_clients: dict[tuple[str, int], genai.Client] = {}
         self._rate_limiter = rate_limiter or get_global_rate_limiter(paid=False)
         self._paid_rate_limiter = paid_rate_limiter or rate_limiter or get_global_rate_limiter(paid=True)
+        self._cooldown_lock = threading.Lock()
+        self._model_cooldowns: dict[tuple[str, bool], float] = {}
+
+    def mark_model_timeout(
+        self,
+        model_id: str,
+        *,
+        paid: bool = False,
+        cooldown_seconds: float = MODEL_TIMEOUT_COOLDOWN_SECONDS,
+    ) -> None:
+        """Marks a model/lane pair as temporarily slow after a timeout so fallbacks run first."""
+        clean_id = (model_id or "").strip()
+        if not clean_id or cooldown_seconds <= 0:
+            return
+        until = time.monotonic() + float(cooldown_seconds)
+        with self._cooldown_lock:
+            self._model_cooldowns[(clean_id, bool(paid))] = until
+
+    def is_model_in_cooldown(self, model_id: str, *, paid: bool = False) -> bool:
+        """Returns whether a model/lane pair is currently in a post-timeout cooldown."""
+        key = ((model_id or "").strip(), bool(paid))
+        now = time.monotonic()
+        with self._cooldown_lock:
+            expired = [k for k, exp in self._model_cooldowns.items() if exp <= now]
+            for k in expired:
+                self._model_cooldowns.pop(k, None)
+            return key in self._model_cooldowns
+
+    def order_candidates_with_cooldown(
+        self,
+        candidates: Sequence[AIModelSpec],
+        *,
+        paid: bool = False,
+    ) -> list[AIModelSpec]:
+        """Moves cooled-down models to the tail while keeping healthy fallback order intact."""
+        if len(candidates) <= 1:
+            return list(candidates)
+        healthy = [m for m in candidates if not self.is_model_in_cooldown(m.id, paid=paid)]
+        cooled = [m for m in candidates if self.is_model_in_cooldown(m.id, paid=paid)]
+        return healthy + cooled
 
     def _limiter_for(self, *, paid: bool) -> LlmRateLimiter:
         return self._paid_rate_limiter if paid else self._rate_limiter
@@ -646,9 +687,10 @@ class UnifiedLLMRunner:
             except Exception as exc:
                 reraise_if_cancelled(exc, cancel_check)
                 last_exc = exc
-                if paid and is_timeout_error(exc):
+                if is_timeout_error(exc):
                     logger.warning(
-                        "Paid LLM call timed out; skipping retry to avoid duplicate billing: %s",
+                        "%s LLM call timed out; skipping retry for fast failover: %s",
+                        "Paid" if paid else "Free",
                         str(exc)[:160],
                     )
                     raise

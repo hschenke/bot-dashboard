@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
@@ -18,6 +20,7 @@ from ai_brain.llm_runner import (
     UsageSnapshot,
     check_cancelled,
     is_cancel_exception,
+    is_timeout_error,
     merge_usage_snapshot,
     pop_usage_snapshot,
     reraise_if_cancelled,
@@ -28,6 +31,10 @@ from ai_brain.thinking import build_inference_generation_config, build_probe_gen
 
 logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
+
+DEFAULT_SECONDARY_SLOT_WAIT_SECONDS: float = 45.0
+DEFAULT_FREE_MERGE_TIMEOUT_SECONDS: float = 45.0
+_SLOT_WAIT_POLL_SECONDS: float = 0.25
 
 _REFUSAL_MARKERS: tuple[str, ...] = (
     "ich kann diese anfrage nicht",
@@ -160,13 +167,27 @@ def _run_worker(
         return None, str(exc), snap, None
 
 
+def _abort_pool(
+    pool: ThreadPoolExecutor,
+    futures: Sequence[Future[Any]],
+    stop_event: threading.Event | None = None,
+) -> None:
+    if stop_event is not None:
+        stop_event.set()
+    for fut in futures:
+        fut.cancel()
+    pool.shutdown(wait=False, cancel_futures=True)
+
+
 def run_parallel_slots(
     slot1_fn: Callable[[], SlotOutcome],
     slot2_fn: Callable[[], SlotOutcome] | None,
     *,
     cancel_check: Callable[[], None] | None = None,
+    secondary_wait_seconds: float | None = DEFAULT_SECONDARY_SLOT_WAIT_SECONDS,
+    stop_event: threading.Event | None = None,
 ) -> tuple[SlotOutcome | None, SlotOutcome | None, list[str]]:
-    """Führt Slot 1 und optional Slot 2 parallel aus und führt Token-/Kosten-Snapshots verlustfrei zusammen."""
+    """Führt Slot 1 und optional Slot 2 parallel aus (inkl. Straggler-Cap nach Abschluss des ersten Slots)."""
     check_cancelled(cancel_check)
     warnings: list[str] = []
     if slot2_fn is None:
@@ -181,6 +202,7 @@ def run_parallel_slots(
 
     pool = ThreadPoolExecutor(max_workers=2)
     cancelled = False
+    abandoned_straggler = False
     try:
         fut1 = pool.submit(_run_worker, slot1_fn, cancel_check)
         fut2 = pool.submit(_run_worker, slot2_fn, cancel_check)
@@ -188,30 +210,59 @@ def run_parallel_slots(
             Future[tuple[SlotOutcome | None, str | None, UsageSnapshot, BaseException | None]],
             int,
         ] = {fut1: 1, fut2: 2}
+        pending: set[Future[tuple[SlotOutcome | None, str | None, UsageSnapshot, BaseException | None]]] = set(
+            fut_to_slot
+        )
         results: dict[int, tuple[SlotOutcome | None, str | None]] = {}
+        grace_deadline: float | None = None
 
-        for fut in as_completed(fut_to_slot):
-            slot_idx = fut_to_slot[fut]
-            res, err, snap, cancel_exc = fut.result()
-            merge_usage_snapshot(snap)
-            if cancel_exc is not None:
-                cancelled = True
-                for other_fut in fut_to_slot:
-                    if other_fut is not fut:
-                        other_fut.cancel()
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise cancel_exc
-            results[slot_idx] = (res, err)
+        while pending:
+            poll_timeout = _SLOT_WAIT_POLL_SECONDS
+            if grace_deadline is not None:
+                poll_timeout = max(0.01, min(poll_timeout, grace_deadline - time.monotonic()))
+            done, pending = wait(pending, timeout=poll_timeout, return_when=FIRST_COMPLETED)
             try:
                 check_cancelled(cancel_check)
             except BaseException:
                 cancelled = True
-                for other_fut in fut_to_slot:
-                    other_fut.cancel()
-                pool.shutdown(wait=False, cancel_futures=True)
+                _abort_pool(pool, tuple(fut_to_slot), stop_event)
                 raise
+
+            for fut in done:
+                slot_idx = fut_to_slot[fut]
+                res, err, snap, cancel_exc = fut.result()
+                merge_usage_snapshot(snap)
+                if cancel_exc is not None:
+                    cancelled = True
+                    _abort_pool(pool, tuple(pending), stop_event)
+                    raise cancel_exc
+                results[slot_idx] = (res, err)
+                if (
+                    res is not None
+                    and pending
+                    and grace_deadline is None
+                    and secondary_wait_seconds is not None
+                    and secondary_wait_seconds > 0
+                ):
+                    grace_deadline = time.monotonic() + float(secondary_wait_seconds)
+                try:
+                    check_cancelled(cancel_check)
+                except BaseException:
+                    cancelled = True
+                    _abort_pool(pool, tuple(pending), stop_event)
+                    raise
+
+            if pending and grace_deadline is not None and time.monotonic() >= grace_deadline:
+                abandoned_straggler = True
+                _abort_pool(pool, tuple(pending), stop_event)
+                for p_fut in sorted(pending, key=lambda f: fut_to_slot[f]):
+                    p_idx = fut_to_slot[p_fut]
+                    warnings.append(
+                        f"Slot {p_idx}: Zeitlimit nach Abschluss des anderen Slots überschritten – fahre mit vorhandenem Ergebnis fort."
+                    )
+                break
     finally:
-        if not cancelled:
+        if not cancelled and not abandoned_straggler:
             pool.shutdown(wait=True)
 
     res1, err1 = results.get(1, (None, None))
@@ -261,6 +312,38 @@ def _unique_ids(*items: str) -> list[str]:
     return out
 
 
+def _order_merge_candidates(
+    merge_candidates: Sequence[tuple[AIModelSpec, bool]],
+    runner: Any,
+    failed_model_ids: frozenset[str],
+) -> list[tuple[AIModelSpec, bool]]:
+    """Filtert in Slots fehlgeschlagene Modelle und schiebt abgekühlte Modelle ans Ende."""
+    cands = list(merge_candidates)
+    if failed_model_ids:
+        non_failed = [(m, paid) for m, paid in cands if m.id not in failed_model_ids]
+        if non_failed:
+            cands = non_failed
+    cooldown_fn = getattr(runner, "is_model_in_cooldown", None)
+    if not callable(cooldown_fn):
+        return cands
+    healthy: list[tuple[AIModelSpec, bool]] = []
+    cooled: list[tuple[AIModelSpec, bool]] = []
+    for item in cands:
+        if cooldown_fn(item[0].id, paid=item[1]) is True:
+            cooled.append(item)
+        else:
+            healthy.append(item)
+    return healthy + cooled
+
+
+def _record_timeout_cooldown(runner: Any, model_id: str, *, paid: bool, exc: Exception) -> None:
+    if not is_timeout_error(exc):
+        return
+    mark_fn = getattr(runner, "mark_model_timeout", None)
+    if callable(mark_fn):
+        mark_fn(model_id, paid=paid)
+
+
 def merge_text_outcomes(
     slot1: SlotOutcome | None,
     slot2: SlotOutcome | None,
@@ -271,6 +354,8 @@ def merge_text_outcomes(
     merge_candidates: Sequence[tuple[AIModelSpec, bool]],
     system_instruction: str = "",
     timeout_seconds: float = 40.0,
+    free_timeout_seconds: float | None = None,
+    failed_model_ids: frozenset[str] = frozenset(),
     preserve_citations: bool = False,
     prior_warnings: Sequence[str] = (),
     probe_mode: bool = False,
@@ -348,8 +433,18 @@ def merge_text_outcomes(
         "Du bist ein präziser Redakteur. Synthetisiere aus zwei Entwürfen die beste, faktisch sauberste Antwort."
     )
     cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
-    for model, use_paid in merge_candidates:
+    ordered_merge = _order_merge_candidates(merge_candidates, runner, failed_model_ids)
+    for model, use_paid in ordered_merge:
         check_cancelled(cancel_check)
+        cand_timeout = (
+            timeout_seconds
+            if use_paid
+            else (
+                free_timeout_seconds
+                if free_timeout_seconds is not None
+                else min(timeout_seconds, DEFAULT_FREE_MERGE_TIMEOUT_SECONDS)
+            )
+        )
         gen_cfg = (
             build_probe_generation_config(model)
             if probe_mode
@@ -363,7 +458,7 @@ def merge_text_outcomes(
                 model,
                 merge_prompt,
                 system_instruction=merge_sys,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=cand_timeout,
                 allow_paid=use_paid,
                 strict_paid_key=use_paid,
                 generation_config=gen_cfg,
@@ -382,6 +477,7 @@ def merge_text_outcomes(
             )
         except Exception as exc:  # noqa: BLE001
             reraise_if_cancelled(exc, cancel_check)
+            _record_timeout_cooldown(runner, model.id, paid=use_paid, exc=exc)
             warnings.append(f"Merge ({model.id}): {str(exc)[:110]}")
 
     return MergedTextResult(
@@ -407,8 +503,11 @@ def merge_structured_outcomes(
     merge_candidates: Sequence[tuple[AIModelSpec, bool]],
     system_instruction: str = "",
     timeout_seconds: float = 40.0,
+    free_timeout_seconds: float | None = None,
+    failed_model_ids: frozenset[str] = frozenset(),
     prior_warnings: Sequence[str] = (),
     probe_mode: bool = False,
+    on_action: Callable[[str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> MergedStructuredResult[ModelT]:
     """Führt zwei strukturierte Pydantic-Ergebnisse über das Schema zusammen (mit verlustfreiem Fallback)."""
@@ -452,10 +551,20 @@ def merge_structured_outcomes(
     )
     merge_sys = system_instruction or "Vereine beide JSON-Analysen exakt gemäß Schema."
     cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
-    for model, use_paid in merge_candidates:
+    ordered_merge = _order_merge_candidates(merge_candidates, runner, failed_model_ids)
+    for model, use_paid in ordered_merge:
         check_cancelled(cancel_check)
         if not model.supports_structured_output:
             continue
+        cand_timeout = (
+            timeout_seconds
+            if use_paid
+            else (
+                free_timeout_seconds
+                if free_timeout_seconds is not None
+                else min(timeout_seconds, DEFAULT_FREE_MERGE_TIMEOUT_SECONDS)
+            )
+        )
         gen_cfg = (
             build_probe_generation_config(model)
             if probe_mode
@@ -464,13 +573,15 @@ def merge_structured_outcomes(
             )
         )
         thinking = str((gen_cfg or {}).get("thinking_level") or "")
+        if on_action:
+            on_action(f"🔀 Merge via {model.name}...")
         try:
             merged_obj = runner.run_structured(
                 model,
                 merge_prompt,
                 schema_cls,
                 system_instruction=merge_sys,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=cand_timeout,
                 allow_paid=use_paid,
                 strict_paid_key=use_paid,
                 generation_config=gen_cfg,
@@ -488,6 +599,7 @@ def merge_structured_outcomes(
             )
         except Exception as exc:  # noqa: BLE001
             reraise_if_cancelled(exc, cancel_check)
+            _record_timeout_cooldown(runner, model.id, paid=use_paid, exc=exc)
             warnings.append(f"Merge ({model.id}): {str(exc)[:110]}")
 
     return MergedStructuredResult(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
@@ -137,7 +138,8 @@ def safe_http_request(
         else validate_safe_external_url
     )
     current_url = validate_fn(url)
-    timeout_tuple = (min(3.0, timeout_seconds), max(1.0, timeout_seconds))
+    total_timeout = max(1.0, float(timeout_seconds))
+    deadline = time.monotonic() + total_timeout
     req_method = method.upper()
     req_headers = dict(headers or API_HEADERS)
 
@@ -148,6 +150,10 @@ def safe_http_request(
                 session.cookies.set(str(k), str(v), domain=init_host, path="/")
 
         for _ in range(MAX_REDIRECT_HOPS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"HTTP request exceeded timeout of {total_timeout:.1f}s.")
+            timeout_tuple = (min(3.0, remaining), max(1.0, remaining))
             with session.request(
                 method=req_method,
                 url=current_url,
@@ -170,7 +176,11 @@ def safe_http_request(
                     data = None
                     json_body = None
                     continue
-                body = read_bounded_response(resp, max_bytes=max_bytes)
+                body = read_bounded_response(
+                    resp,
+                    max_bytes=max_bytes,
+                    deadline_monotonic=deadline,
+                )
                 ctype = str(resp.headers.get("Content-Type") or "").lower()
                 if collected_cookies is not None:
                     for cookie in session.cookies:
