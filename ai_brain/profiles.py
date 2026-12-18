@@ -32,7 +32,7 @@ SOURCE_SCOPE_RULES: dict[SourceScope, dict[str, Any]] = {
     },
     SourceScope.LOCAL: {
         "allowed_categories": (ToolCategory.WEB_SEARCH, ToolCategory.AI_GROUNDING),
-        "preferred_tools": ("gemini_google_maps", "gemini_google_search", "serper_search", "yahoo_search"),
+        "preferred_tools": ("gemini_google_maps", "gemini_google_search", "serper_search", "tavily_search", "yahoo_search"),
         "extra_allowed_tools": (),
         "maps_mode": "always",
     },
@@ -83,6 +83,10 @@ class SearchPolicySpec(BaseModel):
     early_stop_min_hits: int = Field(default=0, ge=0, le=20)
     scrape_mode: ScrapeMode = ScrapeMode.OFF
     max_pages_to_scrape: int = Field(default=0, ge=0, le=8)
+    paid_max_search_tools: int | None = Field(default=None, ge=0, le=12)
+    paid_early_stop_min_hits: int | None = Field(default=None, ge=0, le=20)
+    paid_scrape_mode: ScrapeMode | None = None
+    paid_max_pages_to_scrape: int | None = Field(default=None, ge=0, le=8)
     default_source_scope: SourceScope | None = None
 
     @field_validator("maps_mode", mode="before")
@@ -90,6 +94,21 @@ class SearchPolicySpec(BaseModel):
     def _validate_maps_mode(cls, val: object) -> str:
         clean = str(val or "off").strip().lower()
         return clean if clean in ALLOWED_MAPS_MODES else "off"
+
+    def resolve_for_tier(self, *, allow_paid: bool) -> SearchPolicySpec:
+        """Applies Paid-tier search and scrape overrides when executing in Paid mode."""
+        if not allow_paid:
+            return self
+        updates: dict[str, Any] = {}
+        if self.paid_max_search_tools is not None:
+            updates["max_search_tools"] = self.paid_max_search_tools
+        if self.paid_early_stop_min_hits is not None:
+            updates["early_stop_min_hits"] = self.paid_early_stop_min_hits
+        if self.paid_scrape_mode is not None:
+            updates["scrape_mode"] = self.paid_scrape_mode
+        if self.paid_max_pages_to_scrape is not None:
+            updates["max_pages_to_scrape"] = self.paid_max_pages_to_scrape
+        return self.model_copy(update=updates) if updates else self
 
 
 class TaskProfileSpec(BaseModel):

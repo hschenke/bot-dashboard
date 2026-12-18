@@ -173,31 +173,53 @@ def select_models_for_task(
     return ordered
 
 
+_AI_GROUNDING_TOOL_IDS: frozenset[str] = frozenset({"gemini_google_search", "gemini_google_maps"})
+_UNHEALTHY_TOOL_STATUSES: frozenset[ProbeStatus] = frozenset(
+    {ProbeStatus.QUOTA_LIMITED, ProbeStatus.BLOCKED, ProbeStatus.ERROR}
+)
+
+
+def _is_tool_healthy_for_tier(tool: ToolSpec, *, allow_paid: bool) -> bool:
+    if allow_paid and tool.id in _AI_GROUNDING_TOOL_IDS:
+        return True
+    return tool.last_status not in _UNHEALTHY_TOOL_STATUSES
+
+
 def _order_tool_pool(
     pool: dict[str, ToolSpec],
     seq_ids: list[str],
     policy: SearchPolicySpec,
+    *,
+    allow_paid: bool = False,
 ) -> list[ToolSpec]:
-    ordered: list[ToolSpec] = []
+    healthy_out: list[ToolSpec] = []
+    unhealthy_out: list[ToolSpec] = []
     seen: set[str] = set()
+
+    def _append(tool: ToolSpec) -> None:
+        seen.add(tool.id)
+        if _is_tool_healthy_for_tier(tool, allow_paid=allow_paid):
+            healthy_out.append(tool)
+        else:
+            unhealthy_out.append(tool)
+
     for tid in policy.preferred_tools:
         if tid in pool and tid not in seen:
-            ordered.append(pool[tid])
-            seen.add(tid)
+            _append(pool[tid])
     seq_cands = [pool[tid] for tid in seq_ids if tid in pool and tid not in seen]
     if policy.selection_mode == ToolSelectionMode.PRIORITY:
         seq_cands.sort(key=lambda t: (_health_rank(t.last_status), t.quality_score), reverse=True)
     for t in seq_cands:
-        ordered.append(t)
-        seen.add(t.id)
+        _append(t)
     if policy.allow_trailing_tools:
         rest = sorted(
             (t for t in pool.values() if t.id not in seen),
             key=lambda t: (_health_rank(t.last_status), t.quality_score),
             reverse=True,
         )
-        ordered.extend(rest)
-    return ordered
+        for t in rest:
+            _append(t)
+    return [*healthy_out, *unhealthy_out]
 
 
 def select_tools_for_search_policy(
@@ -228,15 +250,19 @@ def select_tools_for_search_policy(
         t.id: t for t in filtered if t.is_free and evaluate_tool_quota(t, usage_state).is_free_available
     }
     if not allow_paid or policy.paid_search == PaidSearchMode.OFF:
-        return _order_tool_pool(free_pool, seq.search_tool_sequence, policy)
+        return _order_tool_pool(free_pool, seq.search_tool_sequence, policy, allow_paid=False)
     all_pool = {t.id: t for t in filtered}
     if policy.paid_search == PaidSearchMode.FREE_FIRST:
-        free_ordered = _order_tool_pool(free_pool, seq.search_tool_sequence, policy)
+        free_ordered = _order_tool_pool(free_pool, seq.search_tool_sequence, policy, allow_paid=True)
         seen = {t.id for t in free_ordered}
         paid_only_pool = {tid: t for tid, t in all_pool.items() if tid not in seen}
-        paid_ordered = _order_tool_pool(paid_only_pool, seq.paid_search_tool_sequence or seq.search_tool_sequence, policy)
+        paid_ordered = _order_tool_pool(
+            paid_only_pool, seq.paid_search_tool_sequence or seq.search_tool_sequence, policy, allow_paid=True
+        )
         return [*free_ordered, *paid_ordered]
-    return _order_tool_pool(all_pool, seq.paid_search_tool_sequence or seq.search_tool_sequence, policy)
+    return _order_tool_pool(
+        all_pool, seq.paid_search_tool_sequence or seq.search_tool_sequence, policy, allow_paid=True
+    )
 
 
 def _select_extractors(
@@ -284,6 +310,10 @@ def _resolve_merge_candidates(
         allow_paid=True, secrets=secrets, usage_state=usage_state, require_structured=require_structured,
     )
     out: list[tuple[AIModelSpec, bool]] = []
+    if task.model_preference == ModelPreference.QUALITY and paid_merge:
+        out.extend((m, True) for m in paid_merge)
+        out.extend((m, False) for m in free_merge)
+        return out
     if free_merge:
         out.append((free_merge[0], False))
     out.extend((m, True) for m in paid_merge)
@@ -307,7 +337,7 @@ def resolve_task_plan(
     """Resolves a complete execution plan (slots, merge, tools, thinking, cost) for a task."""
     eff_paid = bool(tier == BrainTier.PAID and paid_allowed)
     seq = sequences.get(tier) or TierSequenceConfig(tier=tier)
-    eff_search = apply_source_scope(task.search, source_scope)
+    eff_search = apply_source_scope(task.search.resolve_for_tier(allow_paid=eff_paid), source_scope)
     mode = task.paid_execution_mode if eff_paid else task.free_execution_mode
     thinking = resolve_task_thinking_level(task, BrainTier.PAID if eff_paid else BrainTier.FREE)
 

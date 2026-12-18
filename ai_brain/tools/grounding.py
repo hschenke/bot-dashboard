@@ -12,8 +12,8 @@ from ai_brain.models import AIModelSpec, BrainCitation, BrainSecrets, ToolSpec
 
 AI_SEARCH_EXECUTORS = frozenset({"gemini_google_search", "gemini_google_maps"})
 
-_MAX_EXCERPT_CHARS = 440
-_MAX_MERGED_SNIPPET_CHARS = 600
+_MAX_EXCERPT_CHARS = 600
+_MAX_MERGED_SNIPPET_CHARS = 850
 _GENERIC_TITLES = frozenset({"", "google maps place", "google maps"})
 _STOPWORDS = frozenset(
     {
@@ -216,12 +216,17 @@ def execute_ai_grounding_search(
             tool_spec["latitude"] = float(latitude)
             tool_spec["longitude"] = float(longitude)
         prompt = (
-            f"Finde passende Orte auf Google Maps zu: {query}. "
-            "Nenne pro Ort kurz Name, Bewertung (Sterne), Adresse, Öffnungszeiten und Preisniveau."
+            f"Finde bis zu {max_res} passende Orte auf Google Maps zu: {query}. "
+            "Nenne pro Ort Name, Bewertung (Sterne + Anzahl), Durchschnittspreis bzw. Preisniveau, "
+            "genaue Straßenadresse mit PLZ, Öffnungszeiten und Website/URL."
         )
     else:
         tool_spec = {"type": "google_search"}
-        prompt = f"Suche aktuell im Web nach: {query}"
+        prompt = (
+            f"Suche aktuell im Web nach: {query}. "
+            f"Finde bis zu {max_res} konkrete, verifizierte Treffer inkl. Namen, Bewertungen, "
+            "Preisen, genauen Adressen bzw. Kennzahlen und direkten Links."
+        )
 
     from ai_brain.thinking import get_supported_thinking_levels
 
@@ -229,13 +234,17 @@ def execute_ai_grounding_search(
     g_gc: dict[str, Any] | None = (
         {"thinking_level": "minimal" if "minimal" in g_levels else "low"} if g_levels else None
     )
+    base_timeout = float(tool.timeout_seconds or (20.0 if allow_paid else 15.0))
+    timeout_s = max(20.0, min(35.0, base_timeout)) if allow_paid else max(15.0, min(25.0, base_timeout))
+    strict_paid = bool(allow_paid and secrets.has_paid_only_key(model))
     cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
     text, citations = active_runner.run_text(
         model,
         prompt,
-        timeout_seconds=max(15.0, min(25.0, float(tool.timeout_seconds or 15.0))),
+        timeout_seconds=timeout_s,
         tools=[tool_spec],
         allow_paid=allow_paid,
+        strict_paid_key=strict_paid,
         generation_config=g_gc,
         **cancel_kw,
     )

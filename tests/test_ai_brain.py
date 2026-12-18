@@ -5814,16 +5814,29 @@ def test_paid_ask_with_use_maps_attaches_search_and_maps_grounding_and_tracks_us
     assert free_calls and all(not c.get("tools") for c in free_calls)
     grounding_calls = [c for c in paid_calls if c.get("tools")]
     assert len(grounding_calls) == 1
-    assert grounding_calls[0]["tools"] == [
-        {"type": "google_search"},
-        {"type": "google_maps", "latitude": 52.505, "longitude": 13.612},
-    ]
+    assert grounding_calls[0]["tools"] == [{"type": "google_search"}]
     assert "gemini_google_search" in res.tools_executed
-    assert "gemini_google_maps" in res.tools_executed
-    assert any(c.source_tool == "gemini_google_maps" for c in res.citations)
-    assert any(c.source_tool == "gemini_google_search" for c in res.citations)
+
+    # Ist google_search deaktiviert, nutzt Paid-Synthese gezielt google_maps mit Koordinaten
+    gs_tool = brain.get_tool("gemini_google_search")
+    assert gs_tool is not None
+    brain.add_or_update_tool(gs_tool.model_copy(update={"enabled": False}))
+    calls.clear()
+    res_maps_only = brain.ask(
+        "Top 10 vietnamesische Restaurants im Bereich Berlin-Mahlsdorf",
+        tier=BrainTier.PAID,
+        use_maps=True,
+        latitude=52.505,
+        longitude=13.612,
+    )
+    maps_calls = [c for c in calls if c["api_key"] == "AIzaSyPaidMapsKey" and c.get("tools")]
+    assert len(maps_calls) == 1
+    assert maps_calls[0]["tools"] == [{"type": "google_maps", "latitude": 52.505, "longitude": 13.612}]
+    assert "gemini_google_maps" in res_maps_only.tools_executed
+    assert any(c.source_tool == "gemini_google_maps" for c in res_maps_only.citations)
+    assert any(c.source_tool == "gemini_google_search" for c in res_maps_only.citations)
     quotas = brain.load_usage_quotas()
-    assert quotas["tools"]["gemini_google_search"]["used"] == 1
+    assert quotas["tools"]["gemini_google_search"]["used"] >= 1
     assert quotas["tools"]["gemini_google_maps"]["used"] == 1
     tool_rows = [
         r
@@ -5831,6 +5844,7 @@ def test_paid_ask_with_use_maps_attaches_search_and_maps_grounding_and_tracks_us
         if r.model_id in {"gemini_google_search", "gemini_google_maps"}
     ]
     assert tool_rows == []
+    brain.add_or_update_tool(gs_tool.model_copy(update={"enabled": True}))
 
     # use_maps=False unterdrückt google_maps selbst bei Restaurant-/Berlin-Query
     calls.clear()
@@ -5843,7 +5857,8 @@ def test_paid_ask_with_use_maps_attaches_search_and_maps_grounding_and_tracks_us
     assert len(paid_no_maps) == 1
     assert paid_no_maps[0]["tools"] == [{"type": "google_search"}]
 
-    # Älteres Gemini (< 3.5) kombiniert Search+Maps nicht, sondern nutzt gezielt google_maps
+    # Wenn google_search deaktiviert ist, wählt _resolve_synthesis_grounding_tools google_maps
+    brain.add_or_update_tool(gs_tool.model_copy(update={"enabled": False}))
     m31 = brain.repository.get_model("gemini-3.1-flash-lite")
     assert m31 is not None
     assert _resolve_synthesis_grounding_tools(
@@ -5919,7 +5934,7 @@ def test_paid_ask_with_exhausted_free_quota_allows_at_most_one_paid_grounding_an
     grounding_calls = [c for c in calls if c.get("tools")]
     assert len(grounding_calls) == 1
     assert grounding_calls[0]["api_key"] == "AIzaSyPaidExhaustKey"
-    assert grounding_calls[0]["tools"] == [{"type": "google_search"}, {"type": "google_maps"}]
+    assert grounding_calls[0]["tools"] == [{"type": "google_search"}]
     tool_rows = {
         r.model_id: r.estimated_cost_usd
         for r in brain.repository.list_usage_daily(budget_kind="paid", limit=50)
@@ -6033,11 +6048,72 @@ def test_paid_ask_free_first_skips_redundant_grounding_when_presearch_already_ha
         )
     )
 
+    from ai_brain.quotas import record_quota_usage
+
     res = brain.ask("Restaurants in Berlin-Mahlsdorf", tier=BrainTier.PAID, use_maps=True)
     assert res.text
     assert calls
+    # Innerhalb des 5.000/Mo-Freikontingents bleibt google_search-Grounding auf dem Paid-Frontier-Modell aktiv
+    grounding_calls = [c for c in calls if c.get("tools")]
+    assert len(grounding_calls) == 1
+    assert grounding_calls[0]["tools"] == [{"type": "google_search"}]
+    assert "[Live-Grounding aktiv:" in str(grounding_calls[0].get("input") or "")
+
+    # Bei erschöpftem 5.000/Mo-Kontingent + >=3 Vorab-Treffern inkl. google_search wird kostenpflichtiges Grounding gespart
+    from ai_brain import PaidSearchMode, build_task_preset
+
+    record_quota_usage(brain.repository, tool_counts={"gemini_google_search": 5000, "gemini_google_maps": 5000})
+    calls.clear()
+    task_ff = build_task_preset(
+        "grounded_ask",
+        task_id="inv_ff",
+        search={"paid_search": PaidSearchMode.FREE_FIRST, "max_search_tools": 3},
+    )
+    res_exhausted = brain.ask("Restaurants in Berlin-Mahlsdorf 2", tier=BrainTier.PAID, use_maps=True, task=task_ff)
+    assert res_exhausted.text
     assert not any(c.get("tools") for c in calls)
     brain.close()
+
+
+def test_synthesis_grounding_staged_fallback_logs_warning_and_falls_back_to_google_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ai_brain.execution import _run_text_with_grounding_fallback
+    from ai_brain.models import BrainCitation
+
+    seen_tools: list[list[dict[str, Any]] | None] = []
+    seen_inputs: list[str] = []
+
+    class _FakeRunner:
+        def run_text(self, model: AIModelSpec, prompt: str, **kw: Any) -> tuple[str, list[BrainCitation]]:
+            tools = kw.get("tools")
+            seen_tools.append(tools)
+            seen_inputs.append(prompt)
+            if tools and any(t.get("type") == "google_maps" for t in tools):
+                raise RuntimeError("400 google_maps and google_search cannot be combined")
+            return "Ergebnis mit google_search", [
+                BrainCitation(url="https://example.org/r", title="R", snippet="S", source_tool="gemini_google_search")
+            ]
+
+    warnings: list[str] = []
+    model = AIModelSpec(id="gemini-4-hydrogen", name="Gemini 4 Hydrogen", model_id="gemini-4-hydrogen")
+    txt, cites, used_tools = _run_text_with_grounding_fallback(
+        _FakeRunner(),  # type: ignore[arg-type]
+        model,
+        "Basis-Prompt",
+        system_instruction="Sys",
+        timeout_seconds=30.0,
+        synth_tools=[{"type": "google_search"}, {"type": "google_maps"}],
+        use_paid=True,
+        gen_cfg={"thinking_level": "high"},
+        warnings=warnings,
+    )
+    assert txt == "Ergebnis mit google_search"
+    assert len(cites) == 1
+    assert used_tools == [{"type": "google_search"}]
+    assert seen_tools == [[{"type": "google_search"}, {"type": "google_maps"}], [{"type": "google_search"}]]
+    assert "[Live-Grounding aktiv:" in seen_inputs[1]
+    assert warnings and "Kombi-Grounding-Fallback auf google_search" in warnings[0]
 
 
 def test_paid_ask_non_gemini_paid_slot_uses_single_presearch_grounding_fallback(

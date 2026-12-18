@@ -174,6 +174,8 @@ def test_resolve_task_plan_modality_fast_cheap_single_vs_dual() -> None:
     assert len(s_paid.slot1_models) >= 1 and s_paid.slot1_paid is False
     assert len(s_paid.slot2_models) >= 1 and s_paid.slot2_paid is True
     assert len(s_paid.merge_models) >= 1
+    # QUALITY tasks prefer Paid Frontier merge models before Free models
+    assert s_paid.merge_models[0][1] is True
 
 
 def test_task_scoped_search_no_trailing_early_stop_rerank_and_paid_search(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -365,3 +367,104 @@ def test_version_status_no_downgrade_and_backwards_compat(tmp_path: Path) -> Non
     # Unknown task name degrades gracefully to default execution (no crash)
     assert admin._resolve_task_profile("nonexistent_task") is None
     admin.close()
+
+
+def test_paid_grounding_routing_free_quota_demotion_paid_overrides_and_scrape_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ai_brain import ProbeStatus, ScrapeMode
+    from ai_brain.execution import _pick_scrapeable_urls
+
+    repo = create_brain_repository(sqlite_path=":memory:")
+    # Simulate prior Free 429 on gemini_google_maps and gemini_google_search
+    for gid in ("gemini_google_maps", "gemini_google_search"):
+        t = repo.get_tool(gid)
+        assert t is not None
+        repo.upsert_tool(t.model_copy(update={"last_status": ProbeStatus.QUOTA_LIMITED, "quality_score": 12.0}))
+
+    brain = AIWebsearchBrain.for_dashboard(
+        repo,
+        BrainSecrets(
+            gemini_free_api_key="AIzaSyFreeKey",
+            gemini_paid_api_key="AIzaSyPaidKey",
+            serper_api_key="serper-key",
+        ),
+    )
+    inv_task = build_task_preset(
+        "grounded_ask",
+        task_id="investigate",
+        search={
+            "max_search_tools": 2,
+            "early_stop_min_hits": 4,
+            "scrape_mode": ScrapeMode.ON_DEMAND,
+            "max_pages_to_scrape": 1,
+            "paid_search": PaidSearchMode.ON,
+            "paid_max_search_tools": 4,
+            "paid_early_stop_min_hits": 0,
+            "paid_scrape_mode": ScrapeMode.ALWAYS,
+            "paid_max_pages_to_scrape": 3,
+        },
+    )
+
+    # 1. Free plan demotes QUOTA_LIMITED grounding tools behind healthy serper/yahoo
+    free_plan = resolve_task_plan(
+        repo.list_models(), repo.list_tools(), repo.list_sequences(), inv_task,
+        BrainTier.FREE, paid_allowed=False, source_scope=SourceScope.LOCAL, secrets=brain._secrets,
+    )
+    assert free_plan.search_tools[0].id in {"serper_search", "tavily_search", "yahoo_search"}
+    assert free_plan.effective_search.max_search_tools == 2
+    assert free_plan.effective_search.early_stop_min_hits == 4
+
+    # 2. Paid plan keeps gemini_google_maps/search prioritized and applies paid_* overrides
+    paid_plan = resolve_task_plan(
+        repo.list_models(), repo.list_tools(), repo.list_sequences(), inv_task,
+        BrainTier.PAID, paid_allowed=True, source_scope=SourceScope.LOCAL, secrets=brain._secrets,
+    )
+    assert [t.id for t in paid_plan.search_tools[:2]] == ["gemini_google_maps", "gemini_google_search"]
+    assert paid_plan.effective_search.max_search_tools == 4
+    assert paid_plan.effective_search.early_stop_min_hits == 0
+    assert paid_plan.effective_search.scrape_mode == ScrapeMode.ALWAYS
+    assert paid_plan.effective_search.max_pages_to_scrape == 3
+
+    # 3. Paid search routes _AI_GROUNDING_SEARCH to allow_paid=True, and retries 429 Free-first tools on Paid key
+    recorded: list[tuple[str, bool]] = []
+
+    def _fake_search(tool, q, **kw):
+        used_paid = bool(kw.get("allow_paid"))
+        recorded.append((tool.id, used_paid))
+        if tool.id == "serper_search" and not used_paid:
+            raise RuntimeError("429 Free rate limit")
+        return [
+            BrainCitation(url=f"https://example.org/{tool.id}", title=tool.id, snippet="Details " * 10, source_tool=tool.id)
+        ]
+
+    monkeypatch.setattr("ai_brain.execution.execute_search_tool", _fake_search)
+    search_task = build_task_preset(
+        "web_search",
+        task_id="search_test",
+        search={
+            "max_search_tools": 2,
+            "paid_search": PaidSearchMode.FREE_FIRST,
+            "paid_max_search_tools": 3,
+            "default_source_scope": SourceScope.LOCAL,
+        },
+    )
+    res_paid = brain.search("Restaurants Berlin-Mahlsdorf", tier=BrainTier.PAID, task=search_task, source_scope=SourceScope.LOCAL)
+    assert ("gemini_google_maps", True) in recorded
+    assert ("gemini_google_search", True) in recorded
+    assert ("serper_search", False) in recorded and ("serper_search", True) in recorded
+    assert "serper_search" in res_paid.tools_executed
+
+    # 4. Scrapeable URL filter skips maps/social/redirect shells
+    picked = _pick_scrapeable_urls(
+        [
+            BrainCitation(url="https://maps.google.com/?cid=1", title="Maps", snippet=""),
+            BrainCitation(url="https://www.facebook.com/p/test", title="FB", snippet=""),
+            BrainCitation(url="https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc", title="V", snippet=""),
+            BrainCitation(url="https://anlano-restaurant.de/", title="An La No", snippet=""),
+            BrainCitation(url="https://coolibri.de/restaurant/haki", title="Coolibri", snippet=""),
+        ],
+        max_pages=2,
+    )
+    assert picked == ["https://anlano-restaurant.de/", "https://coolibri.de/restaurant/haki"]
+    brain.close()

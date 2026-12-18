@@ -83,13 +83,23 @@ from ai_brain.tools.registry import (
 logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
 _AI_GROUNDING_SEARCH = frozenset({"gemini_google_search", "gemini_google_maps"})
-_GEMINI_COMBINED_GROUNDING_RE = re.compile(r"gemini-(?:[4-9]|3\.[5-9]|3\.\d{2,})(?:\b|-)", re.IGNORECASE)
 FREE_SLOT_BUDGET_SECONDS: float = 120.0
 PAID_SLOT_BUDGET_SECONDS: float = 240.0
 SECONDARY_SLOT_GRACE_SECONDS: float = 45.0
 _GROUNDING_TOOL_MAP: tuple[tuple[str, str], ...] = (
     ("google_search", "gemini_google_search"),
     ("google_maps", "gemini_google_maps"),
+)
+_UNSCRAPEABLE_URL_MARKERS: tuple[str, ...] = (
+    "google.com/maps",
+    "maps.google.",
+    "maps.app.goo.gl",
+    "vertexaisearch.cloud.google.com",
+    "facebook.com",
+    "instagram.com",
+    "tiktok.com",
+    "youtube.com",
+    "youtu.be",
 )
 _RERANK_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -147,6 +157,21 @@ def _should_scrape_pages(policy: SearchPolicySpec, citations: list[BrainCitation
         return True
     top_snippets = [len((c.snippet or "").strip()) for c in citations[:3]]
     return (sum(top_snippets) / len(top_snippets)) < 140.0
+
+
+def _pick_scrapeable_urls(citations: list[BrainCitation], max_pages: int) -> list[str]:
+    """Wählt bis zu `max_pages` scrapeable URLs unter Auslassung von Maps-/Social-/Redirect-Shells."""
+    picked: list[str] = []
+    for cite in citations:
+        low = (cite.url or "").strip().lower()
+        if not low.startswith(("http://", "https://")):
+            continue
+        if any(marker in low for marker in _UNSCRAPEABLE_URL_MARKERS):
+            continue
+        picked.append(cite.url)
+        if len(picked) >= max_pages:
+            break
+    return picked
 
 
 def _resolve_timeout_seconds(tier: BrainTier, *, allow_paid: bool) -> float:
@@ -389,7 +414,10 @@ def _run_single_search_tool(
                 **cancel_kw,
             )
         else:
-            hits = execute_search_tool(tool, clean_q, language=language, secrets=secrets, limit=tool.max_results)
+            extra_kw: dict[str, Any] = {"allow_paid": True} if allow_paid else {}
+            hits = execute_search_tool(
+                tool, clean_q, language=language, secrets=secrets, limit=tool.max_results, **extra_kw
+            )
         call_ms = int((time.monotonic() - t_call) * 1000)
         delta = _resolve_tool_usage_delta(tool)
         usage_delta = pop_usage_snapshot() if isolate_usage else UsageSnapshot()
@@ -438,7 +466,7 @@ def execute_tiered_search(
             maps_mode="auto",
             paid_search=PaidSearchMode.ON if allow_paid else PaidSearchMode.OFF,
         )
-        eff_policy = apply_source_scope(base_policy, source_scope)
+        eff_policy = apply_source_scope(base_policy.resolve_for_tier(allow_paid=allow_paid), source_scope)
         if not eff_policy.enabled or eff_policy.max_search_tools <= 0:
             return BrainSearchResult(query=clean_q, tier=tier, latency_ms=int((time.monotonic() - t0) * 1000))
         max_tools = eff_policy.max_search_tools
@@ -469,17 +497,23 @@ def execute_tiered_search(
 
     eligible: list[tuple[ToolSpec, AIModelSpec | None, bool]] = []
     for tool in candidates:
+        etype = tool.executor_type.strip().lower()
+        is_ai_grounding = etype in _AI_GROUNDING_SEARCH
         free_ok = (
-            tool.is_free
+            not is_ai_grounding
+            and tool.is_free
             and evaluate_tool_quota(tool, usage_state).is_free_available
             and (not tool.requires_api_key or secrets.has_tool_key(tool, allow_paid=False))
         )
-        tool_paid = False if (not allow_paid or (eff_policy is not None and eff_policy.paid_search == PaidSearchMode.FREE_FIRST and free_ok)) else allow_paid
+        use_free_first = eff_policy is not None and eff_policy.paid_search == PaidSearchMode.FREE_FIRST
+        if is_ai_grounding and allow_paid and secrets.has_tool_key(tool, allow_paid=True):
+            tool_paid = True
+        else:
+            tool_paid = False if (not allow_paid or (use_free_first and free_ok)) else allow_paid
         if tool.requires_api_key and not secrets.has_tool_key(tool, allow_paid=tool_paid):
             continue
-        etype = tool.executor_type.strip().lower()
         g_model: AIModelSpec | None = None
-        if etype in _AI_GROUNDING_SEARCH:
+        if is_ai_grounding:
             g_model = select_grounding_model(enabled_models, secrets, executor_type=etype, allow_paid=tool_paid)
             if g_model is None:
                 continue
@@ -562,6 +596,7 @@ def execute_tiered_search(
                 if not cancelled:
                     pool.shutdown(wait=True)
 
+        wave_paid_map = {w_tool.id: w_paid for w_tool, _, w_paid in wave}
         for tool, hits, call_ms, delta, exc, worker_usage in wave_results:
             if (
                 worker_usage.input_tokens
@@ -571,6 +606,34 @@ def execute_tiered_search(
             ):
                 merge_usage_snapshot(worker_usage)
             executed.append(tool.id)
+            if (
+                exc is not None
+                and isinstance(exc, Exception)
+                and allow_paid
+                and not wave_paid_map.get(tool.id, False)
+                and is_quota_error(exc)
+                and (not tool.requires_api_key or secrets.has_tool_key(tool, allow_paid=True))
+            ):
+                check_cancelled(cancel_check)
+                r_etype = tool.executor_type.strip().lower()
+                r_gm = (
+                    select_grounding_model(enabled_models, secrets, executor_type=r_etype, allow_paid=True)
+                    if r_etype in _AI_GROUNDING_SEARCH
+                    else None
+                )
+                if r_etype not in _AI_GROUNDING_SEARCH or r_gm is not None:
+                    _, hits, call_ms, delta, exc, retry_usage = _run_single_search_tool(
+                        tool, clean_q, language=language, secrets=secrets, runner=runner,
+                        grounding_model=r_gm, latitude=latitude, longitude=longitude,
+                        allow_paid=True, isolate_usage=True, cancel_check=cancel_check,
+                    )
+                    if (
+                        retry_usage.input_tokens
+                        or retry_usage.output_tokens
+                        or retry_usage.cost_usd > 0.0
+                        or retry_usage.events
+                    ):
+                        merge_usage_snapshot(retry_usage)
             if exc is not None:
                 reraise_if_cancelled(exc, cancel_check)
                 upd = _build_passive_tool_update(
@@ -956,6 +1019,68 @@ def resolve_tier_slot_plans(
     return slot1, False, slot2, slot2_paid, merge_cands
 
 
+_GROUNDING_ACTIVATION_HINT: str = (
+    "\n\n[Live-Grounding aktiv: Die oben gelisteten Suchtreffer sind nur ein Vorab-Auszug. "
+    "Nutze deine aktiven Google Search / Maps Grounding-Tools aktiv, um Details zu verifizieren "
+    "und weitere passende Treffer, Bewertungen, Preise, Adressen sowie direkte Links zu finden.]"
+)
+
+
+def _run_text_with_grounding_fallback(
+    runner: UnifiedLLMRunner,
+    model: AIModelSpec,
+    prompt: str,
+    *,
+    system_instruction: str,
+    timeout_seconds: float,
+    synth_tools: list[dict[str, Any]] | None,
+    use_paid: bool,
+    gen_cfg: dict[str, Any] | None,
+    warnings: list[str],
+    cancel_check: Callable[[], None] | None = None,
+) -> tuple[str, list[BrainCitation], list[dict[str, Any]] | None]:
+    """Führt `run_text` mit gestuftem Grounding-Fallback (Kombi -> google_search -> ohne Tools) aus."""
+    cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
+    call_prompt = f"{prompt}{_GROUNDING_ACTIVATION_HINT}" if synth_tools else prompt
+    try:
+        text, citations = runner.run_text(
+            model, call_prompt, system_instruction=system_instruction,
+            timeout_seconds=timeout_seconds, tools=synth_tools, allow_paid=use_paid,
+            strict_paid_key=use_paid, generation_config=gen_cfg, **cancel_kw,
+        )
+        return text, citations, synth_tools
+    except Exception as exc:
+        reraise_if_cancelled(exc, cancel_check)
+        if not synth_tools or is_quota_error(exc) or (use_paid and is_timeout_error(exc)):
+            raise
+        gs_only = [t for t in synth_tools if t.get("type") == "google_search"]
+        if len(synth_tools) > 1 and gs_only:
+            logger.warning("Kombi-Grounding (%s) fehlgeschlagen (%s) – Fallback auf google_search.", model.id, str(exc)[:120])
+            warnings.append(f"{model.id}: Kombi-Grounding-Fallback auf google_search ({str(exc)[:100]})")
+            check_cancelled(cancel_check)
+            try:
+                text, citations = runner.run_text(
+                    model, call_prompt, system_instruction=system_instruction,
+                    timeout_seconds=timeout_seconds, tools=gs_only, allow_paid=use_paid,
+                    strict_paid_key=use_paid, generation_config=gen_cfg, **cancel_kw,
+                )
+                return text, citations, gs_only
+            except Exception as exc2:
+                reraise_if_cancelled(exc2, cancel_check)
+                if is_quota_error(exc2) or (use_paid and is_timeout_error(exc2)):
+                    raise
+                exc = exc2
+        logger.warning("Grounding (%s) fehlgeschlagen (%s) – Fallback ohne Tools.", model.id, str(exc)[:120])
+        warnings.append(f"{model.id}: Grounding-Fallback ohne Tools ({str(exc)[:100]})")
+        check_cancelled(cancel_check)
+        text, citations = runner.run_text(
+            model, prompt, system_instruction=system_instruction,
+            timeout_seconds=timeout_seconds, tools=None, allow_paid=use_paid,
+            strict_paid_key=use_paid, generation_config=gen_cfg, **cancel_kw,
+        )
+        return text, citations, None
+
+
 def _execute_text_slot_chain(
     repo: BrainRepository,
     runner: UnifiedLLMRunner,
@@ -978,7 +1103,6 @@ def _execute_text_slot_chain(
     slot_budget_seconds: float | None = None,
 ) -> SlotOutcome:
     warnings: list[str] = []
-    cancel_kw: dict[str, Any] = {"cancel_check": cancel_check} if cancel_check is not None else {}
     ordered = _order_candidates_for_runner(runner, candidates, use_paid=use_paid)
     chain_start = time.monotonic()
     tried = 0
@@ -1005,36 +1129,11 @@ def _execute_text_slot_chain(
             on_action(f"🤖 {slot_name} ({b_lbl}) via {model.name}{t_lbl}...")
         t_start = time.monotonic()
         try:
-            try:
-                text, citations = runner.run_text(
-                    model,
-                    prompt,
-                    system_instruction=system_instruction,
-                    timeout_seconds=timeout_seconds,
-                    tools=synth_tools,
-                    allow_paid=use_paid,
-                    strict_paid_key=use_paid,
-                    generation_config=gen_cfg,
-                    **cancel_kw,
-                )
-            except Exception as exc:
-                reraise_if_cancelled(exc, cancel_check)
-                if synth_tools and not is_quota_error(exc) and not (use_paid and is_timeout_error(exc)):
-                    check_cancelled(cancel_check)
-                    text, citations = runner.run_text(
-                        model,
-                        prompt,
-                        system_instruction=system_instruction,
-                        timeout_seconds=timeout_seconds,
-                        tools=None,
-                        allow_paid=use_paid,
-                        strict_paid_key=use_paid,
-                        generation_config=gen_cfg,
-                        **cancel_kw,
-                    )
-                    synth_tools = None
-                else:
-                    raise
+            text, citations, synth_tools = _run_text_with_grounding_fallback(
+                runner, model, prompt, system_instruction=system_instruction,
+                timeout_seconds=timeout_seconds, synth_tools=synth_tools,
+                use_paid=use_paid, gen_cfg=gen_cfg, warnings=warnings, cancel_check=cancel_check,
+            )
             grounding_tools_used: tuple[str, ...] = ()
             if synth_tools:
                 grounding_tools_used = _record_synthesis_grounding_usage(
@@ -1448,11 +1547,6 @@ def execute_tiered_structured(
     return res.parsed, res.model_used
 
 
-def _supports_combined_search_and_maps(model: AIModelSpec) -> bool:
-    """Gemini 3.5+ und 4+ unterstützen `google_search` + `google_maps` gemeinsam in einem Call."""
-    return bool(_GEMINI_COMBINED_GROUNDING_RE.search(f"{model.id} {model.model_id}"))
-
-
 def _build_google_maps_tool_spec(latitude: float | None, longitude: float | None) -> dict[str, Any]:
     spec: dict[str, Any] = {"type": "google_maps"}
     if latitude is not None and longitude is not None:
@@ -1504,8 +1598,7 @@ def _resolve_synthesis_grounding_tools(
     latitude: float | None = None,
     longitude: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Ermittelt benötigte Search-/Maps-Grounding-Tools für Paid-Synthese (Free-First)."""
-    _ = usage_state
+    """Ermittelt Search- oder Maps-Grounding für Paid-Synthese (Interactions API erlaubt max. eines je Call)."""
     if not allow_paid or tier != BrainTier.PAID:
         return []
     if model.provider != ModelProvider.GOOGLE_GEMINI or not model.supports_google_search or model.is_deep_agent:
@@ -1514,20 +1607,18 @@ def _resolve_synthesis_grounding_tools(
     gm_tool = repo.get_tool("gemini_google_maps")
     gs_enabled = gs_tool is not None and gs_tool.enabled
     gm_enabled = gm_tool is not None and gm_tool.enabled
+    gs_free_ok = gs_tool is not None and evaluate_tool_quota(gs_tool, usage_state).is_free_available
     has_gs_hits = any(c.source_tool == "gemini_google_search" for c in citations)
     has_gm_hits = any(c.source_tool == "gemini_google_maps" for c in citations)
-    need_gs = gs_enabled and ((not has_gs_hits) or len(citations) < 3)
+    # Innerhalb des 5.000/Mo-Freikontingents nutzt Paid ask() immer volles Google-Search-Grounding
+    # auf dem Paid-Frontier-Modell; jenseits des Freikontingents nur bei fehlendem Search-Treffer oder < 3 Hits.
+    need_gs = gs_enabled and (gs_free_ok or (not has_gs_hits) or len(citations) < 3)
     need_gm = wants_maps and gm_enabled and (not has_gm_hits)
-    if not need_gs and not need_gm:
-        return []
-    maps_spec = _build_google_maps_tool_spec(latitude, longitude)
-    if need_gs and need_gm:
-        if _supports_combined_search_and_maps(model):
-            return [{"type": "google_search"}, maps_spec]
-        return [maps_spec]
+    if need_gs:
+        return [{"type": "google_search"}]
     if need_gm:
-        return [maps_spec]
-    return [{"type": "google_search"}]
+        return [_build_google_maps_tool_spec(latitude, longitude)]
+    return []
 
 
 def _should_attach_synthesis_grounding(
@@ -1736,7 +1827,7 @@ def execute_tiered_ask(
     wants_maps = (eff_use_maps is True) or (
         eff_use_maps is None and (is_geo_or_maps_query(clean_q) or (latitude is not None and longitude is not None))
     )
-    max_hits = 3 if probe_mode else (10 if eff_paid else 8)
+    max_hits = 3 if probe_mode else (14 if eff_paid else 8)
     if eff_search_policy is not None and not eff_search_policy.enabled:
         search_res = BrainSearchResult(query=clean_q, tier=tier, latency_ms=0)
     else:
@@ -1825,21 +1916,21 @@ def execute_tiered_ask(
     if eff_search_policy is not None:
         if eff_search_policy.enabled and _should_scrape_pages(eff_search_policy, combined_citations):
             target_pages = 1 if probe_mode else eff_search_policy.max_pages_to_scrape
-            urls_to_fetch = [c.url for c in combined_citations[: min(8, target_pages)]]
+            urls_to_fetch = _pick_scrapeable_urls(combined_citations, min(8, target_pages))
             pages = _fetch_pages_parallel(
                 repo, secrets, urls_to_fetch, allow_paid=False, on_action=on_action, cancel_check=cancel_check
             )
     elif seq.enable_page_scraping and seq.max_pages_to_scrape > 0 and combined_citations:
         target_pages = 1 if probe_mode else (seq.max_pages_to_scrape + (1 if eff_paid else 0))
-        urls_to_fetch = [c.url for c in combined_citations[: min(8, target_pages)]]
+        urls_to_fetch = _pick_scrapeable_urls(combined_citations, min(8, target_pages))
         pages = _fetch_pages_parallel(
             repo, secrets, urls_to_fetch, allow_paid=False, on_action=on_action, cancel_check=cancel_check
         )
 
     check_cancelled(cancel_check)
 
-    max_cite_lines = 3 if probe_mode else 12
-    page_char_budget = 600 if probe_mode else (3200 if eff_paid else 2200)
+    max_cite_lines = 3 if probe_mode else (16 if eff_paid else 10)
+    page_char_budget = 600 if probe_mode else (3600 if eff_paid else 2000)
     sources_block = "\n".join(
         f"{i}. [{c.title}]({c.url}) ({c.source_tool}): {c.snippet}"
         for i, c in enumerate(combined_citations[:max_cite_lines], start=1)
