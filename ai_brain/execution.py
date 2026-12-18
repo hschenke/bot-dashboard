@@ -355,15 +355,30 @@ def _ordered_tools(
     return ordered
 
 
+_UNHEALTHY_TOOL_STATUSES: frozenset[ProbeStatus] = frozenset(
+    {ProbeStatus.QUOTA_LIMITED, ProbeStatus.BLOCKED, ProbeStatus.ERROR}
+)
+
+
 def _prioritize_maps_tools(
-    candidates: list[ToolSpec], *, wants_maps: bool, max_search_tools: int
+    candidates: list[ToolSpec],
+    *,
+    wants_maps: bool,
+    max_search_tools: int,
+    allow_paid: bool = False,
 ) -> list[ToolSpec]:
     maps_tools = [t for t in candidates if t.executor_type.strip().lower() == "gemini_google_maps"]
     others = [t for t in candidates if t.executor_type.strip().lower() != "gemini_google_maps"]
     if not wants_maps or not maps_tools:
         return others
+    healthy_maps = [
+        t for t in maps_tools if allow_paid or t.last_status not in _UNHEALTHY_TOOL_STATUSES
+    ]
+    unhealthy_maps = [t for t in maps_tools if t not in healthy_maps]
+    if not healthy_maps:
+        return [*others, *unhealthy_maps]
     insert_at = 0 if (max_search_tools <= 1 or not others) else 1
-    return others[:insert_at] + maps_tools + others[insert_at:]
+    return [*others[:insert_at], *healthy_maps, *others[insert_at:], *unhealthy_maps]
 
 
 def _resolve_tool_usage_delta(tool: ToolSpec) -> int:
@@ -492,7 +507,9 @@ def execute_tiered_search(
     wants_maps = (eff_use_maps is True) or (
         eff_use_maps is None and (is_geo_or_maps_query(clean_q) or (latitude is not None and longitude is not None))
     )
-    candidates = _prioritize_maps_tools(ordered, wants_maps=wants_maps, max_search_tools=max_tools)
+    candidates = _prioritize_maps_tools(
+        ordered, wants_maps=wants_maps, max_search_tools=max_tools, allow_paid=allow_paid
+    )
     enabled_models = repo.list_models(enabled_only=True)
 
     eligible: list[tuple[ToolSpec, AIModelSpec | None, bool]] = []

@@ -455,6 +455,17 @@ def test_paid_grounding_routing_free_quota_demotion_paid_overrides_and_scrape_fi
     assert ("serper_search", False) in recorded and ("serper_search", True) in recorded
     assert "serper_search" in res_paid.tools_executed
 
+    # 3b. Free search skips QUOTA_LIMITED gemini_google_maps even when query has local/maps intent
+    for gid in ("gemini_google_maps", "gemini_google_search"):
+        t = repo.get_tool(gid)
+        assert t is not None
+        repo.upsert_tool(t.model_copy(update={"last_status": ProbeStatus.QUOTA_LIMITED, "quality_score": 12.0}))
+    recorded.clear()
+    res_free = brain.search("Restaurants Berlin-Mahlsdorf", tier=BrainTier.FREE, task=search_task, source_scope=SourceScope.LOCAL)
+    assert "gemini_google_maps" not in res_free.tools_executed
+    assert "gemini_google_search" not in res_free.tools_executed
+    assert "yahoo_search" in res_free.tools_executed
+
     # 4. Scrapeable URL filter skips maps/social/redirect shells
     picked = _pick_scrapeable_urls(
         [
