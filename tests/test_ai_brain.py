@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -6281,3 +6282,261 @@ def test_reconcile_grounding_tools_v1_heals_auto_excluded_but_respects_manual_an
     assert "gemini_google_search" not in rem_tools
     assert guard_brain.get_tool("gemini_google_search") is not None
     guard_brain.close()
+
+
+def test_deepseek_paid_secrets_settings_and_cerebras_mistral_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.ai.brain_bridge import build_brain_secrets
+    from src.config.settings import AppSettings, load_app_settings
+
+    monkeypatch.setenv("DEEPSEEK_PAID_API_KEY", "sk-ds-paid-test-123")
+    monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+
+    env_secrets = BrainSecrets.from_env()
+    assert env_secrets.resolve_key("DEEPSEEK_PAID_API_KEY") == "sk-ds-paid-test-123"
+    assert "DEEPSEEK_PAID_API_KEY" in env_secrets.list_configured_paid_key_envs()
+    assert not hasattr(env_secrets, "cerebras_api_key")
+    assert not hasattr(env_secrets, "mistral_api_key")
+    assert "sk-ds-paid-test-123" not in repr(env_secrets)
+
+    settings = load_app_settings()
+    assert settings.deepseek_paid_api_key == "sk-ds-paid-test-123"
+    assert settings.has_any_ai_key_configured is True
+    assert not hasattr(settings, "cerebras_api_key")
+    assert not hasattr(settings, "mistral_api_key")
+
+    only_ds = AppSettings(deepseek_paid_api_key="sk-ds-only")
+    assert only_ds.has_any_ai_key_configured is True
+    bridged = build_brain_secrets(only_ds)
+    assert bridged.resolve_key("DEEPSEEK_PAID_API_KEY") == "sk-ds-only"
+
+    repo = create_brain_repository(sqlite_path=tmp_path / "vault_ds.db")
+    brain = AIWebsearchBrain.for_dashboard(repo, BrainSecrets())
+    statuses = {s.env_name: s for s in brain.list_secret_statuses()}
+    assert "DEEPSEEK_PAID_API_KEY" in statuses
+    assert statuses["DEEPSEEK_PAID_API_KEY"].category == "ai"
+    assert statuses["DEEPSEEK_PAID_API_KEY"].key_tier == "paid"
+    assert "CEREBRAS_API_KEY" not in statuses
+    assert "CEREBRAS_PAID_API_KEY" not in statuses
+    assert "MISTRAL_API_KEY" not in statuses
+    assert "MISTRAL_PAID_API_KEY" not in statuses
+    brain.close()
+
+
+def test_deepseek_paid_discovery_pricing_capability_and_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_brain.capability import estimate_model_capability, is_deliberate_reasoning_model
+    from ai_brain.discovery import _discover_deepseek_models, auto_sync_catalog
+    from ai_brain.llm_runner import (
+        UnifiedLLMRunner,
+        infer_usage_provider,
+        pop_usage_snapshot,
+        reset_usage_accumulator,
+    )
+    from ai_brain.pricing import (
+        estimate_cost_per_query_usd,
+        infer_model_is_free,
+        resolve_model_token_costs,
+    )
+
+    models_payload = json.dumps(
+        {
+            "data": [
+                {"id": "deepseek-flash"},
+                {"id": "deepseek-v4-pro"},
+                {"id": "deepseek-preview-exp"},
+                {"id": "deepseek-embedding"},
+            ]
+        }
+    ).encode("utf-8")
+
+    def _fake_discovery_http(
+        method: str, url: str, headers: dict[str, str] | None = None, **_kw: Any
+    ) -> tuple[int, str, str, bytes]:
+        assert method == "GET"
+        assert url == "https://api.deepseek.com/v1/models"
+        assert (headers or {}).get("Authorization") == "Bearer sk-ds-live"
+        return 200, url, "application/json", models_payload
+
+    monkeypatch.setattr("ai_brain.discovery.safe_http_request", _fake_discovery_http)
+    found = _discover_deepseek_models("sk-ds-live")
+    by_id = {m.id: m for m in found}
+    assert set(by_id) == {"deepseek/deepseek-flash", "deepseek/deepseek-v4-pro"}
+
+    ds_flash = by_id["deepseek/deepseek-flash"]
+    ds_pro = by_id["deepseek/deepseek-v4-pro"]
+    assert ds_flash.is_free is False and ds_pro.is_free is False
+    assert ds_flash.api_key_env == "DEEPSEEK_PAID_API_KEY"
+    assert ds_flash.paid_api_key_env == "DEEPSEEK_PAID_API_KEY"
+    assert ds_flash.base_url == "https://api.deepseek.com/v1"
+
+    assert resolve_model_token_costs(ds_flash) == (0.30, 1.20)
+    assert resolve_model_token_costs(ds_pro) == (1.32, 3.96)
+    assert estimate_cost_per_query_usd(ds_flash) <= 0.025
+    assert estimate_cost_per_query_usd(ds_pro) <= 0.025
+    assert infer_model_is_free("deepseek/deepseek-flash") is False
+    assert estimate_model_capability(ds_pro) > estimate_model_capability(ds_flash)
+    assert is_deliberate_reasoning_model(ds_flash.model_copy(update={"model_id": "deepseek-reasoner"})) is True
+    assert infer_usage_provider(ds_flash) == "deepseek"
+    or_ds = ds_flash.model_copy(
+        update={"id": "or/deepseek/deepseek-r1", "base_url": "https://openrouter.ai/api/v1"}
+    )
+    assert infer_usage_provider(or_ds) == "openrouter"
+
+    repo = create_brain_repository(sqlite_path=tmp_path / "sync_ds.db")
+    summary = auto_sync_catalog(
+        repo,
+        BrainSecrets(deepseek_paid_api_key="sk-ds-live"),
+        verify_discovered=False,
+        include_paid=True,
+    )
+    assert "deepseek-paid" in summary.checked_sources
+    assert "deepseek/deepseek-flash" in summary.added_models
+    assert "deepseek/deepseek-v4-pro" in summary.added_models
+
+    brain = AIWebsearchBrain.for_dashboard(repo, BrainSecrets(deepseek_paid_api_key="sk-ds-live"))
+    secret_names = {s.env_name for s in brain.list_secret_statuses()}
+    assert "DEEPSEEK_PAID_API_KEY" in secret_names
+    assert "DEEPSEEK_API_KEY" not in secret_names
+    brain.close()
+
+    # Runner: blocks free-only, calls DeepSeek endpoint, and records reasoning_tokens under provider "deepseek"
+    ds_no_base = ds_flash.model_copy(update={"base_url": ""})
+    runner = UnifiedLLMRunner(BrainSecrets(deepseek_paid_api_key="sk-ds-live"))
+    assert BrainSecrets(deepseek_paid_api_key="sk-ds-live").resolve_model_key(ds_no_base, allow_paid=False) == ""
+
+    def _fake_chat_http(
+        method: str, url: str, json_body: dict[str, Any] | None = None, headers: dict[str, str] | None = None, **_kw: Any
+    ) -> tuple[int, str, str, bytes]:
+        assert method == "POST"
+        assert url == "https://api.deepseek.com/v1/chat/completions"
+        assert (headers or {}).get("Authorization") == "Bearer sk-ds-live"
+        assert (json_body or {}).get("model") == "deepseek-flash"
+        resp = {
+            "choices": [{"message": {"content": "OK"}}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 40,
+                "completion_tokens_details": {"reasoning_tokens": 15},
+            },
+        }
+        return 200, url, "application/json", json.dumps(resp).encode("utf-8")
+
+    monkeypatch.setattr("ai_brain.llm_runner.safe_http_request", _fake_chat_http)
+    reset_usage_accumulator()
+    text, _ = runner.run_text(ds_no_base, "Antworte nur mit OK.", allow_paid=True, strict_paid_key=True)
+    snap = pop_usage_snapshot()
+    assert text == "OK"
+    assert snap.input_tokens == 100
+    assert snap.output_tokens == 40
+    assert snap.thought_tokens == 15
+    assert snap.events and snap.events[0].provider == "deepseek"
+
+
+def test_deepseek_probe_items_for_secret_auto_discovers_and_handles_invalid_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = create_brain_repository(sqlite_path=tmp_path / "probe_ds_ok.db")
+    brain = AIWebsearchBrain.for_dashboard(repo, BrainSecrets())
+    brain.set_secret("DEEPSEEK_PAID_API_KEY", "sk-ds-valid")
+
+    monkeypatch.setattr(
+        "ai_brain.discovery.safe_http_request",
+        lambda _m, url, **_kw: (
+            200,
+            url,
+            "application/json",
+            json.dumps({"data": [{"id": "deepseek-flash"}, {"id": "deepseek-v4-pro"}]}).encode("utf-8"),
+        ),
+    )
+    monkeypatch.setattr(
+        "ai_brain.llm_runner.safe_http_request",
+        lambda _m, url, **_kw: (
+            200,
+            url,
+            "application/json",
+            json.dumps(
+                {
+                    "choices": [{"message": {"content": "OK"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                }
+            ).encode("utf-8"),
+        ),
+    )
+    entries = brain.probe_items_for_secret("DEEPSEEK_PAID_API_KEY", quick_verify=True)
+    assert len(entries) == 1
+    assert entries[0].item_id == "deepseek/deepseek-flash"
+    assert entries[0].status == ProbeStatus.OK
+    assert brain.get_model("deepseek/deepseek-flash") is not None
+    brain.close()
+
+    # Invalid key: discovery returns empty -> transient fallback probes and surfaces HTTP 401 without polluting DB
+    repo_bad = create_brain_repository(sqlite_path=tmp_path / "probe_ds_bad.db")
+    brain_bad = AIWebsearchBrain.for_dashboard(repo_bad, BrainSecrets())
+    brain_bad.set_secret("DEEPSEEK_PAID_API_KEY", "sk-ds-invalid")
+    monkeypatch.setattr(
+        "ai_brain.discovery.safe_http_request",
+        lambda _m, url, **_kw: (401, url, "application/json", b'{"error": "unauthorized"}'),
+    )
+    monkeypatch.setattr(
+        "ai_brain.llm_runner.safe_http_request",
+        lambda _m, url, **_kw: (401, url, "application/json", b'{"error": "unauthorized"}'),
+    )
+    bad_entries = brain_bad.probe_items_for_secret("DEEPSEEK_PAID_API_KEY", quick_verify=True)
+    assert len(bad_entries) == 1
+    assert bad_entries[0].status == ProbeStatus.ERROR
+    assert "401" in bad_entries[0].details
+    assert brain_bad.get_model("deepseek/deepseek-flash") is None
+    brain_bad.close()
+
+
+def test_storage_migration_removes_cerebras_mistral_and_keeps_openrouter(tmp_path: Path) -> None:
+    db_file = tmp_path / "migrate_providers.db"
+    repo = create_brain_repository(sqlite_path=db_file)
+    repo.upsert_encrypted_secret("CEREBRAS_API_KEY", "enc_v2:dummy1")
+    repo.upsert_encrypted_secret("MISTRAL_API_KEY", "enc_v2:dummy2")
+    repo.upsert_model(
+        AIModelSpec(
+            id="cerebras/llama-3.3-70b",
+            name="Cerebras Llama",
+            provider=ModelProvider.OPENAI_COMPATIBLE,
+            model_id="llama-3.3-70b",
+            api_key_env="CEREBRAS_API_KEY",
+            base_url="https://api.cerebras.ai/v1",
+        )
+    )
+    repo.upsert_model(
+        AIModelSpec(
+            id="mistral/mistral-large",
+            name="Mistral Direct",
+            provider=ModelProvider.OPENAI_COMPATIBLE,
+            model_id="mistral-large-latest",
+            api_key_env="MISTRAL_API_KEY",
+            base_url="https://api.mistral.ai/v1",
+        )
+    )
+    repo.upsert_model(
+        AIModelSpec(
+            id="or/mistralai/mistral-small-free",
+            name="OpenRouter Mistral Free",
+            provider=ModelProvider.OPENAI_COMPATIBLE,
+            model_id="mistralai/mistral-small:free",
+            api_key_env="OPENROUTER_API_KEY",
+            base_url="https://openrouter.ai/api/v1",
+        )
+    )
+    repo.set_meta("providers_deepseek_v1", "0")
+    repo.close()
+
+    migrated = create_brain_repository(sqlite_path=db_file)
+    ts = migrated.list_secret_timestamps()
+    assert "CEREBRAS_API_KEY" not in ts
+    assert "MISTRAL_API_KEY" not in ts
+    assert migrated.get_model("cerebras/llama-3.3-70b") is None
+    assert migrated.get_model("mistral/mistral-large") is None
+    assert migrated.get_model("or/mistralai/mistral-small-free") is not None
+    assert migrated.get_meta("providers_deepseek_v1") == "1"
+    migrated.close()

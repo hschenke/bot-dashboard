@@ -147,6 +147,9 @@ def test_create_dashboard_brain_bridge_and_apptest_render(
     assert "ai_vault_row_btn_GEMINI_API_KEY" not in vault_btn_keys
     assert "ai_vault_row_btn_GROQ_API_KEY" in vault_btn_keys
     assert "ai_vault_row_btn_GROQ_PAID_API_KEY" in vault_btn_keys
+    assert "ai_vault_row_btn_DEEPSEEK_PAID_API_KEY" in vault_btn_keys
+    assert "ai_vault_row_btn_CEREBRAS_API_KEY" not in vault_btn_keys
+    assert "ai_vault_row_btn_MISTRAL_API_KEY" not in vault_btn_keys
     assert "ai_vault_row_btn_TAVILY_API_KEY" in vault_btn_keys
     assert "ai_vault_row_btn_BRAVE_SEARCH_API_KEY" not in vault_btn_keys
     assert "ai_vault_row_btn_SERPER_API_KEY" in vault_btn_keys

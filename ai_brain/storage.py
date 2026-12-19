@@ -251,6 +251,8 @@ def _infer_provider_from_model_slug(model_id: str) -> str:
         return "openrouter"
     if low.startswith("groq/"):
         return "groq"
+    if low.startswith("deepseek/") or "deepseek" in low:
+        return "deepseek"
     if "gemini" in low or "gemma" in low or "deep-research" in low:
         return "gemini"
     return "openai_compat"
@@ -352,6 +354,8 @@ class BrainRepository:
                 self._reconcile_grounding_tools_v1()
             if self.get_meta("usage_daily_backfilled_v1") != "1":
                 self._backfill_usage_daily_from_logs()
+            if self.get_meta("providers_deepseek_v1") != "1":
+                self._migrate_remove_cerebras_mistral_v1()
             self.prune_expired_access_logs()
             return
         now = _utc_now_iso()
@@ -385,6 +389,7 @@ class BrainRepository:
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("two_tier_v1", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("grounding_tools_healed_v1", "1")))
         stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("usage_daily_backfilled_v1", "1")))
+        stmts.append(("INSERT OR REPLACE INTO brain_meta (key, value) VALUES (?, ?)", ("providers_deepseek_v1", "1")))
         self._executor.execute_batch(stmts)
 
     def _migrate_to_two_tiers(self) -> None:
@@ -467,6 +472,44 @@ class BrainRepository:
                 if not seq.manual_override:
                     self.upsert_sequence(seq)
         self.set_meta("grounding_tools_healed_v1", "1")
+
+    def _migrate_remove_cerebras_mistral_v1(self) -> None:
+        """One-time migration removing retired Cerebras and Mistral secrets and direct models."""
+        from ai_brain.optimizer import optimize_tier_sequences
+
+        removed_envs = (
+            "CEREBRAS_API_KEY",
+            "CEREBRAS_PAID_API_KEY",
+            "MISTRAL_API_KEY",
+            "MISTRAL_PAID_API_KEY",
+        )
+        removed_env_set = set(removed_envs)
+        removed_hosts = ("api.cerebras.ai", "api.mistral.ai")
+        self._executor.execute_batch(
+            [("DELETE FROM brain_secrets WHERE env_name = ?", (env_name,)) for env_name in removed_envs]
+        )
+        removed_any_model = False
+        for model in self.list_models():
+            base_low = (model.base_url or "").lower()
+            is_removed = (
+                model.api_key_env.strip().upper() in removed_env_set
+                or model.paid_api_key_env.strip().upper() in removed_env_set
+                or any(host in base_low for host in removed_hosts)
+            )
+            if is_removed and self.delete_model(model.id):
+                removed_any_model = True
+        if removed_any_model:
+            seqs = optimize_tier_sequences(
+                self.list_models(),
+                self.list_tools(),
+                self.list_sequences(),
+                force_overwrite=False,
+                usage_state=self.load_usage_quotas(),
+            )
+            for seq in seqs.values():
+                if not seq.manual_override:
+                    self.upsert_sequence(seq)
+        self.set_meta("providers_deepseek_v1", "1")
 
     def _backfill_usage_daily_from_logs(self) -> None:
         """Überträgt bestehende Paid-Log-Einträge einmalig in `brain_usage_daily`."""

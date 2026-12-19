@@ -86,10 +86,7 @@ class BrainSecrets:
     groq_paid_api_key: str = field(default="", repr=False)
     openrouter_api_key: str = field(default="", repr=False)
     openrouter_paid_api_key: str = field(default="", repr=False)
-    cerebras_api_key: str = field(default="", repr=False)
-    cerebras_paid_api_key: str = field(default="", repr=False)
-    mistral_api_key: str = field(default="", repr=False)
-    mistral_paid_api_key: str = field(default="", repr=False)
+    deepseek_paid_api_key: str = field(default="", repr=False)
     extra_keys: dict[str, str] = field(default_factory=dict, repr=False)
 
     def resolve_key(self, env_name: str) -> str:
@@ -112,10 +109,7 @@ class BrainSecrets:
             "GROQ_PAID_API_KEY": self.groq_paid_api_key,
             "OPENROUTER_API_KEY": self.openrouter_api_key,
             "OPENROUTER_PAID_API_KEY": self.openrouter_paid_api_key,
-            "CEREBRAS_API_KEY": self.cerebras_api_key,
-            "CEREBRAS_PAID_API_KEY": self.cerebras_paid_api_key,
-            "MISTRAL_API_KEY": self.mistral_api_key,
-            "MISTRAL_PAID_API_KEY": self.mistral_paid_api_key,
+            "DEEPSEEK_PAID_API_KEY": self.deepseek_paid_api_key,
         }
         val = self.extra_keys.get(clean) or mapping.get(clean) or os.getenv(clean, "")
         return "" if _is_placeholder_secret(val) else val.strip()
@@ -194,8 +188,7 @@ class BrainSecrets:
             "GEMINI_PAID_API_KEY",
             "GROQ_PAID_API_KEY",
             "OPENROUTER_PAID_API_KEY",
-            "CEREBRAS_PAID_API_KEY",
-            "MISTRAL_PAID_API_KEY",
+            "DEEPSEEK_PAID_API_KEY",
         )
         candidates: list[str] = list(known_paid)
         for env in (*self.extra_keys.keys(), *os.environ.keys()):
@@ -273,10 +266,7 @@ class BrainSecrets:
             groq_paid_api_key=self.groq_paid_api_key,
             openrouter_api_key=self.openrouter_api_key,
             openrouter_paid_api_key=self.openrouter_paid_api_key,
-            cerebras_api_key=self.cerebras_api_key,
-            cerebras_paid_api_key=self.cerebras_paid_api_key,
-            mistral_api_key=self.mistral_api_key,
-            mistral_paid_api_key=self.mistral_paid_api_key,
+            deepseek_paid_api_key=self.deepseek_paid_api_key,
             extra_keys=merged,
         )
 
@@ -300,10 +290,7 @@ class BrainSecrets:
             groq_paid_api_key=os.getenv("GROQ_PAID_API_KEY", "").strip(),
             openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip(),
             openrouter_paid_api_key=os.getenv("OPENROUTER_PAID_API_KEY", "").strip(),
-            cerebras_api_key=os.getenv("CEREBRAS_API_KEY", "").strip(),
-            cerebras_paid_api_key=os.getenv("CEREBRAS_PAID_API_KEY", "").strip(),
-            mistral_api_key=os.getenv("MISTRAL_API_KEY", "").strip(),
-            mistral_paid_api_key=os.getenv("MISTRAL_PAID_API_KEY", "").strip(),
+            deepseek_paid_api_key=os.getenv("DEEPSEEK_PAID_API_KEY", "").strip(),
         )
 
 

@@ -107,8 +107,8 @@ _TRANSIENT_ERROR_MARKERS = (
 _OPENAI_BASE_PRESETS = {
     "GROQ_API_KEY": "https://api.groq.com/openai/v1",
     "OPENROUTER_API_KEY": "https://openrouter.ai/api/v1",
-    "CEREBRAS_API_KEY": "https://api.cerebras.ai/v1",
-    "MISTRAL_API_KEY": "https://api.mistral.ai/v1",
+    "DEEPSEEK_PAID_API_KEY": "https://api.deepseek.com/v1",
+    "DEEPSEEK_API_KEY": "https://api.deepseek.com/v1",
 }
 
 
@@ -296,10 +296,8 @@ def infer_usage_provider(model: AIModelSpec) -> str:
         return "openrouter"
     if "groq" in slug:
         return "groq"
-    if "cerebras" in slug:
-        return "cerebras"
-    if "mistral" in slug:
-        return "mistral"
+    if "deepseek" in slug:
+        return "deepseek"
     return "openai_compat"
 
 
@@ -1122,7 +1120,11 @@ class UnifiedLLMRunner:
         allow_paid: bool = False,
         strict_paid_key: bool = False,
     ) -> str:
-        base = (model.base_url or _OPENAI_BASE_PRESETS.get(model.api_key_env.upper(), "")).rstrip("/")
+        base = (
+            model.base_url
+            or _OPENAI_BASE_PRESETS.get(model.api_key_env.upper(), "")
+            or _OPENAI_BASE_PRESETS.get(model.paid_api_key_env.upper(), "")
+        ).rstrip("/")
         if not base:
             raise BrainProviderError(f"Keine base_url für OpenAI-Compat-Modell '{model.id}' definiert.")
         headers = {**API_HEADERS, "Content-Type": "application/json"}
@@ -1159,5 +1161,13 @@ class UnifiedLLMRunner:
         usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
         in_tok = _safe_int_attr(usage, "prompt_tokens", "input_tokens") or max(1, len(f"{system_instruction}\n{prompt}") // 4)
         out_tok = _safe_int_attr(usage, "completion_tokens", "output_tokens") or max(1, len(content) // 4)
-        record_llm_usage(model, input_tokens=in_tok, output_tokens=out_tok, allow_paid=allow_paid)
+        details = usage.get("completion_tokens_details")
+        thought_tok = _safe_int_attr(details, "reasoning_tokens") if isinstance(details, dict) else 0
+        record_llm_usage(
+            model,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            allow_paid=allow_paid,
+            thought_tokens=thought_tok,
+        )
         return content

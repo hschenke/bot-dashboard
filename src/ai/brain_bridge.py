@@ -27,10 +27,7 @@ def build_brain_secrets(settings: AppSettings) -> BrainSecrets:
         groq_paid_api_key=settings.groq_paid_api_key,
         openrouter_api_key=settings.openrouter_api_key,
         openrouter_paid_api_key=settings.openrouter_paid_api_key,
-        cerebras_api_key=settings.cerebras_api_key,
-        cerebras_paid_api_key=settings.cerebras_paid_api_key,
-        mistral_api_key=settings.mistral_api_key,
-        mistral_paid_api_key=settings.mistral_paid_api_key,
+        deepseek_paid_api_key=settings.deepseek_paid_api_key,
     )
 
 

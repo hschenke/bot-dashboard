@@ -133,8 +133,7 @@ _DEFAULT_AI_SECRET_SPECS: tuple[tuple[str, str], ...] = (
     ("GROQ_PAID_API_KEY", "paid"),
     ("OPENROUTER_API_KEY", "free"),
     ("OPENROUTER_PAID_API_KEY", "paid"),
-    ("CEREBRAS_API_KEY", "free"),
-    ("MISTRAL_API_KEY", "free"),
+    ("DEEPSEEK_PAID_API_KEY", "paid"),
 )
 _KNOWN_TOOL_SECRET_ORDER: tuple[str, ...] = (
     "TAVILY_API_KEY",
@@ -912,6 +911,40 @@ class AIWebsearchBrain:
         self._merge_entries_into_latest_benchmark([entry], updated_seqs)
         return entry
 
+    def _ensure_deepseek_probe_targets(self) -> tuple[list[AIModelSpec], bool]:
+        """Discovers DeepSeek models on demand or returns a transient probe target."""
+        from ai_brain.discovery import (
+            _build_deepseek_model_spec,
+            _discover_deepseek_models,
+            is_preview_or_experimental_model,
+        )
+
+        ds_key = self._secrets.resolve_key("DEEPSEEK_PAID_API_KEY")
+        max_cost = self.get_paid_budget_policy().max_cost_per_query_usd
+        excluded_models, _ = self._repo.list_excluded_ids()
+        existing_ids = {m.id for m in self._repo.list_models()}
+        discovered: list[AIModelSpec] = []
+        if ds_key:
+            try:
+                raw_specs = _discover_deepseek_models(ds_key)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("DeepSeek discovery during secret probe failed: %s", exc)
+                raw_specs = []
+            for spec in raw_specs:
+                if (
+                    spec.id in existing_ids
+                    or spec.id in excluded_models
+                    or is_preview_or_experimental_model(spec.model_id, spec.name)
+                    or exceeds_query_cost_limit(spec, max_cost)
+                ):
+                    continue
+                self._repo.upsert_model(spec)
+                discovered.append(spec)
+        if discovered:
+            return discovered, False
+        fallback = _build_deepseek_model_spec("deepseek-flash")
+        return ([fallback] if fallback is not None else []), True
+
     def probe_items_for_secret(self, env_name: str, *, quick_verify: bool = False) -> list[BenchmarkEntry]:
         """Testet zu einem Secret gehörende Modelle/Tools live (`quick_verify=True` prüft 1 schnelles Referenzmodell)."""
         from ai_brain.quotas import select_grounding_model
@@ -928,6 +961,9 @@ class AIWebsearchBrain:
             for m in self._repo.list_models(enabled_only=True)
             if _model_matches_secret_env(m, clean_name) and (is_paid_key or m.is_free)
         ]
+        is_transient_fallback = False
+        if not target_models and clean_name == "DEEPSEEK_PAID_API_KEY":
+            target_models, is_transient_fallback = self._ensure_deepseek_probe_targets()
         if quick_verify and target_models:
             target_models = [self._select_quick_verify_model(target_models)]
 
@@ -942,7 +978,7 @@ class AIWebsearchBrain:
                     force_paid_key=is_paid_key,
                     timeout_seconds=probe_timeout,
                 )
-                if um != model:
+                if not is_transient_fallback and um != model:
                     self._repo.upsert_model(um)
                 entries.append(entry)
 

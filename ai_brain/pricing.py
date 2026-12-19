@@ -53,6 +53,11 @@ _KNOWN_TOKEN_RATES_PER_1M: tuple[tuple[str, tuple[float, float]], ...] = (
     ("llama-4-maverick", (0.20, 0.60)),
     ("qwen-qwq-32b", (0.29, 0.59)),
     ("qwen3-32b", (0.29, 0.59)),
+    ("deepseek-v4-pro", (1.32, 3.96)),
+    ("deepseek-v4-flash", (0.30, 1.20)),
+    ("deepseek-flash", (0.30, 1.20)),
+    ("deepseek-reasoner", (0.55, 2.19)),
+    ("deepseek-chat", (0.27, 1.10)),
     ("deepseek-r1-distill", (0.75, 0.99)),
     ("deepseek-r1", (0.55, 2.19)),
     ("deepseek-v3", (0.27, 1.10)),
@@ -164,6 +169,8 @@ def infer_model_is_free(
     slug = f"{model_id} {name}".lower()
     if ":free" in slug or "gemma-" in slug or (model_id.lower().startswith("or/") and model_id.lower().endswith("-free")):
         return True
+    if model_id.strip().lower().startswith("deepseek/"):
+        return False
     if any(tok in slug for tok in _PAID_ONLY_MARKERS) or _PAID_ONLY_PRO_RE.search(slug):
         return False
     return not (

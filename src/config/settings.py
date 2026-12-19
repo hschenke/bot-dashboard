@@ -201,10 +201,7 @@ class AppSettings:
     groq_paid_api_key: str = field(default="", repr=False)
     openrouter_api_key: str = field(default="", repr=False)
     openrouter_paid_api_key: str = field(default="", repr=False)
-    cerebras_api_key: str = field(default="", repr=False)
-    cerebras_paid_api_key: str = field(default="", repr=False)
-    mistral_api_key: str = field(default="", repr=False)
-    mistral_paid_api_key: str = field(default="", repr=False)
+    deepseek_paid_api_key: str = field(default="", repr=False)
 
     github_token: str = field(default="", repr=False)
     turso_url: str = ""
@@ -245,10 +242,7 @@ class AppSettings:
                 self.groq_paid_api_key,
                 self.openrouter_api_key,
                 self.openrouter_paid_api_key,
-                self.cerebras_api_key,
-                self.cerebras_paid_api_key,
-                self.mistral_api_key,
-                self.mistral_paid_api_key,
+                self.deepseek_paid_api_key,
             )
         )
 
@@ -315,10 +309,7 @@ def load_app_settings(
         groq_paid_api_key=_clean_secret("GROQ_PAID_API_KEY", local_secrets),
         openrouter_api_key=_clean_secret("OPENROUTER_API_KEY", local_secrets),
         openrouter_paid_api_key=_clean_secret("OPENROUTER_PAID_API_KEY", local_secrets),
-        cerebras_api_key=_clean_secret("CEREBRAS_API_KEY", local_secrets),
-        cerebras_paid_api_key=_clean_secret("CEREBRAS_PAID_API_KEY", local_secrets),
-        mistral_api_key=_clean_secret("MISTRAL_API_KEY", local_secrets),
-        mistral_paid_api_key=_clean_secret("MISTRAL_PAID_API_KEY", local_secrets),
+        deepseek_paid_api_key=_clean_secret("DEEPSEEK_PAID_API_KEY", local_secrets),
         github_token=_clean_secret("GITHUB_TOKEN", local_secrets),
         turso_url=get_secret_or_env("TURSO_URL", local_secrets=local_secrets),
         turso_auth_token=get_secret_or_env("TURSO_KEY", local_secrets=local_secrets),

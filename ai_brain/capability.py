@@ -42,7 +42,7 @@ def is_small_capacity_model(model: AIModelSpec) -> bool:
 def is_deliberate_reasoning_model(model: AIModelSpec) -> bool:
     """Erkennt bewusst gründliche Deep-Reasoning-Modelle (Carbon/Argon/Opus/o3/DeepSeek-R1/Deep-Agent)."""
     slug = _model_slug(model)
-    if "deepseek-r1" in slug and "distill" not in slug:
+    if ("deepseek-r1" in slug or "deepseek-reasoner" in slug) and "distill" not in slug:
         return True
     return model.is_deep_agent or any(tok in slug for tok in _DELIBERATE_TOKENS)
 
@@ -95,6 +95,14 @@ def _score_named_family_capability(slug: str) -> float | None:
         if "gpt-5" in slug:
             return 94.5
         return 86.0
+    if "deepseek-v4-pro" in slug:
+        return 93.5
+    if "deepseek-flash" in slug or "deepseek-v4" in slug:
+        return 88.5
+    if "deepseek-reasoner" in slug:
+        return 89.5
+    if "deepseek-chat" in slug:
+        return 86.5
     if "deepseek-r1" in slug and "distill" not in slug and _extract_effective_params_b(slug) is None:
         return 89.5
     if "deepseek-v3" in slug:

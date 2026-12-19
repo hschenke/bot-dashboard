@@ -1,4 +1,4 @@
-"""Automatische Modell- & Tool-Erkennung (Gemini API, OpenRouter/Groq, Builtins & Manifest)."""
+"""Automatische Modell- & Tool-Erkennung (Gemini API, OpenRouter/Groq/DeepSeek, Builtins & Manifest)."""
 
 from __future__ import annotations
 
@@ -439,6 +439,62 @@ def _discover_openrouter_paid_models(api_key: str) -> list[AIModelSpec]:
     return specs[:6]
 
 
+_DEEPSEEK_SKIP_PARTS = ("embedding", "tts", "whisper", "audio", "image")
+
+
+def _build_deepseek_model_spec(mid: str) -> AIModelSpec | None:
+    """Builds a Paid-Only AIModelSpec for a direct DeepSeek API model."""
+    clean_mid = (mid or "").strip()
+    low = clean_mid.lower()
+    if not clean_mid or any(skip in low for skip in _DEEPSEEK_SKIP_PARTS):
+        return None
+    if is_preview_or_experimental_model(clean_mid):
+        return None
+    safe_id = _build_safe_discovered_id("deepseek/", clean_mid, "DeepSeek-Modell-ID")
+    if not safe_id:
+        return None
+    return AIModelSpec(
+        id=safe_id,
+        name=f"DeepSeek: {clean_mid}"[:120],
+        provider=ModelProvider.OPENAI_COMPATIBLE,
+        model_id=clean_mid,
+        tier_hint=BrainTier.PAID,
+        is_free=False,
+        free_quota_period="none",
+        requires_api_key=True,
+        api_key_env="DEEPSEEK_PAID_API_KEY",
+        paid_api_key_env="DEEPSEEK_PAID_API_KEY",
+        base_url="https://api.deepseek.com/v1",
+        supports_structured_output=True,
+        supports_google_search=False,
+        supports_url_context=False,
+        max_rpm=60,
+        source="auto_discovered",
+        origin_apps=["deepseek-paid-discovery"],
+        notes="Paid-Modell über DeepSeek API (`allow_paid=True`).",
+    )
+
+
+def _discover_deepseek_models(api_key: str) -> list[AIModelSpec]:
+    """Discovers available Paid-Only models from the official DeepSeek API."""
+    status, _, _, body = safe_http_request(
+        "GET",
+        "https://api.deepseek.com/v1/models",
+        headers={**API_HEADERS, "Authorization": f"Bearer {api_key}"},
+        timeout_seconds=10.0,
+        max_bytes=1_000_000,
+    )
+    if status != 200 or not body:
+        return []
+    specs: list[AIModelSpec] = []
+    for entry in _parse_data_entries_resilient(body):
+        spec = _build_deepseek_model_spec(str(entry.get("id") or ""))
+        if spec is not None:
+            specs.append(spec)
+    specs.sort(key=lambda m: (estimate_model_capability(m), m.id), reverse=True)
+    return specs[:12]
+
+
 def _sync_remote_manifest(
     repo: BrainRepository,
     manifest_url: str,
@@ -805,6 +861,16 @@ def auto_sync_catalog(
             _collect(_discover_openrouter_paid_models(or_paid_key), limit=6)
         except Exception as exc:
             warnings.append(f"OpenRouter Paid-Discovery: {exc}")
+
+    ds_paid_key = secrets.resolve_key("DEEPSEEK_PAID_API_KEY")
+    if include_paid and ds_paid_key:
+        sources.append("deepseek-paid")
+        if on_progress:
+            on_progress(0.54, "Frage DeepSeek Paid-Modelle ab...")
+        try:
+            _collect(_discover_deepseek_models(ds_paid_key), limit=8)
+        except Exception as exc:
+            warnings.append(f"DeepSeek Paid-Discovery: {exc}")
 
     if manifest_url.strip():
         sources.append("remote-manifest")
