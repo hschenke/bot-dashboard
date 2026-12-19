@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ from pydantic import BaseModel
 from ai_brain.enums import ModelProvider
 from ai_brain.exceptions import BrainProviderError
 from ai_brain.models import AIModelSpec, BrainCitation, BrainSecrets
-from ai_brain.pricing import resolve_model_token_costs
+from ai_brain.pricing import resolve_deepseek_cache_hit_cost_per_1m, resolve_model_token_costs
 from ai_brain.rate_limiter import LlmRateLimiter, get_global_rate_limiter
 from ai_brain.security import sanitize_display_url
 from ai_brain.thinking import next_fallback_generation_config
@@ -301,6 +302,35 @@ def infer_usage_provider(model: AIModelSpec) -> str:
     return "openai_compat"
 
 
+def _compute_paid_call_cost_usd(
+    model: AIModelSpec,
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    cached_input_tokens: int = 0,
+    at_utc: datetime.datetime | None = None,
+) -> float:
+    """Computes USD cost for a paid call, accounting for DeepSeek off-peak and cache hits."""
+    effective_utc = at_utc or datetime.datetime.now(datetime.UTC)
+    in_rate, out_rate = resolve_model_token_costs(model, at_utc=effective_utc)
+    if (
+        model.provider in {ModelProvider.GOOGLE_GEMINI, ModelProvider.GEMINI_DEEP_AGENT}
+        and "gemini-4-" not in model.model_id.lower()
+        and input_tokens > _LONG_CONTEXT_THRESHOLD_TOKENS
+    ):
+        in_rate *= 2.0
+        out_rate *= 1.5
+    cached_t = min(input_tokens, max(0, cached_input_tokens))
+    cache_hit_rate = resolve_deepseek_cache_hit_cost_per_1m(model, at_utc=effective_utc)
+    if cache_hit_rate is not None and cached_t > 0:
+        miss_t = max(0, input_tokens - cached_t)
+        return max(
+            0.0,
+            (cached_t * cache_hit_rate + miss_t * in_rate + output_tokens * out_rate) / 1_000_000.0,
+        )
+    return max(0.0, (input_tokens * in_rate + output_tokens * out_rate) / 1_000_000.0)
+
+
 def record_llm_usage(
     model: AIModelSpec,
     *,
@@ -308,6 +338,8 @@ def record_llm_usage(
     output_tokens: int,
     allow_paid: bool,
     thought_tokens: int = 0,
+    cached_input_tokens: int = 0,
+    at_utc: datetime.datetime | None = None,
 ) -> None:
     """Akkumuliert Token-Verbrauch, USD-Kosten und Einzel-Event für den aktuellen Thread."""
     in_t = max(0, int(input_tokens))
@@ -316,17 +348,18 @@ def record_llm_usage(
     _USAGE_LOCAL.in_tokens = int(getattr(_USAGE_LOCAL, "in_tokens", 0)) + in_t
     _USAGE_LOCAL.out_tokens = int(getattr(_USAGE_LOCAL, "out_tokens", 0)) + out_t
     _USAGE_LOCAL.thought_tokens = int(getattr(_USAGE_LOCAL, "thought_tokens", 0)) + thought_t
-    call_cost = 0.0
+    call_cost = (
+        _compute_paid_call_cost_usd(
+            model,
+            input_tokens=in_t,
+            output_tokens=out_t,
+            cached_input_tokens=cached_input_tokens,
+            at_utc=at_utc,
+        )
+        if allow_paid
+        else 0.0
+    )
     if allow_paid:
-        in_rate, out_rate = resolve_model_token_costs(model)
-        if (
-            model.provider in {ModelProvider.GOOGLE_GEMINI, ModelProvider.GEMINI_DEEP_AGENT}
-            and "gemini-4-" not in model.model_id.lower()
-            and in_t > _LONG_CONTEXT_THRESHOLD_TOKENS
-        ):
-            in_rate *= 2.0
-            out_rate *= 1.5
-        call_cost = max(0.0, (in_t * in_rate + out_t * out_rate) / 1_000_000.0)
         _USAGE_LOCAL.cost_usd = float(getattr(_USAGE_LOCAL, "cost_usd", 0.0)) + call_cost
     events = getattr(_USAGE_LOCAL, "events", None)
     if not isinstance(events, list):
@@ -1163,11 +1196,16 @@ class UnifiedLLMRunner:
         out_tok = _safe_int_attr(usage, "completion_tokens", "output_tokens") or max(1, len(content) // 4)
         details = usage.get("completion_tokens_details")
         thought_tok = _safe_int_attr(details, "reasoning_tokens") if isinstance(details, dict) else 0
+        prompt_details = usage.get("prompt_tokens_details")
+        cached_in_tok = _safe_int_attr(usage, "prompt_cache_hit_tokens") or (
+            _safe_int_attr(prompt_details, "cached_tokens") if isinstance(prompt_details, dict) else 0
+        )
         record_llm_usage(
             model,
             input_tokens=in_tok,
             output_tokens=out_tok,
             allow_paid=allow_paid,
             thought_tokens=thought_tok,
+            cached_input_tokens=cached_in_tok,
         )
         return content

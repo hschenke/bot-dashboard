@@ -54,6 +54,7 @@ _KNOWN_TOKEN_RATES_PER_1M: tuple[tuple[str, tuple[float, float]], ...] = (
     ("qwen-qwq-32b", (0.29, 0.59)),
     ("qwen3-32b", (0.29, 0.59)),
     ("deepseek-v4-pro", (1.32, 3.96)),
+    ("deepseek-v4.1-flash", (0.30, 1.20)),
     ("deepseek-v4-flash", (0.30, 1.20)),
     ("deepseek-flash", (0.30, 1.20)),
     ("deepseek-reasoner", (0.55, 2.19)),
@@ -71,6 +72,25 @@ _FLASH_3X_INTRO_KEYS = frozenset(
     {"gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash", "gemini-3.9-flash"}
 )
 _FLASH_3X_STANDARD_RATES = (1.50, 7.50)
+
+_DEEPSEEK_PEAK_WEEKLY_HOURS = 35.0
+_WEEKLY_HOURS = 168.0
+_DEEPSEEK_OFFPEAK_FACTOR = 0.5
+_DEEPSEEK_WEEKLY_AVG_FACTOR = (
+    _DEEPSEEK_PEAK_WEEKLY_HOURS + (_WEEKLY_HOURS - _DEEPSEEK_PEAK_WEEKLY_HOURS) * _DEEPSEEK_OFFPEAK_FACTOR
+) / _WEEKLY_HOURS
+_DEEPSEEK_CACHE_HIT_PEAK_PER_1M: tuple[tuple[str, float], ...] = (
+    ("deepseek-v4-pro", 0.044),
+    ("deepseek-v4.1-flash", 0.006),
+    ("deepseek-v4-flash", 0.006),
+    ("deepseek-flash", 0.006),
+    ("deepseek-reasoner", 0.14),
+    ("deepseek-chat", 0.07),
+)
+_DEEPSEEK_FALLBACK_PRO_RATES = (1.32, 3.96)
+_DEEPSEEK_FALLBACK_FLASH_RATES = (0.30, 1.20)
+_DEEPSEEK_FALLBACK_PRO_CACHE_HIT = 0.044
+_DEEPSEEK_FALLBACK_FLASH_CACHE_HIT = 0.006
 
 # Realistische Referenzgröße pro typischer Bot-Abfrage (3.000 Input + 1.000 Output Tokens = 4k Tokens).
 TYPICAL_QUERY_INPUT_TOKENS = 3000
@@ -97,7 +117,10 @@ __all__ = [
     "format_cost_per_query",
     "format_model_budget_label",
     "infer_model_is_free",
+    "is_deepseek_peak_utc",
+    "is_direct_deepseek_model",
     "is_small_capacity_model",
+    "resolve_deepseek_cache_hit_cost_per_1m",
     "resolve_model_token_costs",
 ]
 
@@ -117,10 +140,71 @@ def _resolve_known_token_rates(
     return None
 
 
+def is_deepseek_peak_utc(at_utc: datetime.datetime | None = None) -> bool:
+    """Returns True during DeepSeek peak UTC hours (Mon-Fri 01-04 & 06-10 UTC)."""
+    if at_utc is None:
+        dt = datetime.datetime.now(datetime.UTC)
+    elif at_utc.tzinfo is None:
+        dt = at_utc.replace(tzinfo=datetime.UTC)
+    else:
+        dt = at_utc.astimezone(datetime.UTC)
+    return dt.weekday() < 5 and (1 <= dt.hour < 4 or 6 <= dt.hour < 10)
+
+
+def is_direct_deepseek_model(model: AIModelSpec) -> bool:
+    """Returns True for direct DeepSeek API models (excluding OpenRouter routes)."""
+    mid_low = model.id.strip().lower()
+    base_low = (model.base_url or "").lower()
+    if mid_low.startswith("or/") or "openrouter.ai" in base_low:
+        return False
+    return (
+        mid_low.startswith("deepseek/")
+        or "api.deepseek.com" in base_low
+        or model.api_key_env.strip().upper() in {"DEEPSEEK_API_KEY", "DEEPSEEK_PAID_API_KEY"}
+        or model.paid_api_key_env.strip().upper() == "DEEPSEEK_PAID_API_KEY"
+    )
+
+
+def _deepseek_rate_factor(at_utc: datetime.datetime | None) -> float:
+    if at_utc is None:
+        return _DEEPSEEK_WEEKLY_AVG_FACTOR
+    return 1.0 if is_deepseek_peak_utc(at_utc) else _DEEPSEEK_OFFPEAK_FACTOR
+
+
+def _resolve_deepseek_fallback_rates(slug: str) -> tuple[float, float]:
+    if _PAID_ONLY_PRO_RE.search(slug):
+        return _DEEPSEEK_FALLBACK_PRO_RATES
+    return _DEEPSEEK_FALLBACK_FLASH_RATES
+
+
+def resolve_deepseek_cache_hit_cost_per_1m(
+    model: AIModelSpec,
+    *,
+    at_utc: datetime.datetime | None = None,
+) -> float | None:
+    """Returns USD/1M for DeepSeek prompt cache hits, or None if not applicable."""
+    if not is_direct_deepseek_model(model) or model.input_cost_per_1m is not None:
+        return None
+    slug = f"{model.id} {model.model_id}".lower()
+    base_hit: float | None = None
+    for key, rate in _DEEPSEEK_CACHE_HIT_PEAK_PER_1M:
+        if key in slug:
+            base_hit = rate
+            break
+    if base_hit is None:
+        base_hit = (
+            _DEEPSEEK_FALLBACK_PRO_CACHE_HIT
+            if _PAID_ONLY_PRO_RE.search(slug)
+            else _DEEPSEEK_FALLBACK_FLASH_CACHE_HIT
+        )
+    return round(base_hit * _deepseek_rate_factor(at_utc), 6)
+
+
 def resolve_model_token_costs(
     model: AIModelSpec,
     *,
     as_of: datetime.date | None = None,
+    at_utc: datetime.datetime | None = None,
 ) -> tuple[float, float]:
     """Ermittelt (Input-USD/1M, Output-USD/1M) aus explizitem Wert, Preistabelle oder Tier-Heuristik."""
     if model.input_cost_per_1m is not None or model.output_cost_per_1m is not None:
@@ -132,9 +216,15 @@ def resolve_model_token_costs(
     if "gemma-" in slug:
         return 0.0, 0.0
 
-    known = _resolve_known_token_rates(slug, as_of=as_of)
-    if known is not None:
-        return known
+    direct_ds = is_direct_deepseek_model(model)
+    base = _resolve_known_token_rates(slug, as_of=as_of)
+    if base is None and (direct_ds or "deepseek" in slug):
+        base = _resolve_deepseek_fallback_rates(slug)
+    if base is not None:
+        if direct_ds:
+            factor = _deepseek_rate_factor(at_utc)
+            return round(base[0] * factor, 4), round(base[1] * factor, 4)
+        return base
 
     if "flash-lite" in slug:
         return 0.25, 1.25

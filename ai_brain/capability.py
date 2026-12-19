@@ -95,7 +95,7 @@ def _score_named_family_capability(slug: str) -> float | None:
         if "gpt-5" in slug:
             return 94.5
         return 86.0
-    if "deepseek-v4-pro" in slug:
+    if "deepseek-v4-pro" in slug or ("deepseek" in slug and _PRO_WORD_RE.search(slug)):
         return 93.5
     if "deepseek-flash" in slug or "deepseek-v4" in slug:
         return 88.5

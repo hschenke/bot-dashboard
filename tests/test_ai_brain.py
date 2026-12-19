@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -6373,10 +6374,18 @@ def test_deepseek_paid_discovery_pricing_capability_and_runner(
     assert ds_flash.paid_api_key_env == "DEEPSEEK_PAID_API_KEY"
     assert ds_flash.base_url == "https://api.deepseek.com/v1"
 
-    assert resolve_model_token_costs(ds_flash) == (0.30, 1.20)
-    assert resolve_model_token_costs(ds_pro) == (1.32, 3.96)
-    assert estimate_cost_per_query_usd(ds_flash) <= 0.025
-    assert estimate_cost_per_query_usd(ds_pro) <= 0.025
+    peak_utc = datetime.datetime(2026, 12, 21, 2, 0, tzinfo=datetime.UTC)
+    offpeak_utc = datetime.datetime(2026, 12, 21, 18, 0, tzinfo=datetime.UTC)
+    assert resolve_model_token_costs(ds_flash, at_utc=peak_utc) == (0.30, 1.20)
+    assert resolve_model_token_costs(ds_pro, at_utc=peak_utc) == (1.32, 3.96)
+    assert resolve_model_token_costs(ds_flash, at_utc=offpeak_utc) == (0.15, 0.60)
+    assert resolve_model_token_costs(ds_pro, at_utc=offpeak_utc) == (0.66, 1.98)
+    avg_flash = resolve_model_token_costs(ds_flash)
+    avg_pro = resolve_model_token_costs(ds_pro)
+    assert 0.15 < avg_flash[0] < 0.30 and 0.60 < avg_flash[1] < 1.20
+    assert 0.66 < avg_pro[0] < 1.32 and 1.98 < avg_pro[1] < 3.96
+    assert estimate_cost_per_query_usd(ds_flash) < 0.002
+    assert estimate_cost_per_query_usd(ds_pro) < 0.006
     assert infer_model_is_free("deepseek/deepseek-flash") is False
     assert estimate_model_capability(ds_pro) > estimate_model_capability(ds_flash)
     assert is_deliberate_reasoning_model(ds_flash.model_copy(update={"model_id": "deepseek-reasoner"})) is True
@@ -6540,3 +6549,151 @@ def test_storage_migration_removes_cerebras_mistral_and_keeps_openrouter(tmp_pat
     assert migrated.get_model("or/mistralai/mistral-small-free") is not None
     assert migrated.get_meta("providers_deepseek_v1") == "1"
     migrated.close()
+
+
+def test_deepseek_peak_offpeak_cache_hit_and_variant_slugs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ai_brain.capability import estimate_model_capability
+    from ai_brain.llm_runner import (
+        UnifiedLLMRunner,
+        pop_usage_snapshot,
+        record_llm_usage,
+        reset_usage_accumulator,
+    )
+    from ai_brain.pricing import (
+        is_deepseek_peak_utc,
+        is_direct_deepseek_model,
+        resolve_deepseek_cache_hit_cost_per_1m,
+        resolve_model_token_costs,
+    )
+
+    # Peak windows: Mon-Fri 01:00-04:00 & 06:00-10:00 UTC
+    peak_samples = (
+        datetime.datetime(2026, 12, 21, 1, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2026, 12, 21, 3, 59, tzinfo=datetime.UTC),
+        datetime.datetime(2026, 12, 25, 6, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2026, 12, 25, 9, 59, tzinfo=datetime.UTC),
+    )
+    offpeak_samples = (
+        datetime.datetime(2026, 12, 21, 0, 59, tzinfo=datetime.UTC),
+        datetime.datetime(2026, 12, 21, 4, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2026, 12, 21, 5, 59, tzinfo=datetime.UTC),
+        datetime.datetime(2026, 12, 21, 10, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2026, 12, 21, 20, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2026, 12, 19, 2, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2026, 12, 20, 8, 0, tzinfo=datetime.UTC),
+    )
+    assert all(is_deepseek_peak_utc(ts) for ts in peak_samples)
+    assert all(not is_deepseek_peak_utc(ts) for ts in offpeak_samples)
+
+    peak_ts = peak_samples[0]
+    offpeak_ts = offpeak_samples[4]
+
+    def _ds_spec(mid: str) -> AIModelSpec:
+        return AIModelSpec(
+            id=f"deepseek/{mid}",
+            name=f"DeepSeek: {mid}",
+            provider=ModelProvider.OPENAI_COMPATIBLE,
+            model_id=mid,
+            tier_hint=BrainTier.PAID,
+            is_free=False,
+            api_key_env="DEEPSEEK_PAID_API_KEY",
+            paid_api_key_env="DEEPSEEK_PAID_API_KEY",
+            base_url="https://api.deepseek.com/v1",
+        )
+
+    for flash_mid in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "deepseek-v4"):
+        spec = _ds_spec(flash_mid)
+        assert resolve_model_token_costs(spec, at_utc=peak_ts) == (0.30, 1.20)
+        assert resolve_model_token_costs(spec, at_utc=offpeak_ts) == (0.15, 0.60)
+        assert estimate_model_capability(spec) == 88.5
+
+    for pro_mid in ("deepseek-v4.1-pro", "deepseek-pro"):
+        spec = _ds_spec(pro_mid)
+        assert resolve_model_token_costs(spec, at_utc=peak_ts) == (1.32, 3.96)
+        assert resolve_model_token_costs(spec, at_utc=offpeak_ts) == (0.66, 1.98)
+        assert estimate_model_capability(spec) == 93.5
+
+    or_ds = AIModelSpec(
+        id="or/deepseek/deepseek-r1",
+        name="OpenRouter DeepSeek R1",
+        provider=ModelProvider.OPENAI_COMPATIBLE,
+        model_id="deepseek/deepseek-r1",
+        tier_hint=BrainTier.PAID,
+        is_free=False,
+        api_key_env="OPENROUTER_API_KEY",
+        paid_api_key_env="OPENROUTER_PAID_API_KEY",
+        base_url="https://openrouter.ai/api/v1",
+    )
+    assert is_direct_deepseek_model(or_ds) is False
+    assert resolve_deepseek_cache_hit_cost_per_1m(or_ds, at_utc=peak_ts) is None
+    assert resolve_model_token_costs(or_ds, at_utc=peak_ts) == (0.55, 2.19)
+    assert resolve_model_token_costs(or_ds, at_utc=offpeak_ts) == (0.55, 2.19)
+
+    ds_flash = _ds_spec("deepseek-flash")
+    assert resolve_deepseek_cache_hit_cost_per_1m(ds_flash, at_utc=peak_ts) == 0.006
+    assert resolve_deepseek_cache_hit_cost_per_1m(ds_flash, at_utc=offpeak_ts) == 0.003
+
+    reset_usage_accumulator()
+    record_llm_usage(
+        ds_flash,
+        input_tokens=1000,
+        output_tokens=500,
+        cached_input_tokens=800,
+        allow_paid=True,
+        at_utc=peak_ts,
+    )
+    snap_peak = pop_usage_snapshot()
+    expected_peak = (800 * 0.006 + 200 * 0.30 + 500 * 1.20) / 1_000_000.0
+    assert snap_peak.cost_usd == pytest.approx(expected_peak, abs=1e-6)
+
+    reset_usage_accumulator()
+    record_llm_usage(
+        ds_flash,
+        input_tokens=1000,
+        output_tokens=500,
+        cached_input_tokens=800,
+        allow_paid=True,
+        at_utc=offpeak_ts,
+    )
+    snap_offpeak = pop_usage_snapshot()
+    assert snap_offpeak.cost_usd == pytest.approx(expected_peak * 0.5, abs=1e-6)
+
+    runner = UnifiedLLMRunner(BrainSecrets(deepseek_paid_api_key="sk-ds-live"))
+    usage_payloads = [
+        {
+            "prompt_tokens": 1000,
+            "completion_tokens": 500,
+            "prompt_cache_hit_tokens": 800,
+            "prompt_cache_miss_tokens": 200,
+        },
+        {
+            "prompt_tokens": 1000,
+            "completion_tokens": 500,
+            "prompt_tokens_details": {"cached_tokens": 800},
+        },
+    ]
+    recorded_cached: list[int] = []
+    orig_record = record_llm_usage
+
+    def _spy_record(model: AIModelSpec, **kwargs: Any) -> None:
+        recorded_cached.append(int(kwargs.get("cached_input_tokens", 0)))
+        orig_record(model, **kwargs, at_utc=peak_ts)
+
+    monkeypatch.setattr("ai_brain.llm_runner.record_llm_usage", _spy_record)
+    call_idx = {"n": 0}
+
+    def _fake_chat_http(method: str, url: str, **_kw: Any) -> tuple[int, str, str, bytes]:
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        resp = {"choices": [{"message": {"content": "OK"}}], "usage": usage_payloads[idx]}
+        return 200, url, "application/json", json.dumps(resp).encode("utf-8")
+
+    monkeypatch.setattr("ai_brain.llm_runner.safe_http_request", _fake_chat_http)
+    for _ in range(2):
+        reset_usage_accumulator()
+        runner.run_text(ds_flash, "Ping", allow_paid=True, strict_paid_key=True)
+        snap = pop_usage_snapshot()
+        assert snap.cost_usd == pytest.approx(expected_peak, abs=1e-6)
+    assert recorded_cached == [800, 800]
