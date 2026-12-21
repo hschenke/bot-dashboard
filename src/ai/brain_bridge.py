@@ -34,6 +34,7 @@ def build_brain_secrets(settings: AppSettings) -> BrainSecrets:
 def create_dashboard_brain(
     settings: AppSettings,
     *,
+    caller: str = "",
     genai_client: Any = None,
 ) -> AIWebsearchBrain:
     """Erstellt die authentifizierte Dashboard-Admin-Instanz auf Basis von Turso Cloud oder SQLite."""
@@ -59,6 +60,7 @@ def create_dashboard_brain(
     return AIWebsearchBrain.for_dashboard(
         repository=repo,
         secrets=build_brain_secrets(settings),
+        caller=caller,
         genai_client=genai_client,
         vault_passphrase=settings.brain_secret_key or turso_key,
         explicit_vault_key=settings.brain_secret_key,

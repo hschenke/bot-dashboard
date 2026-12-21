@@ -29,6 +29,7 @@ from src.security.ssrf_guard import DnsResolver, validate_safe_external_url
 
 logger = logging.getLogger(__name__)
 _GITHUB_URL_REPO_RE = re.compile(r"^/([^/]+)/([^/]+?)(?:\.git)?/?$")
+_BUILTIN_EXCLUDED_APPS: frozenset[str] = frozenset({"alert_bot", "alert-bot"})
 
 
 def normalize_url_key(url: str) -> str:
@@ -93,6 +94,8 @@ def _is_excluded_app(
         return True
 
     repo_name = norm_repo.rsplit("/", 1)[-1] if "/" in norm_repo else ""
+    if app_id.lower() in _BUILTIN_EXCLUDED_APPS or repo_name in _BUILTIN_EXCLUDED_APPS:
+        return True
     for raw_ex in settings.excluded_apps:
         ex = raw_ex.strip().lower()
         if not ex:

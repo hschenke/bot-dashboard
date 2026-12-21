@@ -23,11 +23,13 @@ from src.ui.fleet_cache import (
 from src.ui.styles import inject_global_styles
 from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache, mark_ai_ui_cache_stale
 from src.ui.views.ai_view import render_ai_view
+from src.ui.views.alerts_view import render_alerts_view
 from src.ui.views.db_view import render_db_view
 from src.ui.views.overview_view import render_overview_view
 
 _NAV_PAGES: tuple[tuple[str, str, str], ...] = (
     ("dashboard", "📡", "Dashboard"),
+    ("alerts", "🔔", "Alerts"),
     ("db", "🗄️", "Turso DB"),
     ("ai", "🧠", "AI-Brain"),
 )
@@ -49,15 +51,32 @@ def _sync_page_query_params(page_key: str) -> None:
         for param in ("db_tab", "db_view_tabs"):
             if param in st.query_params:
                 del st.query_params[param]
+    if page_key != "alerts":
+        for param in ("alert_tab", "alerts_view_tabs", "view", "event_id"):
+            if param in st.query_params:
+                del st.query_params[param]
 
 
-def _resolve_active_page() -> str:
+def _resolve_active_page(role: AuthRole = AuthRole.ADMIN) -> str:
     """Liest die aktive Seite aus `session_state` oder beim F5-Neuladen aus `?page=...`."""
+    if role == AuthRole.READONLY:
+        tok = str(st.session_state.get("auth_token", "") or st.query_params.get("token", "") or "")
+        if tok.startswith("ro:events:") or str(st.query_params.get("event_id", "") or "").strip():
+            st.session_state["active_page"] = "alerts"
+            return "alerts"
     current = st.session_state.get("active_page")
     if current in _NAV_VALID_KEYS:
         return str(current)
     url_page = str(st.query_params.get("page", "") or "").strip().lower()
-    resolved = url_page if url_page in _NAV_VALID_KEYS else "dashboard"
+    if url_page in _NAV_VALID_KEYS:
+        resolved = url_page
+    elif (
+        str(st.query_params.get("view", "") or "").strip().lower() in {"events", "new"}
+        or str(st.query_params.get("event_id", "") or "").strip()
+    ):
+        resolved = "alerts"
+    else:
+        resolved = "dashboard"
     st.session_state["active_page"] = resolved
     return resolved
 
@@ -155,7 +174,7 @@ def run_streamlit_app() -> None:
         return repo_holder["repo"]
 
     try:
-        selected_page = _resolve_active_page()
+        selected_page = _resolve_active_page(role)
         _sync_page_query_params(selected_page)
 
         with st.sidebar:
@@ -180,7 +199,17 @@ def run_streamlit_app() -> None:
 
                     clear_auth_cookie(settings)
                     invalidate_ai_ui_cache()
-                    for param in ("page", "tab", "db_tab", "ai_brain_tabs", "db_view_tabs"):
+                    for param in (
+                        "page",
+                        "tab",
+                        "db_tab",
+                        "alert_tab",
+                        "view",
+                        "event_id",
+                        "ai_brain_tabs",
+                        "db_view_tabs",
+                        "alerts_view_tabs",
+                    ):
                         if param in st.query_params:
                             del st.query_params[param]
                     st.session_state.pop("active_page", None)
@@ -189,6 +218,10 @@ def run_streamlit_app() -> None:
 
         if selected_page == "ai":
             render_ai_view(settings, role=role)
+            return
+
+        if selected_page == "alerts":
+            render_alerts_view(settings, role=role)
             return
 
         coordinator = FleetCheckCoordinator(settings)

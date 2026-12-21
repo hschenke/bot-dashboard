@@ -1,0 +1,117 @@
+"""Integrated Alerts page with 3 sub-tabs matching standalone Alert-Bot 1:1."""
+
+from __future__ import annotations
+
+import streamlit as st
+
+from src.__version__ import __version__
+from src.alerts.settings import AlertSettings, load_alert_settings
+from src.alerts.storage.repository import SqlAlertRepository, create_alert_repository
+from src.alerts.worker.dispatcher import AlertWorkDispatcher
+from src.config.settings import AppSettings
+from src.domain.enums import AuthRole
+from src.ui.task_overlay import render_tab_url_sync_bridge
+from src.ui.views.alerts_active_tab import render_active_alerts_tab
+from src.ui.views.alerts_formatters import (
+    ALERT_TAB_ACTIVE,
+    ALERT_TAB_HISTORY,
+    ALERT_TAB_LABELS,
+    ALERT_TAB_NEW,
+    ALERT_TAB_SLUGS,
+)
+from src.ui.views.alerts_history_tab import render_alerts_history_tab
+from src.ui.views.alerts_new_tab import render_new_alert_tab
+
+_SLUG_TO_LABEL: dict[str, str] = dict(zip(ALERT_TAB_SLUGS, ALERT_TAB_LABELS, strict=True))
+
+
+@st.cache_resource
+def _create_cached_alert_repository(
+    app_version: str,  # noqa: ARG001
+    alert_settings: AlertSettings,
+) -> SqlAlertRepository:
+    return create_alert_repository(alert_settings)
+
+
+@st.cache_resource
+def _create_cached_alert_dispatcher(
+    app_version: str,  # noqa: ARG001
+    alert_settings: AlertSettings,
+) -> AlertWorkDispatcher:
+    dispatcher = AlertWorkDispatcher(alert_settings)
+    dispatcher.ensure_scheduler_active()
+    return dispatcher
+
+
+def _get_shared_alert_repository(alert_settings: AlertSettings) -> SqlAlertRepository:
+    repo = _create_cached_alert_repository(__version__, alert_settings)
+    if not isinstance(repo, SqlAlertRepository):
+        _create_cached_alert_repository.clear()
+        repo = _create_cached_alert_repository(__version__, alert_settings)
+    return repo
+
+
+def _get_shared_alert_dispatcher(alert_settings: AlertSettings) -> AlertWorkDispatcher:
+    dispatcher = _create_cached_alert_dispatcher(__version__, alert_settings)
+    if not isinstance(dispatcher, AlertWorkDispatcher):
+        _create_cached_alert_dispatcher.clear()
+        dispatcher = _create_cached_alert_dispatcher(__version__, alert_settings)
+    return dispatcher
+
+
+def _resolve_default_alert_tab() -> str:
+    raw = str(
+        st.query_params.get("alert_tab")
+        or st.query_params.get("alerts_view_tabs")
+        or ""
+    ).strip()
+    if raw.lower() in _SLUG_TO_LABEL:
+        return _SLUG_TO_LABEL[raw.lower()]
+    if raw in ALERT_TAB_LABELS:
+        return raw
+    legacy_view = str(st.query_params.get("view", "") or "").strip().lower()
+    if legacy_view == "events" or str(st.query_params.get("event_id", "") or "").strip():
+        return ALERT_TAB_HISTORY
+    if legacy_view == "new":
+        return ALERT_TAB_NEW
+    return ALERT_TAB_ACTIVE
+
+
+def _open_alert_tabs() -> tuple[object, ...]:
+    default_tab = _resolve_default_alert_tab()
+    try:
+        return tuple(st.tabs(list(ALERT_TAB_LABELS), default=default_tab, key="alerts_view_tabs"))
+    except TypeError:
+        try:
+            return tuple(st.tabs(list(ALERT_TAB_LABELS), key="alerts_view_tabs"))
+        except TypeError:
+            return tuple(st.tabs(list(ALERT_TAB_LABELS)))
+
+
+def _is_readonly_events_link(role: AuthRole) -> bool:
+    if role != AuthRole.READONLY:
+        return False
+    token = str(st.session_state.get("auth_token", "") or st.query_params.get("token", "") or "")
+    return token.startswith("ro:events:") or bool(st.query_params.get("event_id"))
+
+
+def render_alerts_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> None:
+    """Renders the integrated Alerts page with Active Alerts, New Alert, and Alert History tabs."""
+    st.header("🔔 Alerts")
+    alert_settings = load_alert_settings(dashboard_settings=settings)
+    repository = _get_shared_alert_repository(alert_settings)
+    dispatcher = _get_shared_alert_dispatcher(alert_settings)
+
+    if _is_readonly_events_link(role):
+        render_alerts_history_tab(repository, role=role, settings=settings)
+        return
+
+    tab_active, tab_new, tab_history = _open_alert_tabs()
+    with tab_active:
+        render_active_alerts_tab(repository, dispatcher, role)
+    with tab_new:
+        render_new_alert_tab(alert_settings, repository, dispatcher, role)
+    with tab_history:
+        render_alerts_history_tab(repository, role=role, settings=settings)
+
+    render_tab_url_sync_bridge("alert_tab", list(ALERT_TAB_SLUGS))

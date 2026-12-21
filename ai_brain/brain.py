@@ -329,6 +329,7 @@ class AIWebsearchBrain:
         repository: BrainRepository,
         secrets: BrainSecrets | None = None,
         *,
+        caller: str = "",
         genai_client: Any = None,
         rate_limiter: LlmRateLimiter | None = None,
         vault_passphrase: str = "",
@@ -338,6 +339,7 @@ class AIWebsearchBrain:
         return cls(
             repository=repository,
             secrets=secrets,
+            caller=caller,
             genai_client=genai_client,
             rate_limiter=rate_limiter,
             vault_passphrase=vault_passphrase,

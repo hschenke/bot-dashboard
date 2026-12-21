@@ -167,7 +167,7 @@ def render_db_view(
     )
 
     configured = [s for s in snapshots if s.db_check.is_configured]
-    unconfigured = [s for s in snapshots if not s.db_check.is_configured]
+    unconfigured = [s for s in snapshots if not s.db_check.is_configured and not s.spec.is_integrated]
 
     if not configured:
         st.info(

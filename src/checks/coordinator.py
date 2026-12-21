@@ -15,7 +15,7 @@ from src.checks.github_probe import (
 )
 from src.checks.streamlit_discovery import StreamlitCloudDiscovery
 from src.checks.url_probe import SafeUrlProbe
-from src.config.settings import AppSettings
+from src.config.settings import AppSettings, resolve_env_app_overrides
 from src.domain.enums import HealthStatus, WorkflowRunState
 from src.domain.exceptions import ProbeError
 from src.domain.models import (
@@ -258,6 +258,27 @@ class FleetCheckCoordinator:
         )
         return msg, self.check_single_app(snapshot.spec, repository=repository)
 
+    def _build_integrated_db_specs(self) -> tuple[ManagedAppSpec, ...]:
+        """Liefert integrierte Module (z. B. Alert-Bot) mit eigenständiger Turso-DB für die Turso-DB-Ansicht."""
+        overrides = resolve_env_app_overrides("alert_bot")
+        turso_url = overrides.get("turso_url", "").strip()
+        turso_key = overrides.get("turso_auth_token", "").strip()
+        if not turso_url or not turso_key:
+            return ()
+        return (
+            ManagedAppSpec(
+                app_id="alert_bot",
+                title="Alert-Bot",
+                streamlit_url="",
+                github_repo=self._settings.dashboard_repo,
+                turso_url=turso_url,
+                turso_auth_token=turso_key,
+                description="Integrated Alerts module (standalone Turso DB)",
+                icon="🔔",
+                is_integrated=True,
+            ),
+        )
+
     def check_single_app(
         self,
         spec: ManagedAppSpec,
@@ -266,6 +287,41 @@ class FleetCheckCoordinator:
         cached_workflows: tuple[WorkflowRunSummary, ...] | None = None,
     ) -> AppFleetSnapshot:
         """Prüft URL, alle Non-CI GitHub Actions Worker und optionale DB einer einzelnen App."""
+        checked_at = _utc_now_iso()
+        if spec.is_integrated:
+            url_res = UrlCheckResult(
+                app_id=spec.app_id,
+                target_url="",
+                health_endpoint_url="",
+                status=HealthStatus.ONLINE,
+                http_status_code=200,
+                latency_ms=0,
+                is_streamlit_awake=True,
+                health_endpoint_ok=True,
+                message="Integrated module",
+                checked_at=checked_at,
+            )
+            wf_checks: tuple[WorkflowRunSummary, ...] = ()
+            wf_primary = aggregate_workflow_summaries(spec, wf_checks)
+            db_res = self._db_inspector.inspect_bot_database(spec)
+            overall = (
+                db_res.status
+                if db_res.is_configured and db_res.status in {HealthStatus.OFFLINE, HealthStatus.DEGRADED}
+                else HealthStatus.ONLINE
+            )
+            snapshot = AppFleetSnapshot(
+                spec=spec,
+                overall_status=overall,
+                url_check=url_res,
+                workflow_check=wf_primary,
+                workflow_checks=wf_checks,
+                db_check=db_res,
+                checked_at=checked_at,
+            )
+            if repository is not None:
+                repository.record_snapshot(snapshot)
+            return snapshot
+
         url_res = self._url_probe.check_app_url(spec)
         if cached_workflows is not None:
             wf_checks = cached_workflows
@@ -280,7 +336,7 @@ class FleetCheckCoordinator:
             workflow_check=wf_primary,
             workflow_checks=wf_checks,
             db_check=db_res,
-            checked_at=_utc_now_iso(),
+            checked_at=checked_at,
         )
         if repository is not None:
             repository.record_snapshot(snapshot)
@@ -304,12 +360,17 @@ class FleetCheckCoordinator:
         *,
         refresh_apps: bool = True,
     ) -> list[AppFleetSnapshot]:
-        """Prüft alle dynamisch erkannten Apps parallel und speichert optional das Protokoll."""
-        specs = self.resolve_apps(refresh=refresh_apps)
-        if not specs:
+        """Prüft alle dynamisch erkannten Apps plus integrierte DB-Module parallel."""
+        discovered = list(self.resolve_apps(refresh=refresh_apps))
+        seen_ids = {spec.app_id for spec in discovered}
+        for int_spec in self._build_integrated_db_specs():
+            if int_spec.app_id not in seen_ids:
+                discovered.append(int_spec)
+                seen_ids.add(int_spec.app_id)
+        if not discovered:
             return []
-        with ThreadPoolExecutor(max_workers=len(specs)) as pool:
-            snapshots = list(pool.map(lambda spec: self.check_single_app(spec, None), specs))
+        with ThreadPoolExecutor(max_workers=len(discovered)) as pool:
+            snapshots = list(pool.map(lambda spec: self.check_single_app(spec, None), discovered))
         if repository is not None:
             for snap in snapshots:
                 repository.record_snapshot(snap)

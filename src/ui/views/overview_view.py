@@ -52,15 +52,16 @@ def render_overview_view(
     role: AuthRole = AuthRole.READONLY,
 ) -> None:
     """Rendert die mobile-first Dashboard-Übersicht mit Top-Buttons & interaktiven App-Karten."""
+    external_snapshots = [s for s in snapshots if not s.spec.is_integrated]
     st.title("Holli Dashboard")
-    action = _render_action_buttons(snapshots, role)
+    action = _render_action_buttons(external_snapshots, role)
     if action == "check_all":
         run_check_all_action(coordinator, repository)
     elif action == "wake_all":
-        run_wake_all_action(snapshots, coordinator, repository)
+        run_wake_all_action(external_snapshots, coordinator, repository)
     render_feedback_banner()
 
-    if not snapshots:
+    if not external_snapshots:
         err_hint = (
             getattr(coordinator, "last_discovery_error", "")
             or str(st.session_state.get("fleet_discovery_error", "") or "")
@@ -80,11 +81,11 @@ def render_overview_view(
     )
     st.caption(
         format_freshness_caption(
-            latest_snapshot_checked_at(snapshots),
+            latest_snapshot_checked_at(external_snapshots),
             is_revalidating=swr_active,
         )
     )
-    for idx, snap in enumerate(snapshots):
+    for idx, snap in enumerate(external_snapshots):
         render_app_card(snap, coordinator, repository, role, idx)
     render_instant_overlay_bridge()
     render_live_status_poller(snapshots, coordinator, enable_steady=True)

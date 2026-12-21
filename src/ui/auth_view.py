@@ -80,6 +80,25 @@ def clear_auth_cookie(settings: AppSettings | None = None) -> None:
     schedule_storage_sync("clear")
 
 
+def switch_to_admin_login(settings: AppSettings | None = None) -> None:
+    """Clears Read-Only session/token state so the next render displays the Admin login form."""
+    clear_auth_cookie(settings)
+    for param in ("event_id", "view", "alert_tab", "alerts_view_tabs", "page"):
+        if param in st.query_params:
+            del st.query_params[param]
+    st.session_state.pop("active_page", None)
+    st.session_state["just_logged_out"] = True
+
+
+def go_to_start_page(settings: AppSettings | None = None) -> None:
+    """Clears Read-Only email deep-link state and returns to the Dashboard start screen."""
+    clear_auth_cookie(settings)
+    for param in ("event_id", "view", "alert_tab", "alerts_view_tabs", "page"):
+        if param in st.query_params:
+            del st.query_params[param]
+    st.session_state.pop("active_page", None)
+
+
 def _try_authenticate_from_url(settings: AppSettings) -> AuthRole | None:
     url_token = str(st.query_params.get("token", "")).strip()
     if not url_token:

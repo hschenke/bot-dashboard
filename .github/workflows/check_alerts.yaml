@@ -1,0 +1,71 @@
+name: Run Alert-Bot Background Watcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      rule_id:
+        description: "Optional rule ID for an immediate single-rule check (empty = all due rules)"
+        required: false
+        default: ""
+        type: string
+      force:
+        description: "Force check regardless of next_check_at schedule"
+        required: false
+        default: "false"
+        type: string
+  schedule:
+    # Automatic cloud schedule (every 15 minutes).
+    - cron: "*/15 * * * *"
+
+jobs:
+  alert-watcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements-worker.txt"
+
+      - name: Install worker dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-worker.txt
+
+      - name: Run due alert checks
+        env:
+          PYTHONUNBUFFERED: "1"
+          TARGET_RULE_ID: ${{ inputs.rule_id }}
+          FORCE_CHECK: ${{ inputs.force }}
+          WORKER_ID: "gh-run-${{ github.run_id }}"
+          ALERT_BOT_TURSO_URL: ${{ secrets.ALERT_BOT_TURSO_URL }}
+          ALERT_BOT_TURSO_KEY: ${{ secrets.ALERT_BOT_TURSO_KEY }}
+          BRAIN_TURSO_URL: ${{ secrets.BRAIN_TURSO_URL }}
+          BRAIN_TURSO_KEY: ${{ secrets.BRAIN_TURSO_KEY }}
+          BRAIN_SECRET_KEY: ${{ secrets.BRAIN_SECRET_KEY }}
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_KEY: ${{ secrets.TURSO_KEY }}
+          AI_BRAIN_KEY: ${{ secrets.AI_BRAIN_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM || 'Alert Bot <onboarding@resend.dev>' }}
+          ALERT_BOT_EMAIL_FROM: ${{ secrets.ALERT_BOT_EMAIL_FROM }}
+          APP_PASSWORD: ${{ secrets.APP_PASSWORD }}
+          STREAMLIT_APP_URL: ${{ secrets.STREAMLIT_APP_URL }}
+        run: |
+          if [ -n "$TARGET_RULE_ID" ]; then
+            python -m src.alerts.worker.cli_worker --rule-id "$TARGET_RULE_ID" --force
+          elif [ "$FORCE_CHECK" = "true" ]; then
+            python -m src.alerts.worker.cli_worker --max-rules 30 --force
+          else
+            python -m src.alerts.worker.cli_worker --max-rules 30
+          fi

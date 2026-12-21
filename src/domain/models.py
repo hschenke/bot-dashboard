@@ -25,6 +25,7 @@ class ManagedAppSpec:
     turso_auth_token: str = field(default="", repr=False)
     description: str = ""
     icon: str = ""
+    is_integrated: bool = False
 
     @property
     def has_turso_credentials(self) -> bool:

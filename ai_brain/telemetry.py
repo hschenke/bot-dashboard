@@ -51,12 +51,14 @@ def normalize_caller_label(raw: str) -> str:
 
 def detect_caller_app(*, explicit_caller: str = "", is_admin: bool = False) -> str:
     """Erkennt automatisch, welche App (`Alert-Bot`, `News-Bot`, `Research-Bot`, `Dashboard`) zugreift."""
+    explicit_label = normalize_caller_label(explicit_caller)
+    if explicit_label:
+        return explicit_label
     if is_admin:
         return "Dashboard"
-    for raw_explicit in (explicit_caller, os.getenv("BRAIN_CALLER", "")):
-        label = normalize_caller_label(raw_explicit)
-        if label:
-            return label
+    env_label = normalize_caller_label(os.getenv("BRAIN_CALLER", ""))
+    if env_label:
+        return env_label
 
     candidates = (
         os.getenv("GITHUB_REPOSITORY", ""),

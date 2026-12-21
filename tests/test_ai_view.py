@@ -395,10 +395,10 @@ def test_app_sidebar_has_three_pages_ai_brain_and_divider_before_logout(
     assert not at.exception
 
     sidebar_labels = [b.label for b in at.sidebar.button]
-    assert sidebar_labels == ["Dashboard", "Turso DB", "AI-Brain", "Abmelden"]
+    assert sidebar_labels == ["Dashboard", "Alerts", "Turso DB", "AI-Brain", "Abmelden"]
     assert "System & Historie" not in sidebar_labels
     assert "KI-View" not in sidebar_labels
-    assert [b.proto.icon for b in at.sidebar.button] == ["📡", "🗄️", "🧠", "🚪"]
+    assert [b.proto.icon for b in at.sidebar.button] == ["📡", "🔔", "🗄️", "🧠", "🚪"]
     assert at.sidebar.button[0].proto.type == "primary"
     # Trennlinie (st.divider) unterhalb von AI-Brain vor Abmelden vorhanden
     assert len(at.sidebar.divider) == 1

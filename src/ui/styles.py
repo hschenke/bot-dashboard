@@ -909,6 +909,54 @@ body:has(.st-key-ai_task_overlay) #ai-brain-global-backdrop .ai-instant-card { d
     border-radius: 14px !important; padding: 1.15rem 1.35rem !important;
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7) !important; pointer-events: all !important;
 }
+/* Alert-Bot compact 4-card KPI bar (fits cleanly on phones in one row) */
+.ab-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    max-width: 420px;
+    width: 100%;
+    margin: 0.15rem 0 0.4rem 0;
+}
+.ab-kpi-card {
+    background: rgba(30, 41, 59, 0.55);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 8px;
+    padding: 5px 6px;
+    text-align: center;
+    min-width: 0;
+}
+.ab-kpi-label {
+    font-size: 0.72rem;
+    font-weight: 500;
+    color: #94a3b8;
+    line-height: 1.15;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ab-kpi-value {
+    font-size: 1.1rem;
+    font-weight: 600;
+    color: #f8fafc;
+    line-height: 1.25;
+    margin-top: 1px;
+    font-variant-numeric: tabular-nums;
+}
+@media (max-width: 480px) {
+    .ab-kpi-grid { gap: 5px; }
+    .ab-kpi-card { padding: 4px 3px; border-radius: 6px; }
+    .ab-kpi-label { font-size: 0.65rem; }
+    .ab-kpi-value { font-size: 1rem; }
+}
+/* Nested Check Logs expander inside Alert cards */
+div[data-testid="stExpander"] div[data-testid="stExpander"] {
+    border-radius: 8px !important;
+    border-color: rgba(148, 163, 184, 0.16) !important;
+    background: rgba(30, 41, 59, 0.35) !important;
+    margin-top: 0.35rem !important;
+    margin-bottom: 0 !important;
+}
 </style>
 """
 
