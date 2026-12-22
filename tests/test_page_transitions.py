@@ -24,9 +24,10 @@ from src.ui.alerts_cache import (
 from src.ui.app import _NAV_PAGES
 from src.ui.nav_transition import (
     PAGE_SHELL_META,
-    _build_shell_script,
+    _build_bridge_payload,
     render_page_skeleton_html,
 )
+from src.ui.nav_transition_js import NAV_BRIDGE_JS
 from src.ui.research_cache import (
     get_cached_orchestrator_preview,
     get_cached_research_snapshot,
@@ -48,18 +49,21 @@ def test_nav_transition_shell_metadata_skeleton_and_modern_css() -> None:
         assert "inert" in markup
         assert 'aria-hidden="true"' in markup
 
-    script = _build_shell_script("dashboard")
-    assert "st-key-nav_page_" in script
-    assert "bot-page-marker" in script
-    assert "stException" in script
-    assert "bot-nav-transition-shell" in script
-    assert "bot-nav-streaming" in script
-    assert "MutationObserver" in script
-    assert "aria-expanded" in script
-    assert 'button[aria-label*="Collapse"]' in script
-    assert "getBoundingClientRect().width > 0" in script
+    payload = _build_bridge_payload("dashboard")
+    assert payload["activePage"] == "dashboard"
+    assert set(nav_keys).issubset(payload["meta"].keys())
+
+    assert "st-key-nav_page_" in NAV_BRIDGE_JS
+    assert "bot-page-marker" in NAV_BRIDGE_JS
+    assert "stException" in NAV_BRIDGE_JS
+    assert "bot-nav-transition-shell" in NAV_BRIDGE_JS
+    assert "bot-nav-streaming" in NAV_BRIDGE_JS
+    assert "MutationObserver" in NAV_BRIDGE_JS
+    assert 'button[aria-label="Collapse sidebar"][aria-expanded="true"]' in NAV_BRIDGE_JS
+    assert "getBoundingClientRect().width > 0" in NAV_BRIDGE_JS
 
     assert "#bot-nav-transition-shell" in _STATIC_CSS
+    assert ".bot-dash-nav-bridge" in _STATIC_CSS
     assert "@media (prefers-reduced-motion: no-preference)" in _STATIC_CSS
     assert "@media (forced-colors: active)" in _STATIC_CSS
     assert "forced-color-adjust: none" in _STATIC_CSS

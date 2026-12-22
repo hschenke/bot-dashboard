@@ -845,7 +845,8 @@ div[data-testid="stTable"],
 div[data-testid="stTable"] > div { overflow-x: auto !important; max-width: 100% !important; }
 
 /* Unsichtbare Auth-Storage-Bridge & Overlay-Container ohne Layout-Abstand */
-div[data-testid="stElementContainer"]:has(.bot-dash-auth-bridge) {
+div[data-testid="stElementContainer"]:has(.bot-dash-auth-bridge),
+div[data-testid="stElementContainer"]:has(.bot-dash-nav-bridge) {
     display: none !important; margin: 0 !important; padding: 0 !important; height: 0 !important;
 }
 @keyframes botDashLoginReveal {

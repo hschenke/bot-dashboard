@@ -1,3 +1,3 @@
 """Versionsinformation nach Semantic Versioning."""
 
-__version__ = "0.50.1"
+__version__ = "0.50.2"
