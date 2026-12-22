@@ -98,6 +98,8 @@ class ExecutionMode(StrEnum):
 
     SINGLE = "single"
     DUAL_MERGE = "dual_merge"
+    FANOUT = "fanout"
+    MASTER_MERGE = "master_merge"
 
 
 class ModelPreference(StrEnum):

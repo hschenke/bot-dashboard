@@ -126,6 +126,8 @@ class TaskProfileSpec(BaseModel):
     paid_execution_mode: ExecutionMode = ExecutionMode.SINGLE
     thinking_level: str = ""
     paid_thinking_level: str = ""
+    fanout_count: int = Field(default=3, ge=1, le=6)
+    native_grounding_bonus: bool = False
     search: SearchPolicySpec = Field(default_factory=SearchPolicySpec)
 
     @field_validator("task_id", mode="before")
@@ -193,6 +195,7 @@ class AppProfileSpec(BaseModel):
     description: str = Field(default="", max_length=240)
     app_version: str = Field(default="", max_length=32)
     installed_brain_version: str = Field(default="", max_length=32)
+    is_builtin: bool = False
     tasks: list[TaskProfileSpec] = Field(default_factory=list, max_length=24)
     overrides: dict[str, TaskOverrideSpec] = Field(default_factory=dict)
     updated_at: str = Field(default="", max_length=64)

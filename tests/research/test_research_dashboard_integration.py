@@ -92,3 +92,31 @@ def test_research_view_apptest_renders_all_four_tabs_and_drafts() -> None:
     assert not at.exception
     assert len(at.tabs) >= 4
     assert any("Model Drafts & Merge Details (3/3)" in exp.label for exp in at.expander)
+
+
+def test_research_bot_profile_is_builtin_with_fanout_and_master_merge() -> None:
+    from ai_brain import ExecutionMode
+    from src.research.brain_client import (
+        TASK_MASTER_MERGE,
+        TASK_MODEL_DRAFT,
+        TASK_SEARCH,
+        build_research_bot_profile,
+    )
+
+    profile = build_research_bot_profile()
+    assert profile.is_builtin is True
+    assert [t.task_id for t in profile.tasks] == [TASK_SEARCH, TASK_MODEL_DRAFT, TASK_MASTER_MERGE]
+
+    search_task = profile.get_task(TASK_SEARCH)
+    draft_task = profile.get_task(TASK_MODEL_DRAFT)
+    merge_task = profile.get_task(TASK_MASTER_MERGE)
+    assert search_task is not None and search_task.search.enabled is True
+    assert draft_task is not None
+    assert draft_task.free_execution_mode == ExecutionMode.FANOUT
+    assert draft_task.paid_execution_mode == ExecutionMode.FANOUT
+    assert draft_task.fanout_count == 3
+    assert draft_task.native_grounding_bonus is True
+    assert draft_task.search.enabled is False
+    assert merge_task is not None
+    assert merge_task.free_execution_mode == ExecutionMode.MASTER_MERGE
+    assert merge_task.paid_execution_mode == ExecutionMode.MASTER_MERGE

@@ -16,17 +16,43 @@ _PERMANENT_BAD_STATUSES: frozenset[ProbeStatus] = frozenset(
 )
 
 
-def _has_key_for_lane(model: AIModelSpec, secrets: BrainSecrets, *, use_paid: bool) -> bool:
+def _env_has_lane(model: AIModelSpec, configured_envs: frozenset[str], *, use_paid: bool) -> bool:
+    if use_paid:
+        if model.paid_api_key_env and model.paid_api_key_env in configured_envs:
+            return True
+        if model.api_key_env and model.api_key_env in configured_envs:
+            return True
+        return model.provider == ModelProvider.GOOGLE_GEMINI and (
+            "GEMINI_PAID_API_KEY" in configured_envs or "GEMINI_API_KEY" in configured_envs
+        )
+    if model.api_key_env and model.api_key_env in configured_envs:
+        return True
+    return model.provider == ModelProvider.GOOGLE_GEMINI and (
+        "GEMINI_FREE_API_KEY" in configured_envs or "GEMINI_API_KEY" in configured_envs
+    )
+
+
+def _has_key_for_lane(
+    model: AIModelSpec,
+    secrets: BrainSecrets | None,
+    *,
+    use_paid: bool,
+    configured_envs: frozenset[str] | None = None,
+) -> bool:
     if not model.requires_api_key:
         return True
-    if use_paid:
-        key, _ = secrets.resolve_paid_only_key_with_env(model)
-        if key:
-            return True
-        fallback_key, _ = secrets.resolve_model_key_with_env(model, allow_paid=True)
-        return bool(fallback_key)
-    key, _ = secrets.resolve_model_key_with_env(model, allow_paid=False)
-    return bool(key)
+    if secrets is not None:
+        if use_paid:
+            key, _ = secrets.resolve_paid_only_key_with_env(model)
+            if key:
+                return True
+            fallback_key, _ = secrets.resolve_model_key_with_env(model, allow_paid=True)
+            return bool(fallback_key)
+        key, _ = secrets.resolve_model_key_with_env(model, allow_paid=False)
+        return bool(key)
+    if configured_envs is None:
+        return True
+    return _env_has_lane(model, configured_envs, use_paid=use_paid)
 
 
 def _is_healthy_for_lane(model: AIModelSpec, *, use_paid: bool) -> bool:
@@ -64,10 +90,11 @@ def _model_family_key(model: AIModelSpec) -> str:
 def _build_ranked_candidates(
     models: Sequence[AIModelSpec],
     seq: TierSequenceConfig,
-    secrets: BrainSecrets,
+    secrets: BrainSecrets | None = None,
     *,
     tier: BrainTier,
     max_cost_per_query_usd: float | None = None,
+    configured_envs: frozenset[str] | None = None,
 ) -> list[tuple[AIModelSpec, bool]]:
     by_id = {m.id: m for m in models}
     allow_paid = tier == BrainTier.PAID
@@ -96,14 +123,19 @@ def _build_ranked_candidates(
             continue
         if allow_paid:
             use_paid = (not model.is_free) or (
-                model.id in seq.paid_model_sequence and _has_key_for_lane(model, secrets, use_paid=True)
+                model.id in seq.paid_model_sequence
+                and _has_key_for_lane(model, secrets, use_paid=True, configured_envs=configured_envs)
             )
             if use_paid and max_cost_per_query_usd is not None and exceeds_query_cost_limit(
                 model, max_cost_per_query_usd
             ):
                 continue
-            if not _has_key_for_lane(model, secrets, use_paid=use_paid):
-                if use_paid and model.is_free and _has_key_for_lane(model, secrets, use_paid=False):
+            if not _has_key_for_lane(model, secrets, use_paid=use_paid, configured_envs=configured_envs):
+                if (
+                    use_paid
+                    and model.is_free
+                    and _has_key_for_lane(model, secrets, use_paid=False, configured_envs=configured_envs)
+                ):
                     use_paid = False
                 else:
                     continue
@@ -111,7 +143,7 @@ def _build_ranked_candidates(
             if not model.is_free:
                 continue
             use_paid = False
-            if not _has_key_for_lane(model, secrets, use_paid=False):
+            if not _has_key_for_lane(model, secrets, use_paid=False, configured_envs=configured_envs):
                 continue
         if not _is_healthy_for_lane(model, use_paid=use_paid):
             continue
@@ -166,13 +198,14 @@ def _round_robin_diverse_pick(
 def select_diverse_models(
     models: Sequence[AIModelSpec],
     seq: TierSequenceConfig,
-    secrets: BrainSecrets,
+    secrets: BrainSecrets | None = None,
     *,
     tier: BrainTier,
     count: int = 3,
     pinned_model_ids: Sequence[str] = (),
     pinned_merger_id: str = "",
     max_cost_per_query_usd: float | None = None,
+    configured_envs: frozenset[str] | None = None,
 ) -> tuple[list[tuple[AIModelSpec, bool]], list[tuple[AIModelSpec, bool]], list[str]]:
     """Selects up to `count` diverse healthy models plus ordered structured-output merger candidates."""
     target = max(1, min(int(count), 6))
@@ -183,6 +216,7 @@ def select_diverse_models(
         secrets,
         tier=tier,
         max_cost_per_query_usd=max_cost_per_query_usd,
+        configured_envs=configured_envs,
     )
     cand_by_id = {m.id: (m, paid) for m, paid in candidates}
 

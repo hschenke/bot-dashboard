@@ -191,6 +191,7 @@ def build_alert_bot_app_profile() -> Any | None:
         icon=AI_BRAIN_APP_ICON,
         description=AI_BRAIN_APP_DESCRIPTION,
         app_version=__version__,
+        is_builtin=True,
         tasks=[search_task, escalated_task, eval_task],
     )
 

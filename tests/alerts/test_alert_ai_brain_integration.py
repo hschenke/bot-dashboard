@@ -755,6 +755,7 @@ class TestAlertBotAppProfileAndTaskRouting:
         assert profile.display_name == "Alert-Bot"
         assert profile.icon == "🚨"
         assert profile.app_version == __version__
+        assert profile.is_builtin is True
         assert [t.task_id for t in profile.tasks] == [
             TASK_ALERT_SEARCH,
             TASK_ALERT_SEARCH_ESCALATED,

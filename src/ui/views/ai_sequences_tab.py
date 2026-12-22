@@ -12,6 +12,7 @@ from ai_brain import (
     AppProfileSpec,
     BrainTier,
     ProbeStatus,
+    SecretStatusEntry,
     TierSequenceConfig,
     ToolSpec,
     estimate_dual_query_cost_usd,
@@ -158,12 +159,18 @@ def render_sequences_tab(
     sequences: dict[BrainTier, TierSequenceConfig] | None = None,
     app_profiles: list[AppProfileSpec] | None = None,
     latest_brain_version: str = "",
+    secret_statuses: list[SecretStatusEntry] | None = None,
 ) -> None:
     """Renders registered per-app task sequences and the global Default Fallback."""
     seqs = sequences if sequences is not None else brain.list_sequences()
     resolved_models = models if models is not None else brain.list_models()
     resolved_tools = tools if tools is not None else brain.list_tools()
     resolved_profiles = app_profiles if app_profiles is not None else brain.list_app_profiles()
+    configured_envs: frozenset[str] | None = (
+        frozenset(s.env_name for s in secret_statuses if s.is_configured) or None
+        if secret_statuses
+        else None
+    )
     models_map = {m.id: m for m in resolved_models}
     valid_m_ids = set(models_map)
     valid_t_ids = {t.id for t in resolved_tools}
@@ -182,6 +189,7 @@ def render_sequences_tab(
                 sequences=seqs,
                 latest_brain_version=latest_brain_version or BRAIN_VERSION,
                 is_admin=is_admin,
+                configured_envs=configured_envs,
             )
     else:
         st.info(

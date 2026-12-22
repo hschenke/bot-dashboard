@@ -90,7 +90,11 @@ from ai_brain.models import (
 )
 from ai_brain.optimizer import DEFAULT_TEST_QUERY, DEFAULT_TEST_URL, optimize_tier_sequences
 from ai_brain.pricing import exceeds_query_cost_limit
-from ai_brain.profile_resolver import apply_source_scope, normalize_source_scope
+from ai_brain.profile_resolver import (
+    apply_source_scope,
+    normalize_source_scope,
+    resolve_task_thinking_level,
+)
 from ai_brain.profiles import (
     AppProfileSpec,
     TaskOverrideSpec,
@@ -2618,7 +2622,10 @@ class AIWebsearchBrain:
             if enable_native_grounding
             else None
         )
-        gen_cfg = build_inference_generation_config(model, tier_enum, allow_paid=use_paid)
+        override_thinking = resolve_task_thinking_level(task_prof, tier_enum) if task_prof is not None else ""
+        gen_cfg = build_inference_generation_config(
+            model, tier_enum, allow_paid=use_paid, override_level=override_thinking
+        )
         if on_action is not None:
             on_action(f"Drafting with {model.name}...")
         reset_usage_accumulator()
@@ -2710,8 +2717,14 @@ class AIWebsearchBrain:
         task_prof = self._resolve_task_profile(task)
         task_tag = self._format_task_tag(task_prof, task)
         schema_name = getattr(schema_cls, "__name__", "Schema")
+        override_thinking = resolve_task_thinking_level(task_prof, tier_enum) if task_prof is not None else ""
         gen_cfg = build_inference_generation_config(
-            model, tier_enum, allow_paid=use_paid, structured=True, merge=True
+            model,
+            tier_enum,
+            allow_paid=use_paid,
+            structured=True,
+            merge=True,
+            override_level=override_thinking,
         )
         if on_action is not None:
             on_action(f"Merging drafts with {model.name}...")

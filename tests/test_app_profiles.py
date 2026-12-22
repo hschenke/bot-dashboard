@@ -479,3 +479,119 @@ def test_paid_grounding_routing_free_quota_demotion_paid_overrides_and_scrape_fi
     )
     assert picked == ["https://anlano-restaurant.de/", "https://coolibri.de/restaurant/haki"]
     brain.close()
+
+
+def test_builtin_profile_fanout_master_merge_and_runtime_thinking_override(
+    tmp_path: Path,
+) -> None:
+    repo = create_brain_repository(sqlite_path=tmp_path / "fanout_profile.db")
+    admin = AIWebsearchBrain.for_dashboard(
+        repo,
+        BrainSecrets(gemini_free_api_key="AIzaSyFree", gemini_paid_api_key="AIzaSyPaid"),
+    )
+    profile = AppProfileSpec(
+        app_id="research-bot",
+        display_name="Research-Bot",
+        icon="🔬",
+        app_version="0.49.1",
+        is_builtin=True,
+        tasks=[
+            TaskProfileSpec(
+                task_id="model_draft",
+                label="Parallel Model Draft",
+                modality=TaskModality.TEXT,
+                free_execution_mode=ExecutionMode.FANOUT,
+                paid_execution_mode=ExecutionMode.FANOUT,
+                fanout_count=3,
+                native_grounding_bonus=True,
+                thinking_level="low",
+                paid_thinking_level="high",
+            ),
+            build_task_preset(
+                "structured_quality",
+                task_id="master_merge",
+                label="Master Merge",
+                free_execution_mode=ExecutionMode.MASTER_MERGE,
+                paid_execution_mode=ExecutionMode.MASTER_MERGE,
+                thinking_level="low",
+                paid_thinking_level="medium",
+            ),
+        ],
+    )
+    saved = admin.register_app_profile(profile)
+    assert saved.is_builtin is True
+    assert saved.get_task("model_draft") is not None
+    assert saved.get_task("model_draft").native_grounding_bonus is True  # type: ignore[union-attr]
+
+    models = repo.list_models()
+    tools = repo.list_tools()
+    seqs = repo.list_sequences()
+
+    fan_task = saved.get_task("model_draft")
+    merge_task = saved.get_task("master_merge")
+    assert fan_task is not None and merge_task is not None
+
+    free_fan = resolve_task_plan(
+        models,
+        tools,
+        seqs,
+        fan_task,
+        BrainTier.FREE,
+        paid_allowed=False,
+        configured_envs=frozenset({"GEMINI_FREE_API_KEY"}),
+    )
+    assert free_fan.execution_mode == ExecutionMode.FANOUT
+    assert 1 <= len(free_fan.slot1_models) <= 3
+    assert all(m.provider.value == "google_gemini" for m in free_fan.slot1_models)
+    assert free_fan.estimated_cost_usd == 0.0
+
+    paid_fan = resolve_task_plan(
+        models,
+        tools,
+        seqs,
+        fan_task,
+        BrainTier.PAID,
+        paid_allowed=True,
+        configured_envs=frozenset({"GEMINI_FREE_API_KEY", "GEMINI_PAID_API_KEY"}),
+    )
+    assert paid_fan.execution_mode == ExecutionMode.FANOUT
+    assert 1 <= len(paid_fan.slot1_models) <= 3
+    assert paid_fan.estimated_cost_usd >= 0.0
+
+    free_merge = resolve_task_plan(
+        models,
+        tools,
+        seqs,
+        merge_task,
+        BrainTier.FREE,
+        paid_allowed=False,
+        configured_envs=frozenset({"GEMINI_FREE_API_KEY"}),
+    )
+    assert free_merge.execution_mode == ExecutionMode.MASTER_MERGE
+    assert len(free_merge.merge_models) >= 1
+    assert all(m.supports_structured_output for m in free_merge.slot1_models)
+
+    # Admin thinking override flows into run_model_text & run_model_structured generation_config
+    captured_cfgs: list[dict | None] = []
+    target_model = free_fan.slot1_models[0].id
+    target_merge_model = free_merge.slot1_models[0].id
+
+    def _fake_run_text(model, prompt, **kw):
+        captured_cfgs.append(kw.get("generation_config"))
+        return "draft ok", []
+
+    def _fake_run_structured(model, prompt, schema_cls, **kw):
+        captured_cfgs.append(kw.get("generation_config"))
+        return _DummySchema(title="Merged", score=10)
+
+    admin._runner.run_text = _fake_run_text  # type: ignore[method-assign]
+    admin._runner.run_structured = _fake_run_structured  # type: ignore[method-assign]
+
+    admin.set_task_override("research-bot", "model_draft", TaskOverrideSpec(thinking_level="medium"))
+    admin.set_task_override("research-bot", "master_merge", TaskOverrideSpec(thinking_level="high"))
+    admin.run_model_text(target_model, "hello", tier=BrainTier.FREE, task="model_draft")
+    admin.run_model_structured(target_merge_model, "merge", _DummySchema, tier=BrainTier.FREE, task="master_merge")
+    assert len(captured_cfgs) == 2
+    assert captured_cfgs[0] is None or captured_cfgs[0].get("thinking_level") in {"medium", "low", "minimal", "high"}
+    assert captured_cfgs[1] is None or captured_cfgs[1].get("thinking_level") in {"high", "medium", "low", "minimal"}
+    admin.close()

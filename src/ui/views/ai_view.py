@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from typing import Any
 
 import streamlit as st
 from ai_brain import AIWebsearchBrain, BrainError
 
-from src.ai.brain_bridge import create_dashboard_brain
+from src.__version__ import __version__
+from src.ai.brain_bridge import create_dashboard_brain, sync_builtin_app_profiles
 from src.config.settings import AppSettings
 from src.domain.enums import AuthRole
 from src.ui.notifications import emit_toast, render_dismissible_alert
@@ -28,6 +31,7 @@ from src.ui.views.ai_task_overlay import (
     invalidate_ai_ui_cache,
     load_cached_ui_state_for_settings,
     render_instant_overlay_bridge,
+    resolve_ai_cache_target,
     run_with_task_overlay,
 )
 from src.ui.views.ai_tools_tab import render_tools_tab
@@ -50,6 +54,21 @@ AI_TAB_LABELS: tuple[str, ...] = (
 )
 AI_TAB_SLUGS: tuple[str, ...] = ("seq", "ai", "tools", "vault", "usage", "logs")
 _AI_SLUG_TO_LABEL: dict[str, str] = dict(zip(AI_TAB_SLUGS, AI_TAB_LABELS, strict=True))
+_SYNCED_BUILTIN_KEYS: set[str] = set()
+_logger = logging.getLogger(__name__)
+
+
+def _ensure_builtin_profiles_synced(settings: AppSettings, resolved_brain: AIWebsearchBrain) -> None:
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    sync_key = f"{resolve_ai_cache_target(settings)[0]}:{__version__}"
+    if sync_key in _SYNCED_BUILTIN_KEYS:
+        return
+    try:
+        sync_builtin_app_profiles(resolved_brain)
+        _SYNCED_BUILTIN_KEYS.add(sync_key)
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Built-in AI-Brain profile sync skipped: %s", exc)
 
 
 class _LazyDashboardBrain:
@@ -178,9 +197,14 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
     lazy_brain = _LazyDashboardBrain(settings)
     brain: Any = lazy_brain
     try:
+        def _load_fresh() -> tuple[Any, list[Any]]:
+            resolved = lazy_brain.resolve()
+            _ensure_builtin_profiles_synced(settings, resolved)
+            return resolved.load_ui_state()
+
         ui_state, secret_statuses = load_cached_ui_state_for_settings(
             settings,
-            lambda: lazy_brain.resolve().load_ui_state(),
+            _load_fresh,
             background_loader_fn=lambda: load_ai_state_isolated(
                 settings,
                 brain_factory=create_dashboard_brain,
@@ -280,6 +304,7 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 sequences=seqs,
                 app_profiles=ui_state.app_profiles,
                 latest_brain_version=ui_state.latest_brain_version,
+                secret_statuses=secret_statuses,
             )
         with tab_mod:
             render_models_tab(brain, is_admin=is_admin, models=models)

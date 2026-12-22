@@ -19,6 +19,8 @@ from ai_brain import (
     ModelPreference,
     PaidSearchMode,
     ScrapeMode,
+    TaskModality,
+    TaskProfileSpec,
     build_task_preset,
 )
 
@@ -73,6 +75,7 @@ def build_research_bot_profile() -> AppProfileSpec:
             "native grounding bonus, and Chief-Editor master merge."
         ),
         app_version=__version__,
+        is_builtin=True,
         tasks=[
             build_task_preset(
                 "web_search",
@@ -88,22 +91,30 @@ def build_research_bot_profile() -> AppProfileSpec:
                     "max_pages_to_scrape": 3,
                 },
             ),
-            build_task_preset(
-                "grounded_ask",
+            TaskProfileSpec(
                 task_id=TASK_MODEL_DRAFT,
                 label="Parallel Model Draft",
-                description="Independent research draft generated in parallel by 3 diverse models.",
+                description=(
+                    "Independent research drafts generated in parallel by 3 diverse models "
+                    "with optional native grounding."
+                ),
+                modality=TaskModality.TEXT,
                 model_preference=ModelPreference.BALANCED,
+                free_execution_mode=ExecutionMode.FANOUT,
+                paid_execution_mode=ExecutionMode.FANOUT,
+                fanout_count=3,
+                native_grounding_bonus=True,
                 thinking_level="medium",
                 paid_thinking_level="high",
-                paid_execution_mode=ExecutionMode.SINGLE,
             ),
             build_task_preset(
                 "structured_quality",
                 task_id=TASK_MASTER_MERGE,
                 label="Master Merge",
                 description="Chief-Editor synthesis fusing all surviving drafts into one report.",
-                paid_execution_mode=ExecutionMode.SINGLE,
+                free_execution_mode=ExecutionMode.MASTER_MERGE,
+                paid_execution_mode=ExecutionMode.MASTER_MERGE,
+                thinking_level="low",
                 paid_thinking_level="medium",
             ),
         ],

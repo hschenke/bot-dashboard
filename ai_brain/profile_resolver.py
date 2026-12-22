@@ -17,6 +17,7 @@ from ai_brain.enums import (
     TaskModality,
     ToolSelectionMode,
 )
+from ai_brain.fanout import select_diverse_models
 from ai_brain.models import AIModelSpec, BrainSecrets, TierSequenceConfig, ToolSpec
 from ai_brain.optimizer import _demote_duplicate_model
 from ai_brain.pricing import estimate_cost_per_query_usd, estimate_dual_query_cost_usd
@@ -332,6 +333,7 @@ def resolve_task_plan(
     source_scope: SourceScope | str | None = None,
     usage_state: dict[str, Any] | None = None,
     secrets: BrainSecrets | None = None,
+    configured_envs: frozenset[str] | None = None,
     require_structured: bool = False,
 ) -> ResolvedTaskPlan:
     """Resolves a complete execution plan (slots, merge, tools, thinking, cost) for a task."""
@@ -340,6 +342,56 @@ def resolve_task_plan(
     eff_search = apply_source_scope(task.search.resolve_for_tier(allow_paid=eff_paid), source_scope)
     mode = task.paid_execution_mode if eff_paid else task.free_execution_mode
     thinking = resolve_task_thinking_level(task, BrainTier.PAID if eff_paid else BrainTier.FREE)
+
+    if mode in {ExecutionMode.FANOUT, ExecutionMode.MASTER_MERGE}:
+        target_tier = BrainTier.PAID if eff_paid else BrainTier.FREE
+        selected, mergers, _warns = select_diverse_models(
+            models,
+            seq,
+            secrets,
+            tier=target_tier,
+            count=task.fanout_count if mode == ExecutionMode.FANOUT else 1,
+            configured_envs=configured_envs,
+        )
+        if mode == ExecutionMode.FANOUT:
+            slot1 = [m for m, _ in selected]
+            slot1_paid = any(is_paid for _, is_paid in selected)
+            merge_cands: list[tuple[AIModelSpec, bool]] = []
+            est_cost = (
+                round(sum(estimate_cost_per_query_usd(m) for m, is_paid in selected if is_paid), 6)
+                if eff_paid
+                else 0.0
+            )
+        else:
+            slot1 = [m for m, _ in mergers]
+            slot1_paid = bool(mergers and mergers[0][1])
+            merge_cands = list(mergers)
+            est_cost = (
+                estimate_cost_per_query_usd(mergers[0][0])
+                if (eff_paid and mergers and mergers[0][1])
+                else 0.0
+            )
+        search_paid_ok = eff_paid and eff_search.paid_search in {PaidSearchMode.FREE_FIRST, PaidSearchMode.ON}
+        search_tools = select_tools_for_search_policy(
+            tools, seq, eff_search, allow_paid=search_paid_ok, usage_state=usage_state
+        )
+        extractors = _select_extractors(tools, seq, eff_search, allow_paid=eff_paid, usage_state=usage_state)
+        return ResolvedTaskPlan(
+            task=task,
+            tier=tier,
+            execution_mode=mode,
+            slot1_models=tuple(slot1),
+            slot1_paid=slot1_paid,
+            slot2_models=(),
+            slot2_paid=False,
+            merge_models=tuple(merge_cands),
+            search_tools=tuple(search_tools),
+            extractor_tools=tuple(extractors),
+            thinking_level=thinking,
+            effective_search=eff_search,
+            estimated_cost_usd=est_cost,
+            estimated_alt_mode_cost_usd=est_cost,
+        )
 
     free_cands = select_models_for_task(
         models, seq.slot1_model_sequence or seq.model_sequence, task,

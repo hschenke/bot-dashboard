@@ -1892,3 +1892,90 @@ def test_v045_app_profiles_sequencing_tab_and_override_roundtrip(
     at_adm2 = reset_btn.click().run(timeout=15)
     assert not at_adm2.exception
     assert not any("Customized" in e.label for e in at_adm2.tabs[0].expander)
+
+
+def test_v0491_builtin_app_profiles_and_research_fanout_sequencing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies Built-in badges, auto-sync, external update checks, and 3-model fan-out rendering."""
+    from ai_brain import BRAIN_VERSION, AppProfileSpec, build_task_preset
+    from src.ai.brain_bridge import create_dashboard_brain, sync_builtin_app_profiles
+    from src.alerts.detectors.brain_profile import build_alert_bot_app_profile
+    from src.config.settings import AppSettings
+    from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache
+    from streamlit.testing.v1 import AppTest
+
+    invalidate_ai_ui_cache()
+    db_file = tmp_path / "v0491_builtin_seq.db"
+    repo = create_brain_repository(sqlite_path=db_file)
+    repo.publish_latest_brain_version(BRAIN_VERSION)
+    old_alert = build_alert_bot_app_profile()
+    assert old_alert is not None
+    repo.save_app_profile(
+        old_alert.model_copy(update={"is_builtin": False, "installed_brain_version": "0.48.1"})
+    )
+    repo.save_app_profile(
+        AppProfileSpec(
+            app_id="youtube-upload-bot",
+            display_name="YouTube-Upload-Bot",
+            icon="🎬",
+            description="Video metadata extraction",
+            app_version="0.18.1",
+            installed_brain_version="0.44.2",
+            tasks=[
+                build_task_preset("video_analysis", task_id="video_metadata", label="Video Metadata"),
+            ],
+        )
+    )
+    repo.close()
+
+    with create_dashboard_brain(AppSettings(brain_sqlite_path=str(db_file))) as b:
+        b.set_secret("GEMINI_FREE_API_KEY", "AIzaSyFreeTestKey")
+        b.set_secret("GEMINI_PAID_API_KEY", "AIzaSyPaidTestKey")
+        synced = sync_builtin_app_profiles(b)
+        by_id = {p.app_id: p for p in synced}
+        assert by_id["alert-bot"].is_builtin is True
+        assert by_id["alert-bot"].installed_brain_version == BRAIN_VERSION
+        assert by_id["research-bot"].is_builtin is True
+        assert by_id["youtube-upload-bot"].is_builtin is False
+
+    monkeypatch.setenv("BRAIN_SQLITE_PATH", str(db_file))
+
+    def _app_admin() -> None:
+        import os
+
+        from src.config.settings import AppSettings
+        from src.domain.enums import AuthRole
+        from src.ui.views.ai_view import render_ai_view
+
+        render_ai_view(AppSettings(brain_sqlite_path=os.environ["BRAIN_SQLITE_PATH"]), role=AuthRole.ADMIN)
+
+    at = AppTest.from_function(_app_admin).run(timeout=15)
+    assert not at.exception
+    labels = [e.label for e in at.tabs[0].expander]
+    assert any("Alert-Bot" in lbl and "🧩 Built-in" in lbl and "Update available" not in lbl for lbl in labels)
+    assert any("Research-Bot" in lbl and "🧩 Built-in" in lbl and "Update available" not in lbl for lbl in labels)
+    assert any("YouTube-Upload-Bot" in lbl and "🟠 Update available" in lbl for lbl in labels)
+
+    alert_exp = next(e for e in at.tabs[0].expander if "Alert-Bot" in e.label)
+    assert not alert_exp.warning
+    assert not any(b.key == "ai_app_del_alert-bot" for b in alert_exp.button)
+
+    yt_exp = next(e for e in at.tabs[0].expander if "YouTube-Upload-Bot" in e.label)
+    assert any("Manage app" in w.value for w in yt_exp.warning)
+
+    res_exp = next(e for e in at.tabs[0].expander if "Research-Bot" in e.label)
+    assert not res_exp.warning
+    assert not any(b.key == "ai_app_del_research-bot" for b in res_exp.button)
+    res_html = "\n".join(m.value for m in res_exp.markdown)
+    assert "3-Model Fan-Out" in res_html
+    assert "🌐 Native Grounding" in res_html
+    assert "Master Merge" in res_html
+    assert "Parallel" in res_html
+    assert not any(s.key == "ai_task_cfg_research-bot_model_draft_mode" for s in res_exp.selectbox)
+    think_sel = next(s for s in res_exp.selectbox if s.key == "ai_task_cfg_research-bot_model_draft_think")
+    think_sel.set_value("low")
+    save_btn = next(b for b in res_exp.button if b.key == "ai_task_cfg_research-bot_model_draft_save")
+    at = save_btn.click().run(timeout=15)
+    assert not at.exception
+    assert any("Research-Bot" in e.label and "Customized" in e.label for e in at.tabs[0].expander)

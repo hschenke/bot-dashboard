@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
-from ai_brain import AIWebsearchBrain, BrainSecrets, create_brain_repository
+from ai_brain import (
+    BRAIN_VERSION,
+    AIWebsearchBrain,
+    AppProfileSpec,
+    BrainSecrets,
+    create_brain_repository,
+)
 
 from src.config.settings import PROJECT_ROOT, AppSettings
 
@@ -65,3 +72,37 @@ def create_dashboard_brain(
         vault_passphrase=settings.brain_secret_key or turso_key,
         explicit_vault_key=settings.brain_secret_key,
     )
+
+
+def _builtin_profile_needs_sync(existing: AppProfileSpec | None, target: AppProfileSpec) -> bool:
+    if existing is None:
+        return True
+    if not existing.is_builtin or existing.installed_brain_version != BRAIN_VERSION:
+        return True
+    if existing.app_version != target.app_version or existing.description != target.description:
+        return True
+    return existing.model_dump(mode="json", include={"tasks"}) != target.model_dump(mode="json", include={"tasks"})
+
+
+def sync_builtin_app_profiles(
+    brain: AIWebsearchBrain,
+    *,
+    existing_profiles: Sequence[AppProfileSpec] | None = None,
+) -> list[AppProfileSpec]:
+    """Ensures dashboard-integrated built-in app profiles stay up to date in Turso/SQLite."""
+    from src.alerts.detectors.brain_profile import build_alert_bot_app_profile
+    from src.research.brain_client import build_research_bot_profile
+
+    builtin_profiles = [
+        prof
+        for prof in (build_alert_bot_app_profile(), build_research_bot_profile())
+        if prof is not None
+    ]
+    current = list(existing_profiles) if existing_profiles is not None else brain.list_app_profiles()
+    existing_by_id = {p.app_id: p for p in current}
+    updated = False
+    for prof in builtin_profiles:
+        if _builtin_profile_needs_sync(existing_by_id.get(prof.app_id), prof):
+            brain.register_app_profile(prof)
+            updated = True
+    return brain.list_app_profiles() if updated else current
