@@ -259,25 +259,32 @@ class FleetCheckCoordinator:
         return msg, self.check_single_app(snapshot.spec, repository=repository)
 
     def _build_integrated_db_specs(self) -> tuple[ManagedAppSpec, ...]:
-        """Liefert integrierte Module (z. B. Alert-Bot) mit eigenständiger Turso-DB für die Turso-DB-Ansicht."""
-        overrides = resolve_env_app_overrides("alert_bot")
-        turso_url = overrides.get("turso_url", "").strip()
-        turso_key = overrides.get("turso_auth_token", "").strip()
-        if not turso_url or not turso_key:
-            return ()
-        return (
-            ManagedAppSpec(
-                app_id="alert_bot",
-                title="Alert-Bot",
-                streamlit_url="",
-                github_repo=self._settings.dashboard_repo,
-                turso_url=turso_url,
-                turso_auth_token=turso_key,
-                description="Integrated Alerts module (standalone Turso DB)",
-                icon="🔔",
-                is_integrated=True,
-            ),
+        """Returns integrated modules (Alert-Bot, Research-Bot) with standalone Turso DBs."""
+        integrated_defs: tuple[tuple[str, str, str, str], ...] = (
+            ("alert_bot", "Alert-Bot", "🔔", "Integrated Alerts module (standalone Turso DB)"),
+            ("research_bot", "Research-Bot", "🔬", "Integrated Research Orchestrator (standalone Turso DB)"),
         )
+        specs: list[ManagedAppSpec] = []
+        for app_id, title, icon, description in integrated_defs:
+            overrides = resolve_env_app_overrides(app_id)
+            turso_url = overrides.get("turso_url", "").strip()
+            turso_key = overrides.get("turso_auth_token", "").strip()
+            if not turso_url or not turso_key:
+                continue
+            specs.append(
+                ManagedAppSpec(
+                    app_id=app_id,
+                    title=title,
+                    streamlit_url="",
+                    github_repo=self._settings.dashboard_repo,
+                    turso_url=turso_url,
+                    turso_auth_token=turso_key,
+                    description=description,
+                    icon=icon,
+                    is_integrated=True,
+                )
+            )
+        return tuple(specs)
 
     def check_single_app(
         self,

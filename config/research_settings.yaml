@@ -1,0 +1,136 @@
+# Domain configuration for the integrated 3-Model Research Orchestrator.
+# Free and Paid share identical editorial rules; tier controls AI-Brain model/search eligibility.
+
+default_language: "de"
+default_depth: "free"
+default_report_format: "compact"
+max_concurrent_local_jobs: 4
+stale_job_timeout_minutes: 10
+
+orchestrator:
+  fanout_model_count: 3
+  pinned_model_ids: []
+  pinned_merger_model_id: ""
+  enable_native_grounding_bonus: true
+  shared_search_max_results: 8
+  shared_scrape_max_pages: 3
+  per_model_timeout_seconds: 90
+
+limits:
+  max_draft_chars_in_merge: 12000
+  max_evidence_chars_in_context: 10000
+  max_takeaways_count: 5
+
+style:
+  global_style_rules: |-
+    - Schreibe prägnant, direkt, sauber gegliedert und hochgradig faktenreich – null Fülltext, null Einleitungsfloskeln („In diesem Bericht..."), null Marketingsprache.
+    - KONKRETE DETAILFAKTEN HABEN VORRANG: Behalte harte, praxisrelevante Daten immer vollständig bei – insbesondere Bewertungen/Sterne (inkl. Anzahl/Plattform), konkrete Durchschnittspreise (€/$), echte Straßenadressen, Kennzahlen und anklickbare Links `[Titel](URL)`.
+    - ANTI-CHAOS & QUALITÄTSFILTER: Übernimm NIEMALS generische Suchseiten-Adressen (z. B. „Bereich Musterstraße 100 (Yelp)“) als Adresse einzelner Orte. Blähe Tabellen NIEMALS mit leeren `k. A.`-Füllzeilen auf – zeige lieber 5–8 sauber belegte Top-Einträge mit echten Bewertungen, Preisen, Adressen & Links.
+    - Strikte Redundanzfreiheit: Jeder Eintrag/Fakt steht klar an genau einer Stelle (Tabelle + einheitlicher Kurz-Steckbrief darunter), keine zerfaserte Mehrfach-Wiederholung.
+  format_override_rules: |-
+    - OBERSTE PRIORITÄT – NUTZERWUNSCH SCHLÄGT STANDARDSTRUKTUR: Prüfe Thema, Fokus-Hinweise und gewähltes Berichtsformat genau.
+    - TOP-X / RANKING- / EMPFEHLUNGS-ANFRAGEN (z. B. Top 10, die besten N, Restaurants/Hotels/Tools/Spots):
+      1. Starte ZWINGEND mit einer sauberen, sortierbaren Vergleichstabelle (5–6 kompakte Spalten) mit harten Kennzahlen UND anklickbaren Links (Name direkt als `[Name](URL)` verlinkt und/oder kompakte Spalte `Link` mit `[Web](URL)` / `[Maps](URL)`).
+      2. Einheitliche Zellenformate: Bewertung z. B. `4,6 ★ (173)`, Durchschnittspreis immer mit Währung (`~15 €` oder `12–20 €`), echte individuelle Straßenadresse.
+      3. Direkt unter der Tabelle: EIN einheitlicher Abschnitt `## Detail-Steckbriefe` mit 2–3 kompakten Stichpunkten pro Top-Eintrag.
+    - Wenn eine knappe Liste, Aufzählung, Stichpunktliste oder Kurzantwort verlangt wird, liefere AUSSCHLIESSLICH diese knappe Struktur ohne Vorwort oder Fazit.
+  compact_list_keywords:
+    - "knappe liste"
+    - "kurze liste"
+    - "nur eine liste"
+    - "nur liste"
+    - "nur als liste"
+    - "reine liste"
+    - "stichpunktliste"
+    - "nur stichpunkte"
+    - "knappe aufzählung"
+    - "short list"
+    - "brief list"
+    - "bullet list"
+    - "only a list"
+    - "concise list"
+  include_sources_section: true
+  sources_heading_de: "## Quellen"
+  sources_heading_en: "## Sources"
+
+report_formats:
+  compact:
+    label: "⚡ Compact"
+    instructions: |-
+      Erstelle einen straffen, glasklar gegliederten und detailstarken Bericht:
+      - Starte bei Vergleichen/Rankings/Orten direkt mit einer kompakten, sortierbaren Vergleichstabelle (Name anklickbar verlinkt + Bewertung, Ø-Preis in €, echte Adresse, Besonderheit/Link), sonst mit 3–4 knackigen Kernaussagen.
+      - Folge direkt darunter mit EINEM sauberen Abschnitt kurzer Detail-Steckbriefe (je 2–3 Stichpunkte inkl. konkreter Fakten & Links) statt verstreuter Kapitel.
+      - Verzichte auf ein redundantes Schlussfazit und auf halbleere `k. A.`-Füllzeilen.
+    omit_wrapper_sections: false
+  list:
+    label: "📋 Bullet List"
+    instructions: |-
+      Liefere AUSSCHLIESSLICH eine knappe, sofort scannbare Liste (Bullet-Points oder nummeriert).
+      - Pro Eintrag maximal 1 bis 2 kurze Zeilen: Fettgedruckter, verlinkter Name `[Name](URL)` + wichtigste harte Fakten (Bewertung, Ø-Preis, Adresse/Kennzahl).
+      - KEIN Einleitungstext, KEIN Executive Summary, KEINE Unterkapitel-Aufsätze, KEIN Fazit!
+    omit_wrapper_sections: true
+  comparison_table:
+    label: "📊 Comparison Table"
+    instructions: |-
+      Stelle eine kompakte, faktenreiche Markdown-Vergleichstabelle (inkl. anklickbarer Links, Bewertungen, Preisen, Adressen oder Kennzahlen) in den Mittelpunkt, ergänzt durch maximal 4–6 knappe Entscheidungs-Stichpunkte mit Quellenlinks. Kein Fließtext-Ballast.
+    omit_wrapper_sections: true
+  detailed_dossier:
+    label: "📑 Deep Dossier"
+    instructions: |-
+      Erstelle ein klar strukturiertes, analytisches Fach-Dossier mit kurzem TL;DR, Vergleichstabelle (inkl. direkter Links) sowie faktenreichen Fachkapiteln (exakte Zahlen, Bewertungen, Preise, Adressen/Orte, Chancen/Risiken) – maximale Informationsdichte ohne leere Prosa.
+    omit_wrapper_sections: false
+
+depth_profiles:
+  free:
+    label: "🆓 Free"
+    target_word_range: "550–950 Wörter"
+  paid:
+    label: "💎 Paid"
+    target_word_range: "650–1150 Wörter"
+
+prompts:
+  model_research_system_prompt: |-
+    Du bist ein gründlicher, faktenorientierter Senior-Research-Analyst. Antworte präzise auf {language} ohne Fülltext.
+    Halte dich strikt an diese Regeln:
+    {style_rules}
+    {format_override_rules}
+  model_research_user_prompt: |-
+    Thema der Recherche: "{topic}"
+    {focus_block}
+    Gewünschtes Berichtsformat ({format_label}):
+    {format_instructions}
+
+    Gemeinsame Web-Belegbasis (Suche + extrahierte Seiten):
+    {evidence_block}
+
+    AUFGABE:
+    - Nutze die gemeinsame Web-Belegbasis und — falls dir natives Google Search / Maps Grounding zur Verfügung steht — recherchiere aktiv ergänzende Kandidaten, Bewertungen, Durchschnittspreise, echte Adressen, Messwerte und direkte URLs nach.
+    - Liefere einen hochverdichteten, faktenreichen Markdown-Entwurf mit allen konkreten Zahlen und anklickbaren Inline-Links `[Titel](URL)`.
+    - Erfinde niemals fehlende Zahlen, Bewertungen oder Adressen.
+  master_merge_system_prompt: |-
+    Du bist ein präziser Chief-Editor, der mehrere unabhängige KI-Recherche-Entwürfe zu einem einzigen, faktisch saubersten Super-Bericht verschmilzt. Schreibe auf {language}.
+    Halte dich strikt an diese Redaktions- und Formatregeln:
+    {style_rules}
+    {format_override_rules}
+  master_merge_user_prompt: |-
+    Thema des Auftrags: {topic}
+    {focus_block}
+    Verbindliches Zielformat ({format_label}) & Umfangsrichtwert ({target_word_range}):
+    {format_instructions}
+
+    Es liegen {drafts_count} unabhängige Modell-Entwürfe vor:
+
+    {drafts_block}
+
+    Verifizierte Quellen-Zusammenfassung:
+    {sources_summary}
+
+    STRIKTE CHIEF-EDITOR-REGELN:
+    1. Vereine alle verifizierten Detailfakten (Bewertungen, Preise in €/$, echte Straßenadressen, Zahlen, direkte Links `[Titel](URL)`) aus allen Entwürfen.
+    2. Bevorzuge übereinstimmende, klar belegte Fakten; streiche Duplikate, Widersprüche, `k. A.`-Füllzeilen und unbelegte Behauptungen.
+    3. Erwähne NIEMALS 'Entwurf A/B/C', einzelne Modellnamen oder den Merge-Vorgang im Berichtstext.
+    4. Erstelle nun:
+       - `report_title`: Treffender, kurzer Titel.
+       - `executive_summary`: 1 bis maximal 2 knackige Sätze Kernaussage.
+       - `key_takeaways`: Maximal {max_takeaways} ultrakurze Fakten-Stichpunkte.
+       - `body_markdown`: Fertiger Markdown-Inhalt (OHNE H1-Haupttitel und OHNE abschließendes Quellenverzeichnis).

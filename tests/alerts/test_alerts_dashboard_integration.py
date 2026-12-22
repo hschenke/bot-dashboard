@@ -82,11 +82,11 @@ def _make_snapshot(app_id: str, title: str, *, is_integrated: bool = False) -> A
     )
 
 
-def test_nav_pages_order_includes_alerts_second() -> None:
+def test_nav_pages_order_includes_alerts_and_research() -> None:
     keys = [k for k, _, _ in _NAV_PAGES]
     labels = [lbl for _, _, lbl in _NAV_PAGES]
-    assert keys == ["dashboard", "alerts", "db", "ai"]
-    assert labels == ["Dashboard", "Alerts", "Turso DB", "AI-Brain"]
+    assert keys == ["dashboard", "alerts", "research", "db", "ai"]
+    assert labels == ["Dashboard", "Alerts", "Research", "Turso DB", "AI-Brain"]
 
 
 def test_detect_caller_app_honors_explicit_caller_for_admin() -> None:
@@ -145,7 +145,11 @@ def test_coordinator_appends_integrated_alert_bot_db_without_url_probe() -> None
     )
     with patch(
         "src.checks.coordinator.resolve_env_app_overrides",
-        return_value={"turso_url": "libsql://alert-bot.turso.io", "turso_auth_token": "tok"},
+        side_effect=lambda app_id: (
+            {"turso_url": "libsql://alert-bot.turso.io", "turso_auth_token": "tok"}
+            if app_id == "alert_bot"
+            else {"turso_url": "", "turso_auth_token": ""}
+        ),
     ):
         snaps = coord.check_all_apps(refresh_apps=True)
 

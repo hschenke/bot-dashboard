@@ -26,10 +26,12 @@ from src.ui.views.ai_view import render_ai_view
 from src.ui.views.alerts_view import render_alerts_view
 from src.ui.views.db_view import render_db_view
 from src.ui.views.overview_view import render_overview_view
+from src.ui.views.research_view import render_research_view
 
 _NAV_PAGES: tuple[tuple[str, str, str], ...] = (
     ("dashboard", "📡", "Dashboard"),
     ("alerts", "🔔", "Alerts"),
+    ("research", "🔬", "Research"),
     ("db", "🗄️", "Turso DB"),
     ("ai", "🧠", "AI-Brain"),
 )
@@ -55,6 +57,10 @@ def _sync_page_query_params(page_key: str) -> None:
         for param in ("alert_tab", "alerts_view_tabs", "view", "event_id"):
             if param in st.query_params:
                 del st.query_params[param]
+    if page_key != "research":
+        for param in ("research_tab", "research_view_tabs", "job_id", "tbl_sort", "tbl_dir"):
+            if param in st.query_params:
+                del st.query_params[param]
 
 
 def _resolve_active_page(role: AuthRole = AuthRole.ADMIN) -> str:
@@ -64,6 +70,9 @@ def _resolve_active_page(role: AuthRole = AuthRole.ADMIN) -> str:
         if tok.startswith("ro:events:") or str(st.query_params.get("event_id", "") or "").strip():
             st.session_state["active_page"] = "alerts"
             return "alerts"
+        if tok.startswith("ro:research:") or str(st.query_params.get("job_id", "") or "").strip():
+            st.session_state["active_page"] = "research"
+            return "research"
     current = st.session_state.get("active_page")
     if current in _NAV_VALID_KEYS:
         return str(current)
@@ -204,11 +213,16 @@ def run_streamlit_app() -> None:
                         "tab",
                         "db_tab",
                         "alert_tab",
+                        "research_tab",
                         "view",
                         "event_id",
+                        "job_id",
+                        "tbl_sort",
+                        "tbl_dir",
                         "ai_brain_tabs",
                         "db_view_tabs",
                         "alerts_view_tabs",
+                        "research_view_tabs",
                     ):
                         if param in st.query_params:
                             del st.query_params[param]
@@ -222,6 +236,10 @@ def run_streamlit_app() -> None:
 
         if selected_page == "alerts":
             render_alerts_view(settings, role=role)
+            return
+
+        if selected_page == "research":
+            render_research_view(settings, role=role)
             return
 
         coordinator = FleetCheckCoordinator(settings)

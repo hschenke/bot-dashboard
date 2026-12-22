@@ -83,7 +83,10 @@ def clear_auth_cookie(settings: AppSettings | None = None) -> None:
 def switch_to_admin_login(settings: AppSettings | None = None) -> None:
     """Clears Read-Only session/token state so the next render displays the Admin login form."""
     clear_auth_cookie(settings)
-    for param in ("event_id", "view", "alert_tab", "alerts_view_tabs", "page"):
+    for param in (
+        "event_id", "view", "alert_tab", "alerts_view_tabs",
+        "job_id", "research_tab", "research_view_tabs", "tbl_sort", "tbl_dir", "page",
+    ):
         if param in st.query_params:
             del st.query_params[param]
     st.session_state.pop("active_page", None)
@@ -93,7 +96,10 @@ def switch_to_admin_login(settings: AppSettings | None = None) -> None:
 def go_to_start_page(settings: AppSettings | None = None) -> None:
     """Clears Read-Only email deep-link state and returns to the Dashboard start screen."""
     clear_auth_cookie(settings)
-    for param in ("event_id", "view", "alert_tab", "alerts_view_tabs", "page"):
+    for param in (
+        "event_id", "view", "alert_tab", "alerts_view_tabs",
+        "job_id", "research_tab", "research_view_tabs", "tbl_sort", "tbl_dir", "page",
+    ):
         if param in st.query_params:
             del st.query_params[param]
     st.session_state.pop("active_page", None)

@@ -29,7 +29,9 @@ from src.security.ssrf_guard import DnsResolver, validate_safe_external_url
 
 logger = logging.getLogger(__name__)
 _GITHUB_URL_REPO_RE = re.compile(r"^/([^/]+)/([^/]+?)(?:\.git)?/?$")
-_BUILTIN_EXCLUDED_APPS: frozenset[str] = frozenset({"alert_bot", "alert-bot"})
+_BUILTIN_EXCLUDED_APPS: frozenset[str] = frozenset(
+    {"alert_bot", "alert-bot", "research_bot", "research-bot"}
+)
 
 
 def normalize_url_key(url: str) -> str:

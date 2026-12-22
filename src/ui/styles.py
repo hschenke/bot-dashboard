@@ -972,6 +972,126 @@ div[data-testid="stExpander"] div[data-testid="stExpander"] {
     margin-top: 0.35rem !important;
     margin-bottom: 0 !important;
 }
+/* Research Orchestrator pills, action bar, and sortable tables */
+.rb-pill-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+    margin: 0.15rem 0 0.45rem 0;
+}
+.rb-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-size: 0.75rem;
+    font-weight: 500;
+    padding: 0.18rem 0.5rem;
+    border-radius: 999px;
+    background: rgba(30, 41, 59, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    color: #e2e8f0;
+    white-space: nowrap;
+}
+.st-key-res_report_actions div[data-testid="stHorizontalBlock"] {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    gap: 0.4rem !important;
+    margin: 0.15rem 0 0.5rem 0 !important;
+}
+.st-key-res_report_actions :is([data-testid="stColumn"], [data-testid="column"]) {
+    width: auto !important;
+    min-width: 0 !important;
+    flex: 1 1 0 !important;
+}
+.st-key-res_report_actions div[data-testid="stButton"] > button,
+.st-key-res_report_actions div[data-testid="stDownloadButton"] > button {
+    min-height: 36px !important;
+    height: 36px !important;
+    padding: 0.2rem 0.45rem !important;
+    font-size: 0.82rem !important;
+    width: 100% !important;
+}
+.surf-tbl-wrap {
+    width: 100%;
+    margin: 0.5rem 0 0.75rem 0;
+    overflow-x: auto;
+    border-radius: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+}
+.surf-tbl {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    line-height: 1.42;
+    text-align: left;
+    font-variant-numeric: tabular-nums;
+}
+.surf-tbl th {
+    background: rgba(30, 41, 59, 0.78);
+    color: #f1f5f9;
+    font-weight: 600;
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    padding: 8px 10px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.28);
+    white-space: nowrap;
+}
+.surf-tbl th a {
+    color: inherit;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+.surf-tbl td {
+    padding: 7px 10px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    vertical-align: middle;
+}
+.surf-tbl td a {
+    color: #60a5fa;
+    text-decoration: none;
+    font-weight: 500;
+}
+.surf-tbl td a:hover { text-decoration: underline; }
+.surf-sort-arrow { font-size: 11px; opacity: 0.7; }
+.surf-tip-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: rgba(56, 189, 248, 0.15);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    font-size: 10px;
+    font-weight: 700;
+    margin-left: 3px;
+    position: relative;
+    cursor: pointer;
+}
+.surf-tip-pop {
+    display: none;
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    background: #0f172a;
+    color: #f8fafc;
+    padding: 6px 9px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    width: max-content;
+    max-width: 220px;
+    z-index: 9999;
+    white-space: normal;
+}
+.surf-tip-icon:hover .surf-tip-pop,
+.surf-tip-icon:focus .surf-tip-pop { display: block; }
 </style>
 """
 

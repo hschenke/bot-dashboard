@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
@@ -43,6 +43,12 @@ from ai_brain.execution import (
     execute_tiered_structured,
     execute_tiered_structured_with_details,
     execute_tiered_text,
+)
+from ai_brain.fanout import (
+    build_native_grounding_tools,
+)
+from ai_brain.fanout import (
+    select_diverse_models as _select_diverse_models_impl,
 )
 from ai_brain.llm_runner import (
     UnifiedLLMRunner,
@@ -108,6 +114,7 @@ from ai_brain.telemetry import (
     normalize_caller_label,
     sanitize_url_for_log,
 )
+from ai_brain.thinking import build_inference_generation_config
 from ai_brain.unblock import UnblockSummary
 from ai_brain.unblock import resolve_blocked_tools as _resolve_blocked_tools_impl
 from ai_brain.version import (
@@ -2543,6 +2550,235 @@ class AIWebsearchBrain:
             summary=f"{task_tag}{len(res.citations)} Quellen · {query[:75]}",
         )
         return res
+
+    # --- Multi-Model Fan-Out & Master Merge ---
+    def select_diverse_models(
+        self,
+        *,
+        tier: BrainTier | str = BrainTier.FREE,
+        count: int = 3,
+        pinned_model_ids: Sequence[str] = (),
+        pinned_merger_id: str = "",
+    ) -> tuple[list[tuple[AIModelSpec, bool]], list[tuple[AIModelSpec, bool]], list[str]]:
+        """Selects diverse healthy models plus ordered structured-output merger candidates."""
+        tier_enum, eff_paid, _ = self._resolve_call_policy(tier, None, for_search=False)
+        effective_tier = BrainTier.PAID if (tier_enum == BrainTier.PAID and eff_paid) else BrainTier.FREE
+        seq = self._repo.get_sequence(effective_tier)
+        policy = self._repo.get_paid_budget_policy()
+        max_cost = policy.max_cost_per_query_usd if effective_tier == BrainTier.PAID else None
+        return _select_diverse_models_impl(
+            self._repo.list_models(),
+            seq,
+            self._secrets,
+            tier=effective_tier,
+            count=count,
+            pinned_model_ids=pinned_model_ids,
+            pinned_merger_id=pinned_merger_id,
+            max_cost_per_query_usd=max_cost,
+        )
+
+    def _resolve_model_for_direct_call(
+        self,
+        model_id: str,
+        tier: BrainTier | str,
+        allow_paid: bool | None,
+    ) -> tuple[AIModelSpec, BrainTier, bool]:
+        tier_enum, eff_paid, _ = self._resolve_call_policy(tier, allow_paid, for_search=False)
+        clean_id = (model_id or "").strip()
+        model = next((m for m in self._repo.list_models() if m.id == clean_id), None)
+        if model is None:
+            raise BrainValidationError(f"Model '{clean_id}' not found in AI-Brain catalog.")
+        use_paid = bool(eff_paid and (allow_paid is True or not model.is_free))
+        if not model.is_free and not use_paid:
+            raise BrainValidationError(f"Model '{clean_id}' requires Paid tier access.")
+        return model, tier_enum, use_paid
+
+    def run_model_text(
+        self,
+        model_id: str,
+        prompt: str,
+        *,
+        tier: BrainTier | str = BrainTier.FREE,
+        system_instruction: str = "",
+        enable_native_grounding: bool = False,
+        prefer_maps: bool = False,
+        allow_paid: bool | None = None,
+        task: str | TaskProfileSpec | None = None,
+        timeout_seconds: float = 90.0,
+        cancel_check: Callable[[], None] | None = None,
+        on_action: Callable[[str], None] | None = None,
+    ) -> BrainGenerationResult:
+        """Runs a single specified model for text generation with optional native grounding."""
+        started = time.monotonic()
+        model, tier_enum, use_paid = self._resolve_model_for_direct_call(model_id, tier, allow_paid)
+        task_prof = self._resolve_task_profile(task)
+        task_tag = self._format_task_tag(task_prof, task)
+        tools = (
+            build_native_grounding_tools(model, prefer_maps=prefer_maps)
+            if enable_native_grounding
+            else None
+        )
+        gen_cfg = build_inference_generation_config(model, tier_enum, allow_paid=use_paid)
+        if on_action is not None:
+            on_action(f"Drafting with {model.name}...")
+        reset_usage_accumulator()
+        try:
+            check_cancelled(cancel_check)
+            text, citations = self._runner.run_text(
+                model,
+                prompt,
+                system_instruction=system_instruction,
+                timeout_seconds=timeout_seconds,
+                tools=tools,
+                allow_paid=use_paid,
+                strict_paid_key=use_paid and not model.is_free,
+                generation_config=gen_cfg,
+                max_attempts=2,
+                cancel_check=cancel_check,
+            )
+        except BaseException as exc:
+            snap = pop_usage_snapshot()
+            self._record_usage_from_snapshot(action="model_draft", tier=tier_enum.value, snap=snap)
+            self._record_access(
+                action="model_draft",
+                status="Cancelled" if is_cancel_exception(exc) else "Failed",
+                tier=tier_enum.value,
+                allow_paid=use_paid,
+                model_used=model.id,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                estimated_cost_usd=snap.cost_usd,
+                summary=f"{task_tag}{model.id} · {exc}",
+            )
+            raise
+        snap = pop_usage_snapshot()
+        self._record_usage_from_snapshot(action="model_draft", tier=tier_enum.value, snap=snap)
+        latency_ms = int((time.monotonic() - started) * 1000)
+        b_mode = "paid" if (use_paid or snap.cost_usd > 0.0) else "free"
+        tools_used = [str(t.get("type", "")) for t in (tools or []) if t.get("type")]
+        self._record_access(
+            action="model_draft",
+            status="Success",
+            tier=tier_enum.value,
+            allow_paid=(b_mode == "paid"),
+            budget_mode=b_mode,
+            latency_ms=latency_ms,
+            model_used=model.id,
+            tools_used=tools_used,
+            result_count=len(citations),
+            input_tokens=snap.input_tokens,
+            output_tokens=snap.output_tokens,
+            estimated_cost_usd=snap.cost_usd,
+            summary=f"{task_tag}{model.id} ({len(text)} chars)",
+        )
+        return BrainGenerationResult(
+            text=text,
+            tier=tier_enum,
+            model_used=model.id,
+            models_used=[model.id],
+            merge_strategy="fanout_draft",
+            slot_results_count=1,
+            citations=citations,
+            tools_executed=tools_used,
+            latency_ms=latency_ms,
+            thinking_level=str((gen_cfg or {}).get("thinking_level") or ""),
+            budget_mode=b_mode,
+            input_tokens=snap.input_tokens,
+            output_tokens=snap.output_tokens,
+            thought_tokens=snap.thought_tokens,
+            estimated_cost_usd=snap.cost_usd,
+        )
+
+    def run_model_structured(
+        self,
+        model_id: str,
+        prompt: str,
+        schema_cls: type[ModelT],
+        *,
+        tier: BrainTier | str = BrainTier.FREE,
+        system_instruction: str = "",
+        allow_paid: bool | None = None,
+        task: str | TaskProfileSpec | None = None,
+        timeout_seconds: float = 90.0,
+        cancel_check: Callable[[], None] | None = None,
+        on_action: Callable[[str], None] | None = None,
+    ) -> BrainStructuredResult[ModelT]:
+        """Runs a single specified model for structured Pydantic output (e.g. master merge)."""
+        started = time.monotonic()
+        model, tier_enum, use_paid = self._resolve_model_for_direct_call(model_id, tier, allow_paid)
+        task_prof = self._resolve_task_profile(task)
+        task_tag = self._format_task_tag(task_prof, task)
+        schema_name = getattr(schema_cls, "__name__", "Schema")
+        gen_cfg = build_inference_generation_config(
+            model, tier_enum, allow_paid=use_paid, structured=True, merge=True
+        )
+        if on_action is not None:
+            on_action(f"Merging drafts with {model.name}...")
+        reset_usage_accumulator()
+        try:
+            check_cancelled(cancel_check)
+            parsed = self._runner.run_structured(
+                model,
+                prompt,
+                schema_cls,
+                system_instruction=system_instruction,
+                timeout_seconds=timeout_seconds,
+                allow_paid=use_paid,
+                strict_paid_key=use_paid and not model.is_free,
+                generation_config=gen_cfg,
+                max_attempts=2,
+                cancel_check=cancel_check,
+            )
+        except BaseException as exc:
+            snap = pop_usage_snapshot()
+            self._record_usage_from_snapshot(action="master_merge", tier=tier_enum.value, snap=snap)
+            self._record_access(
+                action="master_merge",
+                status="Cancelled" if is_cancel_exception(exc) else "Failed",
+                tier=tier_enum.value,
+                allow_paid=use_paid,
+                model_used=model.id,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                estimated_cost_usd=snap.cost_usd,
+                summary=f"{task_tag}{model.id} ({schema_name}) · {exc}",
+            )
+            raise
+        snap = pop_usage_snapshot()
+        self._record_usage_from_snapshot(action="master_merge", tier=tier_enum.value, snap=snap)
+        latency_ms = int((time.monotonic() - started) * 1000)
+        b_mode = "paid" if (use_paid or snap.cost_usd > 0.0) else "free"
+        self._record_access(
+            action="master_merge",
+            status="Success",
+            tier=tier_enum.value,
+            allow_paid=(b_mode == "paid"),
+            budget_mode=b_mode,
+            latency_ms=latency_ms,
+            model_used=model.id,
+            result_count=1,
+            input_tokens=snap.input_tokens,
+            output_tokens=snap.output_tokens,
+            estimated_cost_usd=snap.cost_usd,
+            summary=f"{task_tag}{model.id} ({schema_name})",
+        )
+        return BrainStructuredResult(
+            parsed=parsed,
+            model_used=model.id,
+            models_used=[model.id],
+            merge_strategy="master_merge",
+            slot_results_count=1,
+            tier=tier_enum,
+            budget_mode=b_mode,
+            thinking_level=str((gen_cfg or {}).get("thinking_level") or ""),
+            input_tokens=snap.input_tokens,
+            output_tokens=snap.output_tokens,
+            thought_tokens=snap.thought_tokens,
+            estimated_cost_usd=snap.cost_usd,
+            latency_ms=latency_ms,
+        )
 
     # --- Export / Import ---
     def export_snapshot(self) -> BrainConfigSnapshot:
