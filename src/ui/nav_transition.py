@@ -182,6 +182,7 @@ def _build_shell_script(active_page: str) -> str:
     state.target = null;
     if (state.timer) {{ clearInterval(state.timer); state.timer = null; }}
     if (state.observer) {{ state.observer.disconnect(); state.observer = null; }}
+    maybeCloseMobileSidebar();
   }}
 
   function isTargetReady(pageKey) {{
@@ -223,9 +224,16 @@ def _build_shell_script(active_page: str) -> str:
 
   function maybeCloseMobileSidebar() {{
     if (window.innerWidth > 768) return;
-    var btn = document.querySelector('[data-testid="stSidebarCollapseButton"] button, [data-testid="stSidebar"] button[aria-label*="Close"]');
-    if (btn && btn.offsetParent !== null) {{
-      setTimeout(function () {{ try {{ btn.click(); }} catch (_) {{}} }}, 30);
+    var sb = document.querySelector('section[data-testid="stSidebar"]');
+    if (!sb || sb.getAttribute("aria-expanded") === "false") return;
+    var btn = document.querySelector(
+      '[data-testid="stSidebarCollapseButton"] button, ' +
+      '[data-testid="stSidebarHeader"] button, ' +
+      'section[data-testid="stSidebar"] button[aria-label*="Collapse"], ' +
+      'section[data-testid="stSidebar"] button[aria-label*="Close"]'
+    );
+    if (btn && btn.getBoundingClientRect().width > 0) {{
+      setTimeout(function () {{ try {{ btn.click(); }} catch (_) {{}} }}, 40);
     }}
   }}
 

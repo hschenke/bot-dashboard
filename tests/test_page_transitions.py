@@ -55,6 +55,9 @@ def test_nav_transition_shell_metadata_skeleton_and_modern_css() -> None:
     assert "bot-nav-transition-shell" in script
     assert "bot-nav-streaming" in script
     assert "MutationObserver" in script
+    assert "aria-expanded" in script
+    assert 'button[aria-label*="Collapse"]' in script
+    assert "getBoundingClientRect().width > 0" in script
 
     assert "#bot-nav-transition-shell" in _STATIC_CSS
     assert "@media (prefers-reduced-motion: no-preference)" in _STATIC_CSS
@@ -62,6 +65,9 @@ def test_nav_transition_shell_metadata_skeleton_and_modern_css() -> None:
     assert "forced-color-adjust: none" in _STATIC_CSS
     assert "content-visibility: auto" in _STATIC_CSS
     assert "html.bot-nav-streaming" in _STATIC_CSS
+    mobile_css = _STATIC_CSS.split("@media (max-width: 768px)", 1)[1]
+    assert "a.app-launch-btn:visited" in mobile_css
+    assert "padding-bottom: 4.25rem !important;" in mobile_css
 
 
 def test_tab_url_sync_bridge_clears_research_view_tabs() -> None:

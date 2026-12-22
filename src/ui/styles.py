@@ -447,7 +447,7 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
     .block-container,
     [data-testid="stMainBlockContainer"] {
         padding-top: calc(3.75rem + env(safe-area-inset-top, 0px) + 1rem) !important;
-        padding-bottom: 1.75rem !important;
+        padding-bottom: 4.25rem !important;
         padding-left: 0.75rem !important;
         padding-right: 0.75rem !important;
     }
@@ -500,7 +500,10 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
         padding: 0.25rem 0.45rem !important;
     }
     /* Mobile App-Button: kompakt 2-zeilig mit kleinen Pills nebeneinander */
-    .app-launch-btn {
+    .app-launch-btn,
+    a.app-launch-btn,
+    a.app-launch-btn:link,
+    a.app-launch-btn:visited {
         flex-direction: column !important;
         align-items: stretch !important;
         gap: 0.38rem;
