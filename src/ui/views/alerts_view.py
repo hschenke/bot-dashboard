@@ -60,6 +60,11 @@ def _get_shared_alert_dispatcher(alert_settings: AlertSettings) -> AlertWorkDisp
 
 
 def _resolve_default_alert_tab() -> str:
+    forced = str(st.session_state.pop("_alerts_force_tab", "") or "").strip()
+    if forced.lower() in _SLUG_TO_LABEL:
+        return _SLUG_TO_LABEL[forced.lower()]
+    if forced in ALERT_TAB_LABELS:
+        return forced
     raw = str(
         st.query_params.get("alert_tab")
         or st.query_params.get("alerts_view_tabs")
@@ -79,11 +84,13 @@ def _resolve_default_alert_tab() -> str:
 
 def _open_alert_tabs() -> tuple[object, ...]:
     default_tab = _resolve_default_alert_tab()
+    nonce = int(st.session_state.get("_alerts_tab_nonce", 0))
+    tab_key = f"alerts_view_tabs_{nonce}"
     try:
-        return tuple(st.tabs(list(ALERT_TAB_LABELS), default=default_tab, key="alerts_view_tabs"))
+        return tuple(st.tabs(list(ALERT_TAB_LABELS), default=default_tab, key=tab_key))
     except TypeError:
         try:
-            return tuple(st.tabs(list(ALERT_TAB_LABELS), key="alerts_view_tabs"))
+            return tuple(st.tabs(list(ALERT_TAB_LABELS), key=tab_key))
         except TypeError:
             return tuple(st.tabs(list(ALERT_TAB_LABELS)))
 

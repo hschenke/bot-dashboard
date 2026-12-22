@@ -41,12 +41,47 @@ _STATUS_ICONS: dict[RuleStatus, str] = {
 }
 
 
+def _render_post_save_feedback() -> None:
+    feedback = st.session_state.pop("_alerts_post_save_feedback", None)
+    if not isinstance(feedback, dict):
+        return
+    level = str(feedback.get("level", "success"))
+    message = str(feedback.get("message", "")).strip()
+    if feedback.get("balloons"):
+        st.balloons()
+    if not message:
+        return
+    if level == "triggered":
+        st.success(message, icon=":material/notifications_active:")
+        st.toast(message, icon=":material/notifications_active:")
+    elif level == "warning":
+        st.warning(message)
+        st.toast(message, icon="⚠️")
+    elif level == "info":
+        st.info(message)
+        st.toast(message)
+    else:
+        st.success(message)
+        st.toast(message, icon="✅")
+
+
+def _was_triggered_on_last_check(rule: AlertRule, logs: list[CheckLogEntry]) -> bool:
+    if logs:
+        return logs[0].outcome == CheckOutcome.TRIGGERED
+    return bool(
+        rule.last_triggered_at
+        and rule.last_checked_at
+        and rule.last_triggered_at == rule.last_checked_at
+    )
+
+
 def render_active_alerts_tab(
     repository: SqlAlertRepository,
     dispatcher: AlertWorkDispatcher,
     role: AuthRole,
 ) -> None:
     """Renders compact KPI tiles and collapsible cards for all configured alert rules."""
+    _render_post_save_feedback()
     rules = repository.list_rules()
     events = repository.list_events(limit=20)
     kpi_html = build_kpi_grid_html(
@@ -70,15 +105,20 @@ def render_active_alerts_tab(
         _render_single_rule_card(rule, logs_by_rule.get(rule.id, []), repository, dispatcher, role)
 
 
-def _build_expander_label(rule: AlertRule) -> str:
-    icon = _STATUS_ICONS[rule.status]
+def _build_expander_label(rule: AlertRule, *, triggered_last_check: bool = False) -> str:
+    icon = "🚨" if triggered_last_check else _STATUS_ICONS[rule.status]
     interval = format_interval_label(rule.check_interval_minutes)
-    warn_suffix = " · ⚠️" if rule.last_error and rule.status != RuleStatus.ERROR else ""
+    status_suffix = " · Triggered" if triggered_last_check else ""
+    warn_suffix = (
+        " · ⚠️"
+        if not triggered_last_check and rule.last_error and rule.status != RuleStatus.ERROR
+        else ""
+    )
     if rule.last_value_text:
         val = rule.last_value_text.strip().replace("`", "'")
         short_val = val[:28] + ("…" if len(val) > 28 else "")
-        return f"{icon} **{rule.title}** · `{short_val}` · ⏱️ {interval}{warn_suffix}"
-    return f"{icon} **{rule.title}** · ⏱️ {interval}{warn_suffix}"
+        return f"{icon} **{rule.title}** · `{short_val}` · ⏱️ {interval}{status_suffix}{warn_suffix}"
+    return f"{icon} **{rule.title}** · ⏱️ {interval}{status_suffix}{warn_suffix}"
 
 
 def _open_expander(label: str, key: str, expanded: bool = False):
@@ -96,16 +136,23 @@ def _render_single_rule_card(
 ) -> None:
     is_confirming_delete = st.session_state.get("confirm_delete_rule_id") == rule.id
     is_editing = st.session_state.get("edit_rule_id") == rule.id
-    with _open_expander(
-        _build_expander_label(rule),
-        f"alert_box_{rule.id}",
-        is_confirming_delete or is_editing,
-    ):
-        _render_rule_header(rule)
-        _render_rule_details(rule, logs)
-        if role == AuthRole.ADMIN:
-            _render_admin_controls(rule, repository, dispatcher, is_confirming_delete, is_editing)
-        _render_check_logs(rule.id, logs)
+    triggered_last_check = _was_triggered_on_last_check(rule, logs)
+    label = _build_expander_label(rule, triggered_last_check=triggered_last_check)
+    expanded = is_confirming_delete or is_editing
+
+    def _render_expander() -> None:
+        with _open_expander(label, f"alert_box_{rule.id}", expanded):
+            _render_rule_header(rule)
+            _render_rule_details(rule, logs)
+            if role == AuthRole.ADMIN:
+                _render_admin_controls(rule, repository, dispatcher, is_confirming_delete, is_editing)
+            _render_check_logs(rule.id, logs)
+
+    if triggered_last_check:
+        with st.container(key=f"alert_card_triggered_{rule.id}"):
+            _render_expander()
+    else:
+        _render_expander()
 
 
 def _render_rule_header(rule: AlertRule) -> None:

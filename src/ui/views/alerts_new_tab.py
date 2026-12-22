@@ -24,6 +24,7 @@ from src.domain.enums import AuthRole
 from src.ui.views.alerts_formatters import (
     AI_BRAIN_TIER_HELP,
     AI_TIER_LABELS,
+    ALERT_TAB_ACTIVE,
     DETECTOR_LABELS,
     EXTREME_STEP_HELP,
     OPERATOR_LABELS,
@@ -68,6 +69,15 @@ def render_new_alert_tab(
     if role != AuthRole.ADMIN:
         st.info("Read-Only mode — sign in as Admin to create new alerts.")
         return
+
+    if st.session_state.pop("_alerts_reset_new_form", False):
+        for state_key in (
+            "draft_user_prompt",
+            "compiled_draft",
+            "new_alert_use_price_threshold",
+            "new_alert_ai_tier",
+        ):
+            st.session_state.pop(state_key, None)
 
     st.caption(
         "Describe in plain language what should be monitored — the AI compiler selects "
@@ -512,20 +522,38 @@ def _handle_save_submission(
         )
         repository.upsert_rule(rule)
         st.session_state.pop("compiled_draft", None)
-        st.success(f"Alert **{rule.title}** saved!")
+
+        level = "success"
+        message = f"Alert **{rule.title}** saved!"
+        balloons = False
 
         if run_immediately:
             with st.spinner("Running initial Live Check..."):
                 outcome, msg = dispatcher.check_rule_now(rule.id, repository=repository)
             if outcome and outcome.outcome == CheckOutcome.TRIGGERED:
-                st.balloons()
-                st.success(
-                    f"Instant Match! {outcome.finding.summary if outcome.finding else msg}",
-                    icon=":material/notifications_active:",
+                level = "triggered"
+                message = (
+                    f"Alert **{rule.title}** saved — Instant Match! "
+                    f"{outcome.finding.summary if outcome.finding else msg}"
                 )
+                balloons = True
             elif outcome and outcome.finding:
-                st.info(f"Initial Check finished: {outcome.finding.summary}")
+                level = "info"
+                message = f"Alert **{rule.title}** saved — initial Check finished: {outcome.finding.summary}"
             elif outcome and outcome.error_message:
-                st.warning(f"Alert saved, initial Check reported: {outcome.error_message}")
+                level = "warning"
+                message = f"Alert **{rule.title}** saved — initial Check reported: {outcome.error_message}"
+
+        st.session_state["_alerts_post_save_feedback"] = {
+            "level": level,
+            "message": message,
+            "balloons": balloons,
+        }
+        st.session_state["_alerts_reset_new_form"] = True
+        st.session_state["_alerts_force_tab"] = ALERT_TAB_ACTIVE
+        st.session_state["_alerts_tab_nonce"] = int(st.session_state.get("_alerts_tab_nonce", 0)) + 1
+        st.query_params.pop("alert_tab", None)
+        st.query_params.pop("alerts_view_tabs", None)
+        st.rerun()
     except AlertBotError as exc:
         st.error(f"Failed to save rule: {exc}")

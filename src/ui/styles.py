@@ -949,11 +949,26 @@ body:has(.st-key-ai_task_overlay) #ai-brain-global-backdrop .ai-instant-card { d
     .ab-kpi-label { font-size: 0.65rem; }
     .ab-kpi-value { font-size: 1rem; }
 }
+/* Triggered alert expander highlight (clears automatically on next non-triggered check) */
+[class*="st-key-alert_card_triggered_"] div[data-testid="stExpander"] {
+    border: 1.5px solid rgba(239, 68, 68, 0.85) !important;
+    border-left: 4px solid #ef4444 !important;
+    background: rgba(127, 29, 29, 0.28) !important;
+    box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.2), 0 4px 14px rgba(127, 29, 29, 0.35) !important;
+}
+[class*="st-key-alert_card_triggered_"] div[data-testid="stExpander"] > details > summary {
+    background: rgba(185, 28, 28, 0.24) !important;
+}
+[class*="st-key-alert_card_triggered_"] div[data-testid="stExpander"] > details > summary:hover {
+    background: rgba(220, 38, 38, 0.34) !important;
+}
 /* Nested Check Logs expander inside Alert cards */
 div[data-testid="stExpander"] div[data-testid="stExpander"] {
     border-radius: 8px !important;
     border-color: rgba(148, 163, 184, 0.16) !important;
+    border-left: 1px solid rgba(148, 163, 184, 0.16) !important;
     background: rgba(30, 41, 59, 0.35) !important;
+    box-shadow: none !important;
     margin-top: 0.35rem !important;
     margin-bottom: 0 !important;
 }

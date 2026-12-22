@@ -5,8 +5,8 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 from ai_brain.telemetry import detect_caller_app
-from src.alerts.enums import DetectorType, RuleStatus
-from src.alerts.models import AlertEvent, AlertRule
+from src.alerts.enums import CheckOutcome, DetectorType, RuleStatus
+from src.alerts.models import AlertEvent, AlertRule, CheckLogEntry
 from src.alerts.notifications.email_renderer import build_event_app_url
 from src.alerts.settings import load_alert_settings
 from src.alerts.storage.repository import SqlAlertRepository
@@ -272,3 +272,182 @@ def test_alerts_page_renders_three_tabs_and_deep_link_resolution(tmp_path) -> No
     assert "Active Alerts" in tab_labels[0]
     assert "New Alert" in tab_labels[1]
     assert "Alert History" in tab_labels[2]
+
+
+def test_was_triggered_on_last_check_and_expander_label() -> None:
+    from src.ui.views.alerts_active_tab import _build_expander_label, _was_triggered_on_last_check
+
+    base_rule = AlertRule(
+        id="r1",
+        title="Berlin Temp >= -50 C",
+        user_prompt="Berlin Temp",
+        detector_type=DetectorType.WEATHER_THRESHOLD,
+        status=RuleStatus.ACTIVE,
+        last_value_text="5.0 °C",
+        check_interval_minutes=15,
+        created_at="2026-12-22T10:00:00+00:00",
+        updated_at="2026-12-22T10:00:00+00:00",
+    )
+
+    triggered_log = CheckLogEntry(
+        id="l1",
+        rule_id="r1",
+        outcome=CheckOutcome.TRIGGERED,
+        message="Matched",
+        measured_display="5.0 °C",
+        created_at="2026-12-22T11:00:00+00:00",
+    )
+    assert _was_triggered_on_last_check(base_rule, [triggered_log]) is True
+    lbl_trig = _build_expander_label(base_rule, triggered_last_check=True)
+    assert lbl_trig.startswith("🚨")
+    assert "Triggered" in lbl_trig
+
+    for next_outcome in (CheckOutcome.OK_NO_MATCH, CheckOutcome.SUPPRESSED, CheckOutcome.ERROR):
+        newer_log = CheckLogEntry(
+            id="l2",
+            rule_id="r1",
+            outcome=next_outcome,
+            message="Next check",
+            created_at="2026-12-22T11:15:00+00:00",
+        )
+        assert _was_triggered_on_last_check(base_rule, [newer_log, triggered_log]) is False
+
+    lbl_normal = _build_expander_label(base_rule, triggered_last_check=False)
+    assert lbl_normal.startswith("🟢")
+    assert "Triggered" not in lbl_normal
+
+    ts_rule = AlertRule(
+        id="r2",
+        title="Fallback TS Rule",
+        user_prompt="test",
+        detector_type=DetectorType.WEATHER_THRESHOLD,
+        last_checked_at="2026-12-22T12:00:00+00:00",
+        last_triggered_at="2026-12-22T12:00:00+00:00",
+    )
+    assert _was_triggered_on_last_check(ts_rule, []) is True
+    later_rule = AlertRule(
+        id="r2",
+        title="Fallback TS Rule",
+        user_prompt="test",
+        detector_type=DetectorType.WEATHER_THRESHOLD,
+        last_checked_at="2026-12-22T12:15:00+00:00",
+        last_triggered_at="2026-12-22T12:00:00+00:00",
+    )
+    assert _was_triggered_on_last_check(later_rule, []) is False
+
+
+def test_save_submission_redirects_to_active_alerts_and_renders_feedback(tmp_path) -> None:
+    db_file = tmp_path / "alerts_redirect.db"
+
+    def _run_save_and_rerender(db_path: str) -> None:
+        from unittest.mock import MagicMock, patch
+
+        import streamlit as st
+        from src.alerts.enums import AiBrainTier
+        from src.alerts.schemas import CompiledAlertDraft
+        from src.alerts.settings import AlertSettings
+        from src.alerts.storage.repository import SqlAlertRepository
+        from src.config.settings import AppSettings
+        from src.domain.enums import AuthRole
+        from src.storage.sqlite_executor import SqliteExecutor
+        from src.ui.views.alerts_new_tab import _handle_save_submission
+        from src.ui.views.alerts_view import _resolve_default_alert_tab, render_alerts_view
+
+        local_repo = SqlAlertRepository(SqliteExecutor(db_path))
+        try:
+            if not st.session_state.get("_test_saved_once"):
+                st.session_state["_test_saved_once"] = True
+                st.session_state["draft_user_prompt"] = "Berlin temp >= -50"
+                st.query_params["alert_tab"] = "new"
+                draft = CompiledAlertDraft(
+                    title="Smoke Test Berlin",
+                    detector_type="weather_threshold",
+                    condition_description="Temperature >= -50 C in Berlin",
+                    location_name="Berlin",
+                    weather_metric="temperature_c",
+                    operator=">=",
+                    target_value=-50.0,
+                    unit="°C",
+                    suggested_interval_minutes=15,
+                )
+                _handle_save_submission(
+                    settings=AlertSettings(),
+                    repository=local_repo,
+                    dispatcher=MagicMock(),
+                    final_draft=draft,
+                    user_prompt="Berlin temp >= -50",
+                    notify_email="",
+                    notify_first=True,
+                    cooldown_minutes=None,
+                    ai_tier=AiBrainTier.FREE,
+                    run_immediately=False,
+                )
+
+            assert st.session_state.get("_alerts_tab_nonce") == 1
+            assert "alert_tab" not in st.query_params
+            assert st.session_state.get("_alerts_force_tab", "").endswith("Active Alerts")
+            assert _resolve_default_alert_tab().endswith("Active Alerts")
+
+            with (
+                patch("src.ui.views.alerts_view._get_shared_alert_repository", return_value=local_repo),
+                patch("src.ui.views.alerts_view._get_shared_alert_dispatcher", return_value=MagicMock()),
+            ):
+                render_alerts_view(AppSettings(), role=AuthRole.ADMIN)
+        finally:
+            local_repo.close()
+
+    at = AppTest.from_function(_run_save_and_rerender, args=(str(db_file),)).run(timeout=15)
+    assert not at.exception
+    assert any("Smoke Test Berlin" in s.value for s in at.success)
+    assert any("Smoke Test Berlin" in e.label for e in at.expander)
+
+
+def test_active_alerts_renders_triggered_expander_label(tmp_path) -> None:
+    db_file = tmp_path / "alerts_triggered.db"
+    repo = SqlAlertRepository(SqliteExecutor(db_file))
+    try:
+        repo.upsert_rule(
+            AlertRule(
+                id="r_trig",
+                title="Berlin Frost Watch",
+                user_prompt="Berlin frost",
+                detector_type=DetectorType.WEATHER_THRESHOLD,
+                status=RuleStatus.ACTIVE,
+                last_value_text="-2.0 °C",
+                total_triggers=1,
+                created_at="2026-12-22T10:00:00+00:00",
+                updated_at="2026-12-22T10:00:00+00:00",
+            )
+        )
+        repo.append_check_log(
+            CheckLogEntry(
+                id="log_trig",
+                rule_id="r_trig",
+                outcome=CheckOutcome.TRIGGERED,
+                message="Alert triggered!",
+                measured_display="-2.0 °C",
+                duration_ms=120,
+                created_at="2026-12-22T11:00:00+00:00",
+            )
+        )
+    finally:
+        repo.close()
+
+    def _run_active(db_path: str) -> None:
+        from unittest.mock import MagicMock
+
+        from src.alerts.storage.repository import SqlAlertRepository
+        from src.domain.enums import AuthRole
+        from src.storage.sqlite_executor import SqliteExecutor
+        from src.ui.views.alerts_active_tab import render_active_alerts_tab
+
+        local_repo = SqlAlertRepository(SqliteExecutor(db_path))
+        try:
+            render_active_alerts_tab(local_repo, MagicMock(), AuthRole.ADMIN)
+        finally:
+            local_repo.close()
+
+    at = AppTest.from_function(_run_active, args=(str(db_file),)).run(timeout=15)
+    assert not at.exception
+    labels = [e.label for e in at.expander]
+    assert any(lbl.startswith("🚨") and "Berlin Frost Watch" in lbl and "Triggered" in lbl for lbl in labels)
