@@ -104,7 +104,7 @@ def build_worker_feedback(
 
 def update_single_snapshot_state(idx: int, updated: AppFleetSnapshot) -> None:
     """Aktualisiert einen Snapshot im Session-State & Prozess-Cache und bereinigt offene Wakeup-Hinweise."""
-    from src.ui.fleet_cache import set_cached_fleet
+    from src.ui.fleet_cache import get_cached_fleet_by_key, set_cached_fleet
 
     current = list(st.session_state.get("fleet_snapshots", []))
     if idx < len(current):
@@ -118,6 +118,10 @@ def update_single_snapshot_state(idx: int, updated: AppFleetSnapshot) -> None:
                 str(st.session_state.get("fleet_discovery_error", "") or ""),
                 cache_key=cache_key,
             )
+            entry = get_cached_fleet_by_key(cache_key)
+            if entry is not None:
+                st.session_state["_fleet_cache_ts"] = entry.cached_at_monotonic
+        st.session_state.pop("_steady_poll_attempt_ts", None)
 
     raw_feedback = st.session_state.get("overview_feedback")
     if not isinstance(raw_feedback, dict):

@@ -920,6 +920,158 @@ def test_live_poller_syncs_swr_and_steady_refresh_without_redundant_db_writes(
         clear_fleet_cache()
 
 
+def test_steady_poller_tick_updates_stale_caption_refreshes_by_snapshot_age_and_adopts_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from src.config.settings import AppSettings
+    from src.ui.fleet_cache import (
+        build_fleet_cache_key,
+        clear_fleet_cache,
+        get_cached_fleet_by_key,
+        set_cached_fleet,
+    )
+    from src.ui.views.live_poller import run_steady_poller_tick
+
+    clear_fleet_cache()
+    try:
+        settings = AppSettings(sqlite_path="data/test_steady_tick.db")
+        cache_key = build_fleet_cache_key(settings)
+        base_time = datetime(2026, 12, 22, 13, 53, tzinfo=UTC)
+        snap_base = _create_mock_snapshot("demo_app", "Demo App", url_status=HealthStatus.ONLINE)
+        snap_3m = AppFleetSnapshot(
+            spec=snap_base.spec,
+            overall_status=snap_base.overall_status,
+            url_check=snap_base.url_check,
+            workflow_check=snap_base.workflow_check,
+            workflow_checks=snap_base.workflow_checks,
+            db_check=snap_base.db_check,
+            checked_at=base_time.isoformat(),
+        )
+        snap_fresh = AppFleetSnapshot(
+            spec=snap_base.spec,
+            overall_status=snap_base.overall_status,
+            url_check=snap_base.url_check,
+            workflow_check=snap_base.workflow_check,
+            workflow_checks=snap_base.workflow_checks,
+            db_check=snap_base.db_check,
+            checked_at=(base_time + timedelta(minutes=5)).isoformat(),
+        )
+
+        mono_holder = {"t": 100.0}
+        monkeypatch.setattr("src.ui.fleet_cache.time.monotonic", lambda: mono_holder["t"])
+        set_cached_fleet(settings, [snap_3m], cache_key=cache_key)
+        initial_entry = get_cached_fleet_by_key(cache_key)
+        assert initial_entry is not None
+
+        fake_state: dict[str, Any] = {
+            "_fleet_cache_key": cache_key,
+            "_fleet_cache_ts": initial_entry.cached_at_monotonic,
+            "fleet_snapshots": [snap_3m],
+            "_live_poll_render_ts": 100.0,
+            "_fleet_rendered_caption": "🕒 Stand: 13:53 (vor 3 Min)",
+            "_fleet_caption_external_only": True,
+        }
+        monkeypatch.setattr("src.ui.views.live_poller.st.session_state", fake_state)
+        coordinator = MagicMock(spec=FleetCheckCoordinator)
+        coordinator.refresh_quiet_all.return_value = [snap_fresh]
+
+        # 1. Inline render guard suppresses immediate post-render tick
+        assert (
+            run_steady_poller_tick(
+                coordinator,
+                now_utc=base_time + timedelta(minutes=3),
+                now_monotonic=102.0,
+            )
+            is False
+        )
+        coordinator.refresh_quiet_all.assert_not_called()
+
+        # 2. Caption rollover (vor 3 Min -> vor 4 Min) triggers UI rerun with 0 network calls
+        assert (
+            run_steady_poller_tick(
+                coordinator,
+                now_utc=base_time + timedelta(minutes=4),
+                now_monotonic=130.0,
+            )
+            is True
+        )
+        coordinator.refresh_quiet_all.assert_not_called()
+
+        # 3. Snapshot-age refresh triggers even if _live_poll_render_ts was just refreshed 10s ago
+        fake_state["_live_poll_render_ts"] = 180.0
+        mono_holder["t"] = 190.0
+        assert (
+            run_steady_poller_tick(
+                coordinator,
+                now_utc=base_time + timedelta(minutes=5),
+                now_monotonic=190.0,
+            )
+            is True
+        )
+        coordinator.refresh_quiet_all.assert_called_once_with([snap_3m])
+        assert fake_state["fleet_snapshots"][0].checked_at == snap_fresh.checked_at
+        assert "_steady_poll_attempt_ts" not in fake_state
+
+        # 4. Shared process-cache adoption skips network calls when another tab refreshed
+        coordinator.refresh_quiet_all.reset_mock()
+        snap_other_tab = AppFleetSnapshot(
+            spec=snap_base.spec,
+            overall_status=HealthStatus.ASLEEP,
+            url_check=snap_base.url_check,
+            workflow_check=snap_base.workflow_check,
+            workflow_checks=snap_base.workflow_checks,
+            db_check=snap_base.db_check,
+            checked_at=(base_time + timedelta(minutes=7)).isoformat(),
+        )
+        mono_holder["t"] = 250.0
+        set_cached_fleet(settings, [snap_other_tab], cache_key=cache_key)
+        assert (
+            run_steady_poller_tick(
+                coordinator,
+                now_utc=base_time + timedelta(minutes=7),
+                now_monotonic=255.0,
+            )
+            is True
+        )
+        coordinator.refresh_quiet_all.assert_not_called()
+        assert fake_state["fleet_snapshots"][0].checked_at == snap_other_tab.checked_at
+
+        # 5. Error backoff prevents tight retry loops and retries after 60s
+        coordinator.refresh_quiet_all.side_effect = RuntimeError("transient network error")
+        fake_state["_fleet_rendered_caption"] = "🕒 Stand: 14:00 (vor 5 Min)"
+        assert (
+            run_steady_poller_tick(
+                coordinator,
+                now_utc=base_time + timedelta(minutes=12),
+                now_monotonic=300.0,
+            )
+            is False
+        )
+        assert coordinator.refresh_quiet_all.call_count == 1
+        assert (
+            run_steady_poller_tick(
+                coordinator,
+                now_utc=base_time + timedelta(minutes=12),
+                now_monotonic=330.0,
+            )
+            is False
+        )
+        assert coordinator.refresh_quiet_all.call_count == 1
+        assert (
+            run_steady_poller_tick(
+                coordinator,
+                now_utc=base_time + timedelta(minutes=12),
+                now_monotonic=361.0,
+            )
+            is False
+        )
+        assert coordinator.refresh_quiet_all.call_count == 2
+    finally:
+        clear_fleet_cache()
+
+
 @patch("streamlit.columns", side_effect=_fake_columns)
 @patch("streamlit.container", return_value=_DummyContext())
 @patch("streamlit.expander", return_value=_DummyContext())

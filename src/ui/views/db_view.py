@@ -136,7 +136,7 @@ def render_db_view(
         width="stretch",
         help="Prüft alle Apps, Worker & Turso-Datenbanken neu und setzt behobene Fehler sofort auf Online zurück.",
     ):
-        from src.ui.fleet_cache import set_cached_fleet
+        from src.ui.fleet_cache import get_cached_fleet_by_key, set_cached_fleet
 
         with st.spinner("Checking Apps, Workers & Turso DBs..."):
             refreshed = coordinator.check_all_apps(repository=repository)
@@ -146,6 +146,10 @@ def render_db_view(
         cache_key = st.session_state.get("_fleet_cache_key")
         if isinstance(cache_key, tuple):
             set_cached_fleet(None, refreshed, disc_err, cache_key=cache_key)
+            entry = get_cached_fleet_by_key(cache_key)
+            if entry is not None:
+                st.session_state["_fleet_cache_ts"] = entry.cached_at_monotonic
+        st.session_state.pop("_steady_poll_attempt_ts", None)
         if settings is not None:
             pol = load_storage_policy(repository)
             ev = evaluate_storage_limit(
@@ -159,12 +163,13 @@ def render_db_view(
     swr_active = bool(st.session_state.get("_fleet_swr_pending")) or is_revalidating(
         cache_key if isinstance(cache_key, tuple) else None
     )
-    st.caption(
-        format_freshness_caption(
-            latest_snapshot_checked_at(snapshots),
-            is_revalidating=swr_active,
-        )
+    caption_text = format_freshness_caption(
+        latest_snapshot_checked_at(snapshots),
+        is_revalidating=swr_active,
     )
+    st.session_state["_fleet_rendered_caption"] = caption_text
+    st.session_state["_fleet_caption_external_only"] = False
+    st.caption(caption_text)
 
     configured = [s for s in snapshots if s.db_check.is_configured]
     unconfigured = [s for s in snapshots if not s.db_check.is_configured and not s.spec.is_integrated]

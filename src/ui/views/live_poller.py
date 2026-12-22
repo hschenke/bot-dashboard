@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 
 import streamlit as st
 
 from src.checks.coordinator import FleetCheckCoordinator
-from src.config.constants import FAST_POLL_INTERVAL_SECONDS, STEADY_POLL_INTERVAL_SECONDS
+from src.config.constants import (
+    FAST_POLL_INTERVAL_SECONDS,
+    STEADY_POLL_INTERVAL_SECONDS,
+    STEADY_RETRY_BACKOFF_SECONDS,
+    STEADY_TICK_INTERVAL_SECONDS,
+)
 from src.domain.enums import WorkflowRunState
 from src.domain.models import AppFleetSnapshot
 from src.ui.fleet_cache import get_cached_fleet_by_key, is_revalidating, set_cached_fleet
+from src.ui.formatters import format_freshness_caption, latest_snapshot_checked_at
 from src.ui.views.ai_task_overlay import mark_ai_ui_cache_stale
 from src.ui.views.overview_feedback import build_wake_feedback, build_worker_feedback
 
+logger = logging.getLogger(__name__)
 _ACTIVE_WORKER_STATES = {WorkflowRunState.QUEUED, WorkflowRunState.RUNNING}
+_INLINE_RENDER_GUARD_SECONDS: float = 4.0
 
 
 def _has_active_worker(snap: AppFleetSnapshot) -> bool:
@@ -57,6 +67,11 @@ def is_swr_pending() -> bool:
         return True
     cache_key = st.session_state.get("_fleet_cache_key")
     return isinstance(cache_key, tuple) and is_revalidating(cache_key)
+
+
+def _is_inline_render_tick(now: float, min_gap: float = _INLINE_RENDER_GUARD_SECONDS) -> bool:
+    last_render = float(st.session_state.get("_live_poll_render_ts", 0.0))
+    return last_render > 0.0 and (now - last_render) < min_gap
 
 
 def _sync_fleet_cache_entry(snapshots: list[AppFleetSnapshot]) -> None:
@@ -110,6 +125,23 @@ def _refresh_feedback_on_change(
             return
 
 
+def _apply_snapshot_diff(
+    current: list[AppFleetSnapshot],
+    fresh: list[AppFleetSnapshot],
+) -> list[int]:
+    by_id = {snap.spec.app_id: snap for snap in current}
+    changed_indices: list[int] = []
+    for idx, new_s in enumerate(fresh):
+        old_s = by_id.get(new_s.spec.app_id)
+        if old_s is None and idx < len(current):
+            old_s = current[idx]
+        if old_s is None or snapshot_fingerprint(old_s) != snapshot_fingerprint(new_s):
+            changed_indices.append(idx)
+    if changed_indices and len(fresh) == len(current):
+        _refresh_feedback_on_change(current, fresh, changed_indices)
+    return changed_indices
+
+
 def sync_revalidated_cache() -> bool:
     """Übernimmt ein abgeschlossenes SWR-Ergebnis aus dem Prozess-Cache in den Session-State."""
     cache_key = st.session_state.get("_fleet_cache_key")
@@ -127,16 +159,106 @@ def sync_revalidated_cache() -> bool:
     fresh = list(entry.snapshots)
     st.session_state["fleet_snapshots"] = fresh
     st.session_state["_fleet_cache_ts"] = entry.cached_at_monotonic
-    if len(fresh) == len(current):
-        changed_indices = [
-            idx
-            for idx, (old_s, new_s) in enumerate(zip(current, fresh, strict=True))
-            if snapshot_fingerprint(old_s) != snapshot_fingerprint(new_s)
-        ]
-        if changed_indices:
-            st.session_state["_persist_snapshot_indices"] = changed_indices
-            _refresh_feedback_on_change(current, fresh, changed_indices)
+    changed_indices = _apply_snapshot_diff(current, fresh)
+    if changed_indices:
+        st.session_state["_persist_snapshot_indices"] = changed_indices
     return True
+
+
+def sync_newer_fleet_cache() -> bool:
+    """Übernimmt einen neueren Flotten-Snapshot aus dem geteilten Prozess-Cache (z. B. anderer Tab)."""
+    cache_key = st.session_state.get("_fleet_cache_key")
+    if not isinstance(cache_key, tuple) or is_revalidating(cache_key):
+        return False
+    entry = get_cached_fleet_by_key(cache_key)
+    last_ts = float(st.session_state.get("_fleet_cache_ts", 0.0))
+    if entry is None or entry.cached_at_monotonic <= last_ts:
+        return False
+
+    current = list(st.session_state.get("fleet_snapshots", []))
+    fresh = list(entry.snapshots)
+    st.session_state["fleet_snapshots"] = fresh
+    st.session_state["_fleet_cache_ts"] = entry.cached_at_monotonic
+    changed_indices = _apply_snapshot_diff(current, fresh)
+    if changed_indices:
+        st.session_state["_persist_snapshot_indices"] = changed_indices
+    return True
+
+
+def should_run_steady_refresh(
+    snapshots: list[AppFleetSnapshot],
+    *,
+    now_utc: datetime | None = None,
+    now_monotonic: float | None = None,
+) -> bool:
+    """Prüft anhand des tatsächlichen Snapshot-Alters (mit Backoff), ob ein Steady-Refresh fällig ist."""
+    if not snapshots:
+        return False
+    now_mono = time.monotonic() if now_monotonic is None else now_monotonic
+    last_attempt = float(st.session_state.get("_steady_poll_attempt_ts", 0.0))
+    if last_attempt > 0.0 and (now_mono - last_attempt) < STEADY_RETRY_BACKOFF_SECONDS:
+        return False
+
+    checked_at = latest_snapshot_checked_at(snapshots)
+    if checked_at is not None:
+        now_u = now_utc or datetime.now(UTC)
+        age_seconds = (now_u - checked_at).total_seconds()
+    else:
+        cache_ts = float(st.session_state.get("_fleet_cache_ts", 0.0))
+        age_seconds = (now_mono - cache_ts) if cache_ts > 0.0 else float(STEADY_POLL_INTERVAL_SECONDS)
+    return age_seconds >= float(STEADY_POLL_INTERVAL_SECONDS)
+
+
+def is_freshness_caption_stale(
+    snapshots: list[AppFleetSnapshot],
+    *,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Prüft, ob die sichtbare `Stand: HH:MM (vor X Min)`-Zeile aktualisiert werden muss."""
+    rendered = st.session_state.get("_fleet_rendered_caption")
+    if not isinstance(rendered, str) or not rendered:
+        return False
+    external_only = bool(st.session_state.get("_fleet_caption_external_only"))
+    target = [s for s in snapshots if not s.spec.is_integrated] if external_only else snapshots
+    expected = format_freshness_caption(
+        latest_snapshot_checked_at(target),
+        is_revalidating=is_swr_pending(),
+        now=now_utc,
+    )
+    return expected != rendered
+
+
+def _fetch_fast_updates(
+    coordinator: FleetCheckCoordinator,
+    current: list[AppFleetSnapshot],
+) -> list[AppFleetSnapshot] | None:
+    raw_fb = st.session_state.get("overview_feedback")
+    wake_titles = set(raw_fb.get("wake_titles", [])) if isinstance(raw_fb, dict) else set()
+    worker_titles = set(raw_fb.get("worker_titles", [])) if isinstance(raw_fb, dict) else set()
+    pending_indices = [
+        idx
+        for idx, snap in enumerate(current)
+        if _has_active_worker(snap)
+        or snap.spec.title in wake_titles
+        or snap.spec.title in worker_titles
+    ]
+    if not pending_indices:
+        return None
+    try:
+        with ThreadPoolExecutor(max_workers=len(pending_indices)) as pool:
+            fetched = list(
+                pool.map(
+                    lambda i: coordinator.check_single_app(current[i].spec, None),
+                    pending_indices,
+                )
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Fast live poll failed: %s", exc)
+        return None
+    updated = list(current)
+    for idx, snap in zip(pending_indices, fetched, strict=True):
+        updated[idx] = snap
+    return updated
 
 
 def poll_live_updates(coordinator: FleetCheckCoordinator, *, fast_only: bool) -> bool:
@@ -145,65 +267,51 @@ def poll_live_updates(coordinator: FleetCheckCoordinator, *, fast_only: bool) ->
     if not current:
         return False
 
-    raw_fb = st.session_state.get("overview_feedback")
-    wake_titles = set(raw_fb.get("wake_titles", [])) if isinstance(raw_fb, dict) else set()
-    worker_titles = set(raw_fb.get("worker_titles", [])) if isinstance(raw_fb, dict) else set()
-
     if fast_only:
-        pending_indices = [
-            idx
-            for idx, snap in enumerate(current)
-            if _has_active_worker(snap)
-            or snap.spec.title in wake_titles
-            or snap.spec.title in worker_titles
-        ]
-        if not pending_indices:
+        new_snapshots = _fetch_fast_updates(coordinator, current)
+        if not new_snapshots:
             return False
-        with ThreadPoolExecutor(max_workers=len(pending_indices)) as pool:
-            fetched = list(
-                pool.map(
-                    lambda i: coordinator.check_single_app(current[i].spec, None),
-                    pending_indices,
-                )
-            )
-        new_snapshots = list(current)
-        for idx, updated in zip(pending_indices, fetched, strict=True):
-            new_snapshots[idx] = updated
     else:
-        new_snapshots = coordinator.refresh_quiet_all(current)
-        if len(new_snapshots) != len(current):
+        try:
+            new_snapshots = coordinator.refresh_quiet_all(current)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Steady live poll failed: %s", exc)
+            return False
+        if not new_snapshots:
             return False
 
-    changed_indices = [
-        idx
-        for idx, (old_s, new_s) in enumerate(zip(current, new_snapshots, strict=True))
-        if snapshot_fingerprint(old_s) != snapshot_fingerprint(new_s)
-    ]
+    changed_indices = _apply_snapshot_diff(current, new_snapshots)
     if fast_only and not changed_indices:
         return False
 
     st.session_state["fleet_snapshots"] = new_snapshots
     _sync_fleet_cache_entry(new_snapshots)
+    if not fast_only:
+        st.session_state.pop("_steady_poll_attempt_ts", None)
     if changed_indices:
         st.session_state["_persist_snapshot_indices"] = changed_indices
-        _refresh_feedback_on_change(current, new_snapshots, changed_indices)
         mark_ai_ui_cache_stale()
     return True
 
 
-def _run_poller_tick(
+def run_steady_poller_tick(
     coordinator: FleetCheckCoordinator,
     *,
-    fast_only: bool,
-    min_elapsed: float,
-) -> None:
-    now = time.monotonic()
-    last_ts = float(st.session_state.get("_live_poll_last_ts", 0.0))
-    if now - last_ts < min_elapsed:
-        return
-    st.session_state["_live_poll_last_ts"] = now
-    if poll_live_updates(coordinator, fast_only=fast_only):
-        st.rerun(scope="app")
+    now_utc: datetime | None = None,
+    now_monotonic: float | None = None,
+) -> bool:
+    """Führt einen leichten 30s-Tick aus: Cache-Pickup, fälliger Steady-Refresh oder Uhr-Update."""
+    now_mono = time.monotonic() if now_monotonic is None else now_monotonic
+    if _is_inline_render_tick(now_mono):
+        return False
+    if sync_revalidated_cache() or sync_newer_fleet_cache():
+        return True
+    current = list(st.session_state.get("fleet_snapshots", []))
+    if should_run_steady_refresh(current, now_utc=now_utc, now_monotonic=now_mono):
+        st.session_state["_steady_poll_attempt_ts"] = now_mono
+        if poll_live_updates(coordinator, fast_only=False):
+            return True
+    return is_freshness_caption_stale(current, now_utc=now_utc)
 
 
 @st.fragment(run_every=FAST_POLL_INTERVAL_SECONDS)
@@ -211,16 +319,21 @@ def _fast_live_poller(coordinator: FleetCheckCoordinator) -> None:
     if sync_revalidated_cache():
         st.rerun(scope="app")
         return
-    _run_poller_tick(coordinator, fast_only=True, min_elapsed=4.0)
+    now = time.monotonic()
+    if _is_inline_render_tick(now):
+        return
+    last_fast = float(st.session_state.get("_fast_poll_last_ts", 0.0))
+    if now - last_fast < _INLINE_RENDER_GUARD_SECONDS:
+        return
+    st.session_state["_fast_poll_last_ts"] = now
+    if poll_live_updates(coordinator, fast_only=True):
+        st.rerun(scope="app")
 
 
-@st.fragment(run_every=STEADY_POLL_INTERVAL_SECONDS)
+@st.fragment(run_every=STEADY_TICK_INTERVAL_SECONDS)
 def _steady_live_poller(coordinator: FleetCheckCoordinator) -> None:
-    _run_poller_tick(
-        coordinator,
-        fast_only=False,
-        min_elapsed=float(STEADY_POLL_INTERVAL_SECONDS - 10),
-    )
+    if run_steady_poller_tick(coordinator):
+        st.rerun(scope="app")
 
 
 def render_live_status_poller(
@@ -229,8 +342,8 @@ def render_live_status_poller(
     *,
     enable_steady: bool = False,
 ) -> None:
-    """Aktiviert Fast-Polling (6s) bei aktivem Worker/Wakeup/SWR oder Steady-Refresh (5 Min)."""
-    st.session_state["_live_poll_last_ts"] = time.monotonic()
+    """Aktiviert Fast-Polling (6s) bei aktivem Worker/Wakeup/SWR oder Steady-Ticks (30s)."""
+    st.session_state["_live_poll_render_ts"] = time.monotonic()
     if has_pending_activity(snapshots) or is_swr_pending():
         _fast_live_poller(coordinator)
     elif enable_steady and snapshots:

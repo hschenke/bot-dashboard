@@ -351,12 +351,17 @@ class FleetCheckCoordinator:
 
     def refresh_quiet_all(self, current: list[AppFleetSnapshot]) -> list[AppFleetSnapshot]:
         """Hintergrund-Refresh: prüft URLs/DBs (und Workflows falls GitHub-Token aktiv ist)."""
-        if bool(getattr(self._github_probe, "has_token", True)) or not current:
+        if not current:
             return self.check_all_apps(repository=None, refresh_apps=False)
+        has_token = bool(getattr(self._github_probe, "has_token", True))
         with ThreadPoolExecutor(max_workers=len(current)) as pool:
             return list(
                 pool.map(
-                    lambda s: self.check_single_app(s.spec, None, cached_workflows=s.effective_workflows),
+                    lambda s: self.check_single_app(
+                        s.spec,
+                        None,
+                        cached_workflows=None if has_token else s.effective_workflows,
+                    ),
                     current,
                 )
             )

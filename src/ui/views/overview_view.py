@@ -79,12 +79,13 @@ def render_overview_view(
     swr_active = bool(st.session_state.get("_fleet_swr_pending")) or is_revalidating(
         cache_key if isinstance(cache_key, tuple) else None
     )
-    st.caption(
-        format_freshness_caption(
-            latest_snapshot_checked_at(external_snapshots),
-            is_revalidating=swr_active,
-        )
+    caption_text = format_freshness_caption(
+        latest_snapshot_checked_at(external_snapshots),
+        is_revalidating=swr_active,
     )
+    st.session_state["_fleet_rendered_caption"] = caption_text
+    st.session_state["_fleet_caption_external_only"] = True
+    st.caption(caption_text)
     for idx, snap in enumerate(external_snapshots):
         render_app_card(snap, coordinator, repository, role, idx)
     render_instant_overlay_bridge()

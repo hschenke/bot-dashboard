@@ -280,6 +280,34 @@ def test_trigger_specific_workflow_and_quiet_refresh() -> None:
     mock_gh.check_app_workflows.assert_not_called()
 
 
+def test_refresh_quiet_all_with_token_skips_discovery_and_refreshes_known_specs() -> None:
+    snap = _make_snapshot("app_alpha", "App Alpha")
+    settings = AppSettings(streamlit_cloud_user="demo-user")
+    mock_url = MagicMock()
+    mock_gh = MagicMock()
+    mock_db = MagicMock()
+    mock_discovery = MagicMock()
+    mock_url.check_app_url.return_value = snap.url_check
+    mock_gh.has_token = True
+    mock_gh.check_app_workflows.return_value = snap.effective_workflows
+    mock_db.inspect_bot_database.return_value = snap.db_check
+
+    coord = FleetCheckCoordinator(
+        settings,
+        url_probe=mock_url,
+        github_probe=mock_gh,
+        db_inspector=mock_db,
+        discovery=mock_discovery,
+    )
+    quiet_res = coord.refresh_quiet_all([snap])
+    assert len(quiet_res) == 1
+    assert quiet_res[0].spec.app_id == "app_alpha"
+    mock_discovery.discover_apps.assert_not_called()
+    mock_url.check_app_url.assert_called_once_with(snap.spec)
+    mock_gh.check_app_workflows.assert_called_once_with(snap.spec)
+    mock_db.inspect_bot_database.assert_called_once_with(snap.spec)
+
+
 def test_health_diagnostics_breakdown_and_optional_components() -> None:
     from src.checks.diagnostics import (
         collect_health_diagnostics,

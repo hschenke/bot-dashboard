@@ -12,7 +12,7 @@ from src.domain.enums import HealthStatus, WorkflowRunState
 from src.domain.exceptions import ProbeError
 from src.domain.models import AppFleetSnapshot
 from src.storage.repository import SqlDashboardRepository
-from src.ui.fleet_cache import set_cached_fleet
+from src.ui.fleet_cache import get_cached_fleet_by_key, set_cached_fleet
 from src.ui.task_overlay import run_with_task_overlay
 from src.ui.views.ai_task_overlay import mark_ai_ui_cache_stale
 from src.ui.views.overview_feedback import (
@@ -28,6 +28,10 @@ def _sync_fleet_cache(snapshots: list[AppFleetSnapshot], discovery_error: str = 
     cache_key = st.session_state.get("_fleet_cache_key")
     if isinstance(cache_key, tuple):
         set_cached_fleet(None, snapshots, discovery_error, cache_key=cache_key)
+        entry = get_cached_fleet_by_key(cache_key)
+        if entry is not None:
+            st.session_state["_fleet_cache_ts"] = entry.cached_at_monotonic
+    st.session_state.pop("_steady_poll_attempt_ts", None)
 
 
 def _run_fleet_overlay(
