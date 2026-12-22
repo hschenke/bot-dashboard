@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import threading
 from datetime import datetime
 
 import streamlit as st
@@ -13,9 +15,10 @@ from src.research.enums import JobStatus, ResearchDepth
 from src.research.models import ResearchJob
 from src.research.notifications.email_renderer import format_cost_usd, format_duration_human
 from src.research.settings import ResearchSettings
-from src.research.storage.repository import SqlResearchRepository
+from src.research.storage.repository import SqlResearchRepository, create_research_repository
 from src.research.worker.dispatcher import JobDispatcher
 from src.ui.formatters import format_iso_timestamp
+from src.ui.research_cache import ResearchUiSnapshot, invalidate_research_ui_cache
 
 ACTIVE_JOB_STATUSES: tuple[JobStatus, ...] = (JobStatus.RUNNING, JobStatus.QUEUED)
 RECENT_FINISHED_LIMIT: int = 10
@@ -38,11 +41,28 @@ def _jump_to_tab(slug: str, *, job_id: str = "") -> None:
     st.rerun()
 
 
+def _auto_recover_async(settings: ResearchSettings) -> None:
+    def _worker() -> None:
+        repo: SqlResearchRepository | None = None
+        try:
+            repo = create_research_repository(settings, initialize=False)
+            JobDispatcher(settings).auto_recover_stale_jobs(repo)
+        except Exception:  # noqa: BLE001
+            return
+        finally:
+            if repo is not None:
+                repo.close()
+
+    threading.Thread(target=_worker, name="research-auto-recover", daemon=True).start()
+
+
 def render_research_jobs_tab(
     settings: ResearchSettings,
     repository: SqlResearchRepository,
     role: AuthRole,
     cfg: DomainConfig,
+    *,
+    snapshot: ResearchUiSnapshot | None = None,
 ) -> None:
     """Shows live jobs (auto-refreshing only when active) and recent finished jobs."""
     flash_msg = st.session_state.pop("_research_jobs_flash", None)
@@ -52,10 +72,15 @@ def render_research_jobs_tab(
     if warn_msg:
         st.warning(str(warn_msg))
 
-    if repository.count_jobs(statuses=ACTIVE_JOB_STATUSES) > 0:
+    has_active = (
+        bool(snapshot.active_jobs)
+        if snapshot is not None
+        else repository.count_jobs(statuses=ACTIVE_JOB_STATUSES) > 0
+    )
+    if has_active:
         _render_live_jobs_fragment(settings, repository, role, cfg)
     else:
-        _render_idle_jobs_view(settings, repository, role, cfg)
+        _render_idle_jobs_view(settings, repository, role, cfg, snapshot=snapshot)
 
 
 def _render_idle_jobs_view(
@@ -63,20 +88,42 @@ def _render_idle_jobs_view(
     repository: SqlResearchRepository,
     role: AuthRole,
     cfg: DomainConfig,
+    *,
+    snapshot: ResearchUiSnapshot | None = None,
 ) -> None:
-    JobDispatcher(settings).auto_recover_stale_jobs(repository)
+    if not os.getenv("PYTEST_CURRENT_TEST") and getattr(repository, "is_remote", False):
+        _auto_recover_async(settings)
+    else:
+        JobDispatcher(settings).auto_recover_stale_jobs(repository)
     col_head, col_btn = st.columns([4, 1], vertical_alignment="center")
     with col_head:
         st.caption("No active jobs · Auto-refresh paused")
     with col_btn:
         if st.button("Refresh", key="res_idle_refresh", width="stretch"):
+            invalidate_research_ui_cache()
             st.rerun()
-    recent = repository.list_jobs(
-        statuses=(JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.COMPLETED),
-        limit=RECENT_FINISHED_LIMIT,
-    )
+    if snapshot is not None:
+        recent = list(snapshot.recent_jobs)
+        costs_override: dict[str, float] | None = snapshot.report_costs
+        counts_override: dict[str, tuple[int, int]] | None = snapshot.report_model_counts
+    else:
+        recent = repository.list_jobs(
+            statuses=(JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.COMPLETED),
+            limit=RECENT_FINISHED_LIMIT,
+        )
+        costs_override = None
+        counts_override = None
     if recent:
-        _render_recent_section(recent, settings, repository, role, cfg, has_active=False)
+        _render_recent_section(
+            recent,
+            settings,
+            repository,
+            role,
+            cfg,
+            has_active=False,
+            costs_override=costs_override,
+            counts_override=counts_override,
+        )
     else:
         st.info("No research jobs yet.")
 
@@ -167,6 +214,7 @@ def _render_active_job_card(
                 with c_stop:
                     if st.button("Stop", key=f"res_stop_{job.id}", width="stretch"):
                         repository.request_cancellation(job.id)
+                        invalidate_research_ui_cache()
                         warn = dispatcher.stop_job_execution(
                             job.id, worker_id=job.worker_id, async_remote=not is_remote
                         )
@@ -180,6 +228,7 @@ def _render_active_job_card(
                             job.id, worker_id=job.worker_id, async_remote=not is_remote
                         )
                         repository.delete_job_and_report(job.id)
+                        invalidate_research_ui_cache()
                         _jump_to_tab("jobs")
         st.progress(job.progress_percent / 100.0, text=f"{job.progress_percent}% – {job.status_message}")
         if job.progress_log:
@@ -196,10 +245,18 @@ def _render_recent_section(
     cfg: DomainConfig,
     *,
     has_active: bool,
+    costs_override: dict[str, float] | None = None,
+    counts_override: dict[str, tuple[int, int]] | None = None,
 ) -> None:
     completed_ids = [j.id for j in recent if j.status == JobStatus.COMPLETED]
-    costs = repository.get_report_costs(completed_ids) if completed_ids else {}
-    model_counts = repository.get_report_model_counts(completed_ids) if completed_ids else {}
+    if costs_override is not None:
+        costs = costs_override
+    else:
+        costs = repository.get_report_costs(completed_ids) if completed_ids else {}
+    if counts_override is not None:
+        model_counts = counts_override
+    else:
+        model_counts = repository.get_report_model_counts(completed_ids) if completed_ids else {}
     with st.expander(f"History ({len(recent)})", expanded=not has_active):
         if (
             role == AuthRole.ADMIN
@@ -207,6 +264,7 @@ def _render_recent_section(
             and st.button("Delete Failed/Cancelled", key="res_purge_failed")
         ):
             repository.delete_jobs_by_status((JobStatus.CANCELLED, JobStatus.FAILED))
+            invalidate_research_ui_cache()
             st.rerun()
         for job in recent:
             is_done = job.status == JobStatus.COMPLETED
@@ -230,17 +288,20 @@ def _render_recent_section(
                         with cd:
                             if role == AuthRole.ADMIN and st.button("🗑️", key=f"res_del_d_{job.id}", width="stretch"):
                                 repository.delete_job_and_report(job.id)
+                                invalidate_research_ui_cache()
                                 st.rerun()
                     elif role == AuthRole.ADMIN:
                         cr, cd = st.columns(2)
                         with cr:
                             if st.button("Retry", key=f"res_retry_{job.id}", width="stretch"):
                                 if repository.requeue_job(job.id):
+                                    invalidate_research_ui_cache()
                                     JobDispatcher(settings).dispatch(job.id, depth=job.depth)
                                 _jump_to_tab("jobs")
                         with cd:
                             if st.button("🗑️", key=f"res_del_f_{job.id}", width="stretch"):
                                 repository.delete_job_and_report(job.id)
+                                invalidate_research_ui_cache()
                                 st.rerun()
                 if job.error_message and not is_done:
                     st.error(f"Error: {job.error_message}")

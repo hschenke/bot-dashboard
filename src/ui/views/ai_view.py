@@ -13,6 +13,7 @@ from src.__version__ import __version__
 from src.ai.brain_bridge import create_dashboard_brain, sync_builtin_app_profiles
 from src.config.settings import AppSettings
 from src.domain.enums import AuthRole
+from src.ui.nav_transition import render_page_skeleton_html
 from src.ui.notifications import emit_toast, render_dismissible_alert
 from src.ui.task_overlay import render_tab_url_sync_bridge
 from src.ui.views.ai_live_poller import (
@@ -28,6 +29,7 @@ from src.ui.views.ai_task_overlay import (
     format_ai_freshness_caption,
     format_pipeline_feedback,
     get_ai_ui_checked_at,
+    get_cached_ai_ui_entry,
     invalidate_ai_ui_cache,
     load_cached_ui_state_for_settings,
     render_instant_overlay_bridge,
@@ -202,14 +204,22 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
             _ensure_builtin_profiles_synced(settings, resolved)
             return resolved.load_ui_state()
 
-        ui_state, secret_statuses = load_cached_ui_state_for_settings(
-            settings,
-            _load_fresh,
-            background_loader_fn=lambda: load_ai_state_isolated(
+        is_cold_ai = get_cached_ai_ui_entry(settings) is None
+        load_slot = st.empty() if is_cold_ai else None
+        if load_slot is not None:
+            load_slot.markdown(render_page_skeleton_html("tabs"), unsafe_allow_html=True)
+        try:
+            ui_state, secret_statuses = load_cached_ui_state_for_settings(
                 settings,
-                brain_factory=create_dashboard_brain,
-            ),
-        )
+                _load_fresh,
+                background_loader_fn=lambda: load_ai_state_isolated(
+                    settings,
+                    brain_factory=create_dashboard_brain,
+                ),
+            )
+        finally:
+            if load_slot is not None:
+                load_slot.empty()
         models, tools, seqs = ui_state.models, ui_state.tools, ui_state.sequences
 
         run_pipeline = st.button(

@@ -21,6 +21,7 @@ from src.alerts.settings import AlertSettings
 from src.alerts.storage.repository import SqlAlertRepository
 from src.alerts.worker.dispatcher import AlertWorkDispatcher
 from src.domain.enums import AuthRole
+from src.ui.alerts_cache import invalidate_alerts_ui_cache
 from src.ui.views.alerts_formatters import (
     AI_BRAIN_TIER_HELP,
     AI_TIER_LABELS,
@@ -521,6 +522,7 @@ def _handle_save_submission(
             ai_tier=ai_tier,
         )
         repository.upsert_rule(rule)
+        invalidate_alerts_ui_cache()
         st.session_state.pop("compiled_draft", None)
 
         level = "success"
@@ -530,6 +532,7 @@ def _handle_save_submission(
         if run_immediately:
             with st.spinner("Running initial Live Check..."):
                 outcome, msg = dispatcher.check_rule_now(rule.id, repository=repository)
+            invalidate_alerts_ui_cache()
             if outcome and outcome.outcome == CheckOutcome.TRIGGERED:
                 level = "triggered"
                 message = (

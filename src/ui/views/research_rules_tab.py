@@ -20,6 +20,11 @@ from src.research.enums import JobStatus, ResearchDepth
 from src.research.settings import ResearchSettings
 from src.research.storage.repository import SqlResearchRepository
 from src.research.worker.dispatcher import JobDispatcher
+from src.ui.research_cache import (
+    ResearchUiSnapshot,
+    get_cached_orchestrator_preview,
+    invalidate_research_ui_cache,
+)
 
 _AUTO_LABEL = "Auto (Best Diverse)"
 _CACHE_KEY = "_cached_research_domain_config"
@@ -27,6 +32,7 @@ _CACHE_KEY = "_cached_research_domain_config"
 
 def _persist_config(repository: SqlResearchRepository, updated: DomainConfig) -> None:
     saved = repository.save_domain_config(updated)
+    invalidate_research_ui_cache()
     st.session_state[_CACHE_KEY] = saved
     st.session_state["_research_rules_flash"] = "Research rules saved."
     st.session_state["_research_force_tab"] = "rules"
@@ -39,6 +45,8 @@ def render_research_rules_tab(
     repository: SqlResearchRepository,
     role: AuthRole,
     cfg: DomainConfig,
+    *,
+    snapshot: ResearchUiSnapshot | None = None,
 ) -> None:
     """Renders editable model pinning, style/formats, prompts, defaults, and Raw YAML."""
     is_admin = role == AuthRole.ADMIN
@@ -46,13 +54,19 @@ def render_research_rules_tab(
     if flash:
         st.success(str(flash))
 
-    has_custom = repository.has_custom_domain_config()
+    has_custom = (
+        snapshot.has_custom_config
+        if snapshot is not None
+        else repository.has_custom_domain_config()
+    )
     col_info, col_reset = st.columns([3.5, 1.3], vertical_alignment="center")
     with col_info:
         st.caption("Custom DB override active" if has_custom else "Using default `config/research_settings.yaml`")
     with col_reset:
         if is_admin and has_custom and st.button("Reset to Defaults", key="res_cfg_reset", width="stretch"):
-            st.session_state[_CACHE_KEY] = repository.reset_domain_config()
+            reset_cfg = repository.reset_domain_config()
+            invalidate_research_ui_cache()
+            st.session_state[_CACHE_KEY] = reset_cfg
             st.session_state["_research_rules_flash"] = "Reset to defaults."
             st.session_state["_research_force_tab"] = "rules"
             st.session_state["_research_tab_nonce"] = int(st.session_state.get("_research_tab_nonce", 0)) + 1
@@ -62,7 +76,7 @@ def render_research_rules_tab(
         ["🤖 Models & Limits", "✂️ Style & Formats", "✍️ Prompts", "📄 Raw YAML"]
     )
     with t_orch:
-        _render_orchestrator_tab(cfg, settings, repository, is_admin)
+        _render_orchestrator_tab(cfg, settings, repository, is_admin, snapshot=snapshot)
     with t_style:
         _render_style_tab(cfg, repository, is_admin)
     with t_prompts:
@@ -76,8 +90,16 @@ def _render_orchestrator_tab(
     settings: ResearchSettings,
     repository: SqlResearchRepository,
     is_admin: bool,
+    *,
+    snapshot: ResearchUiSnapshot | None = None,
 ) -> None:
-    _, _, available_models = preview_orchestrator_models(cfg.default_depth, count=cfg.orchestrator.fanout_model_count)
+    _, _, available_models = get_cached_orchestrator_preview(
+        cfg.default_depth,
+        count=cfg.orchestrator.fanout_model_count,
+        pinned_model_ids=cfg.orchestrator.pinned_model_ids,
+        pinned_merger_id=cfg.orchestrator.pinned_merger_model_id,
+        preview_fn=preview_orchestrator_models,
+    )
     pin_options = ["", *available_models]
     for existing_pin in [*cfg.orchestrator.pinned_model_ids, cfg.orchestrator.pinned_merger_model_id]:
         if existing_pin and existing_pin not in pin_options:
@@ -171,9 +193,11 @@ def _render_orchestrator_tab(
             )
 
     if is_admin:
-        stale_jobs = [
-            j for j in repository.list_jobs(statuses=(JobStatus.QUEUED, JobStatus.RUNNING), limit=10)
-        ]
+        stale_jobs = (
+            list(snapshot.active_jobs)
+            if snapshot is not None
+            else repository.list_jobs(statuses=(JobStatus.QUEUED, JobStatus.RUNNING), limit=10)
+        )
         if stale_jobs and st.button("Re-dispatch Queued/Stale Jobs", key="res_redispatch_btn"):
             JobDispatcher(settings).auto_recover_stale_jobs(repository)
             st.toast("Recovery check triggered.")

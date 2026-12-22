@@ -16,6 +16,7 @@ from src.alerts.sanitization import escape_html
 from src.alerts.storage.repository import SqlAlertRepository
 from src.alerts.worker.dispatcher import AlertWorkDispatcher
 from src.domain.enums import AuthRole
+from src.ui.alerts_cache import AlertsUiSnapshot, invalidate_alerts_ui_cache
 from src.ui.views.alerts_diagnostics import (
     render_check_log_diagnostics,
     render_last_error_diagnostics,
@@ -79,11 +80,21 @@ def render_active_alerts_tab(
     repository: SqlAlertRepository,
     dispatcher: AlertWorkDispatcher,
     role: AuthRole,
+    *,
+    snapshot: AlertsUiSnapshot | None = None,
 ) -> None:
     """Renders compact KPI tiles and collapsible cards for all configured alert rules."""
     _render_post_save_feedback()
-    rules = repository.list_rules()
-    events = repository.list_events(limit=20)
+    if snapshot is not None:
+        rules = list(snapshot.rules)
+        events = list(snapshot.events[:20])
+        logs_map: dict[str, list[CheckLogEntry]] = {
+            rid: list(entries) for rid, entries in snapshot.logs_by_rule.items()
+        }
+    else:
+        rules = repository.list_rules()
+        events = repository.list_events(limit=20)
+        logs_map = repository.list_recent_check_logs_by_rule(per_rule_limit=8) if rules else {}
     kpi_html = build_kpi_grid_html(
         active_count=sum(1 for r in rules if r.status == RuleStatus.ACTIVE),
         total_count=len(rules),
@@ -100,9 +111,8 @@ def render_active_alerts_tab(
         )
         return
 
-    logs_by_rule = repository.list_recent_check_logs_by_rule(per_rule_limit=8)
     for rule in rules:
-        _render_single_rule_card(rule, logs_by_rule.get(rule.id, []), repository, dispatcher, role)
+        _render_single_rule_card(rule, logs_map.get(rule.id, []), repository, dispatcher, role)
 
 
 def _build_expander_label(rule: AlertRule, *, triggered_last_check: bool = False) -> str:
@@ -214,6 +224,7 @@ def _render_admin_controls(
         next_status = RuleStatus.PAUSED if is_active else RuleStatus.ACTIVE
         if st.button(label, key=f"tgl_{rule.id}", width="stretch"):
             repository.set_rule_status(rule.id, next_status, utc_now_iso())
+            invalidate_alerts_ui_cache()
             st.rerun()
     with b3:
         if st.button("✏️ Edit", key=f"edit_{rule.id}", disabled=is_editing, width="stretch"):
@@ -246,6 +257,7 @@ def _trigger_manual_check(
 ) -> None:
     with st.spinner(f"Checking »{rule.title}«..."):
         outcome, msg = dispatcher.check_rule_now(rule.id, repository=repository)
+    invalidate_alerts_ui_cache()
     if outcome and outcome.outcome == CheckOutcome.TRIGGERED:
         st.toast(f"Alert triggered: {rule.title}", icon=":material/notifications_active:")
     else:
@@ -266,6 +278,7 @@ def _render_interval_selector(rule: AlertRule, repository: SqlAlertRepository) -
     )
     if new_interval != rule.check_interval_minutes:
         repository.upsert_rule(replace(rule, check_interval_minutes=new_interval, updated_at=utc_now_iso()))
+        invalidate_alerts_ui_cache()
         st.rerun()
 
 
@@ -293,6 +306,7 @@ def _render_delete_confirmation(rule: AlertRule, repository: SqlAlertRepository)
                 st.session_state.pop("confirm_delete_rule_id", None)
                 st.session_state.pop(f"confirm_del_chk_{rule.id}", None)
                 repository.delete_rule(rule.id)
+                invalidate_alerts_ui_cache()
                 st.toast(f"Alert deleted: {rule.title}")
                 st.rerun()
 

@@ -10,6 +10,12 @@ from src.alerts.storage.repository import SqlAlertRepository, create_alert_repos
 from src.alerts.worker.dispatcher import AlertWorkDispatcher
 from src.config.settings import AppSettings
 from src.domain.enums import AuthRole
+from src.ui.alerts_cache import (
+    get_cached_alerts_snapshot,
+    load_alerts_ui_snapshot,
+    render_alerts_swr_poller,
+)
+from src.ui.nav_transition import PAGE_SHELL_META, render_page_skeleton_html
 from src.ui.task_overlay import render_tab_url_sync_bridge
 from src.ui.views.alerts_active_tab import render_active_alerts_tab
 from src.ui.views.alerts_formatters import (
@@ -104,21 +110,37 @@ def _is_readonly_events_link(role: AuthRole) -> bool:
 
 def render_alerts_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> None:
     """Renders the integrated Alerts page with Active Alerts, New Alert, and Alert History tabs."""
-    st.header("🔔 Alerts")
+    st.header(PAGE_SHELL_META["alerts"].title)
+    st.caption(PAGE_SHELL_META["alerts"].subtitle)
     alert_settings = load_alert_settings(dashboard_settings=settings)
     repository = _get_shared_alert_repository(alert_settings)
     dispatcher = _get_shared_alert_dispatcher(alert_settings)
 
+    is_cold_remote = bool(
+        getattr(repository, "is_remote", False)
+        and get_cached_alerts_snapshot(repository) is None
+    )
+    load_slot = st.empty() if is_cold_remote else None
+    if load_slot is not None:
+        load_slot.markdown(render_page_skeleton_html("alerts"), unsafe_allow_html=True)
+    try:
+        snapshot = load_alerts_ui_snapshot(repository, alert_settings)
+    finally:
+        if load_slot is not None:
+            load_slot.empty()
+
     if _is_readonly_events_link(role):
-        render_alerts_history_tab(repository, role=role, settings=settings)
+        render_alerts_history_tab(repository, role=role, settings=settings, snapshot=snapshot)
+        render_alerts_swr_poller(repository)
         return
 
     tab_active, tab_new, tab_history = _open_alert_tabs()
     with tab_active:
-        render_active_alerts_tab(repository, dispatcher, role)
+        render_active_alerts_tab(repository, dispatcher, role, snapshot=snapshot)
     with tab_new:
         render_new_alert_tab(alert_settings, repository, dispatcher, role)
     with tab_history:
-        render_alerts_history_tab(repository, role=role, settings=settings)
+        render_alerts_history_tab(repository, role=role, settings=settings, snapshot=snapshot)
 
     render_tab_url_sync_bridge("alert_tab", list(ALERT_TAB_SLUGS))
+    render_alerts_swr_poller(repository)

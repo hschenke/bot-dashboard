@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import html
+import time
 
 import streamlit as st
 
 from src.checks.storage_limits import evaluate_storage_limit, format_storage_limit_mb
+from src.config.constants import DB_STORAGE_POLICY_CACHE_TTL_SECONDS
 from src.domain.exceptions import StorageError
 from src.domain.models import (
     AppFleetSnapshot,
@@ -17,14 +19,38 @@ from src.storage.repository import SqlDashboardRepository
 from src.ui.formatters import format_storage_size
 from src.ui.notifications import emit_toast
 
+_POLICY_CACHE_KEY = "_db_storage_policy_cache"
+
+
+def _resolve_repo_cache_key(repository: SqlDashboardRepository | None) -> str | None:
+    if repository is None:
+        return None
+    key = getattr(repository, "cache_identity", None)
+    return key if isinstance(key, str) and key else None
+
 
 def load_storage_policy(repository: SqlDashboardRepository | None) -> DbStorageLimitPolicy:
-    """Lädt die gespeicherte Turso-Limit-Policy fehlertolerant (inkl. Test-Mock-Schutz)."""
+    """Lädt die gespeicherte Turso-Limit-Policy fehlertolerant (mit kurzem Session-Cache)."""
     if repository is None or not hasattr(repository, "get_storage_limit_policy"):
         return DbStorageLimitPolicy()
+    cache_key = _resolve_repo_cache_key(repository)
+    now = time.monotonic()
+    if cache_key is not None:
+        cached = st.session_state.get(_POLICY_CACHE_KEY)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 3
+            and cached[0] == cache_key
+            and (now - float(cached[1])) < DB_STORAGE_POLICY_CACHE_TTL_SECONDS
+            and isinstance(cached[2], DbStorageLimitPolicy)
+        ):
+            return cached[2]
     try:
         loaded = repository.get_storage_limit_policy()
-        return loaded if isinstance(loaded, DbStorageLimitPolicy) else DbStorageLimitPolicy()
+        policy = loaded if isinstance(loaded, DbStorageLimitPolicy) else DbStorageLimitPolicy()
+        if cache_key is not None:
+            st.session_state[_POLICY_CACHE_KEY] = (cache_key, now, policy)
+        return policy
     except StorageError:
         return DbStorageLimitPolicy()
 
@@ -112,6 +138,7 @@ def _handle_storage_form_submit(
                 alert_email="",
             )
         )
+        st.session_state.pop(_POLICY_CACHE_KEY, None)
         st.session_state["db_view_feedback"] = {
             "level": "success",
             "message": "Storage-Limit-Regeln gespeichert.",

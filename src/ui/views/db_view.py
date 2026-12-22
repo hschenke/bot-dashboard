@@ -123,12 +123,15 @@ def render_db_view(
     repository: SqlDashboardRepository | None = None,
     role: AuthRole = AuthRole.ADMIN,
     settings: AppSettings | None = None,
+    *,
+    show_header: bool = True,
 ) -> None:
     """Rendert die Turso-Cloud-Datenbankansicht über alle angebundenen App-Datenbanken."""
-    st.header("🗄️ Turso DB")
-    st.caption(
-        "Live-Status, Tabellenbestände, Speicherlimit-Überwachung und jüngste Einträge aller Turso-Cloud-DBs."
-    )
+    if show_header:
+        st.header("🗄️ Turso DB")
+        st.caption(
+            "Live-Status, Tabellenbestände, Speicherlimit-Überwachung und jüngste Einträge aller Turso-Cloud-DBs."
+        )
 
     if coordinator is not None and st.button(
         "🔄 Refresh Turso DBs",

@@ -13,6 +13,7 @@ from src.research.sanitization import validate_research_request
 from src.research.settings import ResearchSettings
 from src.research.storage.repository import SqlResearchRepository
 from src.research.worker.dispatcher import JobDispatcher
+from src.ui.research_cache import get_cached_orchestrator_preview, invalidate_research_ui_cache
 
 
 def _redirect_to_research_tab(slug: str, *, flash_key: str = "", flash_msg: str = "") -> None:
@@ -111,19 +112,13 @@ def render_research_new_tab(
 
 
 def _render_model_preview_caption(cfg: DomainConfig) -> None:
-    cache_key = (
-        f"_research_preview_{cfg.default_depth.value}_{cfg.orchestrator.fanout_model_count}_"
-        f"{','.join(cfg.orchestrator.pinned_model_ids)}_{cfg.orchestrator.pinned_merger_model_id}"
+    sel_ids, merger_id, _ = get_cached_orchestrator_preview(
+        cfg.default_depth,
+        count=cfg.orchestrator.fanout_model_count,
+        pinned_model_ids=cfg.orchestrator.pinned_model_ids,
+        pinned_merger_id=cfg.orchestrator.pinned_merger_model_id,
+        preview_fn=preview_orchestrator_models,
     )
-    if cache_key not in st.session_state:
-        sel_ids, merger_id, _ = preview_orchestrator_models(
-            cfg.default_depth,
-            count=cfg.orchestrator.fanout_model_count,
-            pinned_model_ids=cfg.orchestrator.pinned_model_ids,
-            pinned_merger_id=cfg.orchestrator.pinned_merger_model_id,
-        )
-        st.session_state[cache_key] = (sel_ids, merger_id)
-    sel_ids, merger_id = st.session_state[cache_key]
     if sel_ids:
         models_str = " + ".join(f"`{mid}`" for mid in sel_ids)
         merge_str = f" → Merge: `{merger_id}`" if merger_id else ""
@@ -151,6 +146,7 @@ def _handle_submission(
             report_format=report_format,
         )
         job = repository.create_job(validated)
+        invalidate_research_ui_cache()
         worker_label = JobDispatcher(settings).dispatch(job.id, depth=validated.depth)
         _redirect_to_research_tab(
             "jobs",

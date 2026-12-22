@@ -50,10 +50,13 @@ def render_overview_view(
     coordinator: FleetCheckCoordinator,
     repository: SqlDashboardRepository,
     role: AuthRole = AuthRole.READONLY,
+    *,
+    show_header: bool = True,
 ) -> None:
     """Rendert die mobile-first Dashboard-Übersicht mit Top-Buttons & interaktiven App-Karten."""
     external_snapshots = [s for s in snapshots if not s.spec.is_integrated]
-    st.title("Holli Dashboard")
+    if show_header:
+        st.title("Holli Dashboard")
     action = _render_action_buttons(external_snapshots, role)
     if action == "check_all":
         run_check_all_action(coordinator, repository)

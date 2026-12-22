@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -16,23 +17,38 @@ from src.research.constants import (
     DEFAULT_STALE_JOB_MINUTES,
 )
 from src.research.domain_config import DomainConfig
+from src.research.domain_loader import load_default_domain_config, merge_domain_config
 from src.research.enums import JobPhase, JobStatus
 from src.research.models import ProgressLogEntry, ResearchJob, ResearchReport, ResearchRequest
 from src.research.settings import ResearchSettings
-from src.research.storage.config_store import DomainConfigStore
+from src.research.storage.config_store import DEFAULT_CONFIG_KEY, DomainConfigStore
 from src.research.storage.job_lifecycle_store import JobLifecycleStore
 from src.research.storage.report_store import ReportStore
-from src.research.storage.row_mapper import map_row_to_job
+from src.research.storage.row_mapper import map_row_to_job, map_row_to_report
 from src.research.storage.schema import MIGRATION_STATEMENTS, SCHEMA_STATEMENTS
 from src.storage.executor import SqlExecutor
 from src.storage.sqlite_executor import SqliteExecutor
 from src.storage.turso_executor import TursoExecutor
 
 logger = logging.getLogger(__name__)
+_INITIALIZED_RESEARCH_BACKENDS: set[str] = set()
+_RESEARCH_INIT_LOCK = threading.Lock()
 
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _parse_config_overrides(rows: Sequence[dict[str, object]]) -> dict[str, object]:
+    if not rows:
+        return {}
+    raw = str(rows[0].get("config_json") or "{}")
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError as exc:
+        logger.warning("Invalid JSON in app_domain_config: %s", exc)
+        return {}
 
 
 def _stale_cutoff_iso(stale_timeout_minutes: int) -> str:
@@ -52,7 +68,21 @@ class SqlResearchRepository:
     def backend_name(self) -> str:
         return self._executor.backend_name
 
+    @property
+    def cache_identity(self) -> str | None:
+        val = getattr(self._executor, "cache_identity", None)
+        return val if isinstance(val, str) and val else None
+
+    @property
+    def is_remote(self) -> bool:
+        return bool(getattr(self._executor, "is_remote", False))
+
     def initialize_schema(self) -> None:
+        identity = self.cache_identity
+        if identity and identity.startswith("turso:"):
+            with _RESEARCH_INIT_LOCK:
+                if identity in _INITIALIZED_RESEARCH_BACKENDS:
+                    return
         self._executor.execute_batch([(stmt, ()) for stmt in SCHEMA_STATEMENTS])
         for alter_sql in MIGRATION_STATEMENTS:
             try:
@@ -60,6 +90,9 @@ class SqlResearchRepository:
             except Exception as exc:
                 logger.debug("Research migration skipped (%s): %s", alter_sql, exc)
         self.cleanup_stuck_cancellations()
+        if identity and identity.startswith("turso:"):
+            with _RESEARCH_INIT_LOCK:
+                _INITIALIZED_RESEARCH_BACKENDS.add(identity)
 
     def create_job(self, request: ResearchRequest) -> ResearchJob:
         job_id = uuid.uuid4().hex[:12]
@@ -282,6 +315,79 @@ class SqlResearchRepository:
 
     def reset_domain_config(self) -> DomainConfig:
         return self._config_store.reset_domain_config()
+
+    def load_ui_snapshot(
+        self,
+        *,
+        active_limit: int = 50,
+        recent_limit: int = 10,
+        reports_limit: int = 50,
+    ) -> tuple[
+        DomainConfig,
+        bool,
+        list[ResearchJob],
+        list[ResearchJob],
+        list[ResearchReport],
+        dict[str, float],
+        dict[str, tuple[int, int]],
+    ]:
+        """Loads jobs, reports, and domain config in a single batch HTTP round-trip."""
+        safe_active = max(1, min(active_limit, 200))
+        safe_recent = max(1, min(recent_limit, 200))
+        safe_reports = max(1, min(reports_limit, 200))
+        act_res, rec_res, rep_res, cfg_res = self._executor.execute_batch(
+            [
+                (
+                    "SELECT * FROM research_jobs WHERE status IN ('running', 'queued') "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (safe_active,),
+                ),
+                (
+                    "SELECT * FROM research_jobs WHERE status IN ('failed', 'cancelled', 'completed') "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (safe_recent,),
+                ),
+                (
+                    "SELECT * FROM research_reports ORDER BY created_at DESC LIMIT ?",
+                    (safe_reports,),
+                ),
+                (
+                    "SELECT config_json FROM app_domain_config WHERE config_key = ? LIMIT 1",
+                    (DEFAULT_CONFIG_KEY,),
+                ),
+            ]
+        )
+        active_jobs = [map_row_to_job(row) for row in act_res.rows]
+        recent_jobs = [map_row_to_job(row) for row in rec_res.rows]
+        reports = [map_row_to_report(row) for row in rep_res.rows]
+        overrides = _parse_config_overrides(cfg_res.rows)
+        domain_config = merge_domain_config(load_default_domain_config(), overrides)
+        costs: dict[str, float] = {
+            r.job_id: max(0.0, float(r.estimated_cost_usd))
+            for r in reports
+            if r.estimated_cost_usd is not None
+        }
+        model_counts: dict[str, tuple[int, int]] = {
+            r.job_id: (max(0, int(r.models_succeeded)), max(0, int(r.models_attempted)))
+            for r in reports
+            if r.models_attempted > 0
+        }
+        completed_ids = [j.id for j in recent_jobs if j.status == JobStatus.COMPLETED]
+        missing_costs = [jid for jid in completed_ids if jid not in costs]
+        missing_counts = [jid for jid in completed_ids if jid not in model_counts]
+        if missing_costs:
+            costs.update(self._report_store.get_report_costs(missing_costs))
+        if missing_counts:
+            model_counts.update(self._report_store.get_report_model_counts(missing_counts))
+        return (
+            domain_config,
+            bool(overrides),
+            active_jobs,
+            recent_jobs,
+            reports,
+            costs,
+            model_counts,
+        )
 
     def close(self) -> None:
         self._executor.close()

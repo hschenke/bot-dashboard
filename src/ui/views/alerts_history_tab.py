@@ -13,6 +13,7 @@ from src.alerts.sanitization import sanitize_display_url, strip_control_chars
 from src.alerts.storage.repository import SqlAlertRepository
 from src.config.settings import AppSettings
 from src.domain.enums import AuthRole
+from src.ui.alerts_cache import AlertsUiSnapshot, invalidate_alerts_ui_cache
 from src.ui.auth_view import go_to_start_page, switch_to_admin_login
 from src.ui.views.alerts_formatters import DETECTOR_LABELS, format_iso_timestamp
 
@@ -22,20 +23,21 @@ def render_alerts_history_tab(
     role: AuthRole = AuthRole.ADMIN,
     *,
     settings: AppSettings | None = None,
+    snapshot: AlertsUiSnapshot | None = None,
 ) -> None:
     """Renders triggered alert events, direct email deep-links, rectification, and export."""
     if role == AuthRole.READONLY:
         _render_readonly_action_bar(settings)
 
+    events = list(snapshot.events) if snapshot is not None else repository.list_events(limit=50)
     focused_id = str(st.query_params.get("event_id", "")).strip()
     if focused_id:
-        focused = repository.get_event(focused_id)
+        focused = next((ev for ev in events if ev.id == focused_id), None) or repository.get_event(focused_id)
         if focused is not None:
             st.info("Direct view from email notification:")
             _render_event_card(focused, expanded=True, repository=repository, role=role, scope="focus")
             st.divider()
 
-    events = repository.list_events(limit=50)
     if not events:
         st.info("No alerts triggered yet. Events appear here once a rule condition is met.")
         return
@@ -168,6 +170,7 @@ def _render_rectify_confirmation(
                 width="stretch",
             ):
                 _apply_event_rectification(event, corrected_val, reset_rule, repository)
+                invalidate_alerts_ui_cache()
                 st.session_state.pop("rectify_event_key", None)
                 if st.query_params.get("event_id") == event.id:
                     del st.query_params["event_id"]

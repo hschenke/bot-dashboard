@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import threading
+import time
+from typing import Any
+
 import streamlit as st
 
 from src.__version__ import __version__
@@ -10,6 +16,7 @@ from src.config.settings import AppSettings, load_app_settings
 from src.domain.enums import AuthRole
 from src.domain.models import AppFleetSnapshot
 from src.storage.repository import SqlDashboardRepository, create_dashboard_repository
+from src.ui.alerts_cache import invalidate_alerts_ui_cache
 from src.ui.auth_view import enforce_authentication
 from src.ui.branding import get_page_icon, render_sidebar_brand
 from src.ui.fleet_cache import (
@@ -20,6 +27,13 @@ from src.ui.fleet_cache import (
     set_cached_fleet,
     trigger_background_revalidation,
 )
+from src.ui.nav_transition import (
+    PAGE_SHELL_META,
+    render_nav_transition_bridge,
+    render_page_marker,
+    render_page_skeleton_html,
+)
+from src.ui.research_cache import invalidate_research_ui_cache
 from src.ui.styles import inject_global_styles
 from src.ui.views.ai_task_overlay import invalidate_ai_ui_cache, mark_ai_ui_cache_stale
 from src.ui.views.ai_view import render_ai_view
@@ -27,6 +41,104 @@ from src.ui.views.alerts_view import render_alerts_view
 from src.ui.views.db_view import render_db_view
 from src.ui.views.overview_view import render_overview_view
 from src.ui.views.research_view import render_research_view
+
+_logger = logging.getLogger(__name__)
+_WARMUP_LOCK = threading.Lock()
+_WARMED_KEYS: set[str] = set()
+
+
+class _LazyDashboardRepository:
+    """Defers dashboard SQL/Turso repository creation until an actual read or write happens."""
+
+    def __init__(self, settings: AppSettings) -> None:
+        self._settings = settings
+        self._repo: SqlDashboardRepository | None = None
+
+    def resolve(self) -> SqlDashboardRepository:
+        if self._repo is None:
+            self._repo = create_dashboard_repository(self._settings)
+        return self._repo
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.resolve(), name)
+
+    def close(self) -> None:
+        if self._repo is not None:
+            self._repo.close()
+            self._repo = None
+
+
+def trigger_background_page_warmup(settings: AppSettings) -> None:
+    """Quietly pre-warms cold AI-Brain, Alerts, and Research caches once per process."""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    warmup_key = f"{settings.turso_url.strip()}|{settings.brain_turso_url.strip()}|{__version__}"
+    with _WARMUP_LOCK:
+        if warmup_key in _WARMED_KEYS:
+            return
+        _WARMED_KEYS.add(warmup_key)
+
+    def _warm() -> None:
+        time.sleep(0.6)
+        _warm_ai_cache(settings)
+        _warm_alerts_cache(settings)
+        _warm_research_cache(settings)
+
+    threading.Thread(target=_warm, name="dashboard-page-warmup", daemon=True).start()
+
+
+def _warm_ai_cache(settings: AppSettings) -> None:
+    try:
+        from src.ai.brain_bridge import create_dashboard_brain
+        from src.ui.views.ai_live_poller import load_ai_state_isolated
+        from src.ui.views.ai_task_overlay import (
+            get_process_cached_ai_ui_entry,
+            trigger_ai_background_revalidation,
+        )
+
+        if get_process_cached_ai_ui_entry(settings) is None:
+            trigger_ai_background_revalidation(
+                settings,
+                lambda: load_ai_state_isolated(settings, brain_factory=create_dashboard_brain),
+            )
+    except Exception as exc:  # noqa: BLE001
+        _logger.debug("AI-Brain warmup skipped: %s", exc)
+
+
+def _warm_alerts_cache(settings: AppSettings) -> None:
+    try:
+        from src.alerts.settings import load_alert_settings
+        from src.alerts.storage.repository import create_alert_repository
+        from src.ui.alerts_cache import trigger_alerts_background_revalidation
+
+        alert_settings = load_alert_settings(dashboard_settings=settings)
+        if not alert_settings.has_turso_configured:
+            return
+        repo = create_alert_repository(alert_settings)
+        cache_key = repo.cache_identity
+        repo.close()
+        if cache_key:
+            trigger_alerts_background_revalidation(cache_key, alert_settings)
+    except Exception as exc:  # noqa: BLE001
+        _logger.debug("Alerts warmup skipped: %s", exc)
+
+
+def _warm_research_cache(settings: AppSettings) -> None:
+    try:
+        from src.research.settings import load_research_settings
+        from src.research.storage.repository import create_research_repository
+        from src.ui.research_cache import trigger_research_background_revalidation
+
+        res_settings = load_research_settings(dashboard_settings=settings)
+        if not res_settings.has_turso_configured:
+            return
+        repo = create_research_repository(res_settings, initialize=False)
+        cache_key = repo.cache_identity
+        repo.close()
+        if cache_key:
+            trigger_research_background_revalidation(cache_key, res_settings)
+    except Exception as exc:  # noqa: BLE001
+        _logger.debug("Research warmup skipped: %s", exc)
 
 _NAV_PAGES: tuple[tuple[str, str, str], ...] = (
     ("dashboard", "📡", "Dashboard"),
@@ -175,12 +287,10 @@ def run_streamlit_app() -> None:
 
     settings: AppSettings = load_app_settings()
     role = enforce_authentication(settings)
-    repo_holder: dict[str, SqlDashboardRepository | None] = {"repo": None}
+    lazy_repo = _LazyDashboardRepository(settings)
 
-    def _get_repository() -> SqlDashboardRepository:
-        if repo_holder["repo"] is None:
-            repo_holder["repo"] = create_dashboard_repository(settings)
-        return repo_holder["repo"]
+    def _get_repository() -> Any:
+        return lazy_repo.resolve()
 
     try:
         selected_page = _resolve_active_page(role)
@@ -208,6 +318,8 @@ def run_streamlit_app() -> None:
 
                     clear_auth_cookie(settings)
                     invalidate_ai_ui_cache()
+                    invalidate_alerts_ui_cache()
+                    invalidate_research_ui_cache()
                     for param in (
                         "page",
                         "tab",
@@ -230,6 +342,10 @@ def run_streamlit_app() -> None:
                     st.session_state["just_logged_out"] = True
                     st.rerun()
 
+        render_nav_transition_bridge(selected_page)
+        render_page_marker(selected_page)
+        trigger_background_page_warmup(settings)
+
         if selected_page == "ai":
             render_ai_view(settings, role=role)
             return
@@ -242,18 +358,37 @@ def run_streamlit_app() -> None:
             render_research_view(settings, role=role)
             return
 
-        coordinator = FleetCheckCoordinator(settings)
-        snapshots = _ensure_initial_snapshots(settings, coordinator, _get_repository)
         if selected_page == "dashboard":
-            render_overview_view(snapshots, coordinator, _get_repository(), role)
+            st.title(PAGE_SHELL_META["dashboard"].title)
+        else:
+            st.header(PAGE_SHELL_META["db"].title)
+            st.caption(PAGE_SHELL_META["db"].subtitle)
+
+        coordinator = FleetCheckCoordinator(settings)
+        is_cold_fleet = (
+            "fleet_snapshots" not in st.session_state
+            and get_cached_fleet_with_status(settings) is None
+        )
+        cold_slot = st.empty() if is_cold_fleet else None
+        if cold_slot is not None:
+            sk_variant = "cards" if selected_page == "dashboard" else "table"
+            cold_slot.markdown(render_page_skeleton_html(sk_variant), unsafe_allow_html=True)
+        try:
+            snapshots = _ensure_initial_snapshots(settings, coordinator, _get_repository)
+        finally:
+            if cold_slot is not None:
+                cold_slot.empty()
+
+        if selected_page == "dashboard":
+            render_overview_view(snapshots, coordinator, lazy_repo, role, show_header=False)  # type: ignore[arg-type]
         else:
             render_db_view(
                 snapshots,
                 coordinator=coordinator,
-                repository=_get_repository(),
+                repository=lazy_repo,  # type: ignore[arg-type]
                 role=role,
                 settings=settings,
+                show_header=False,
             )
     finally:
-        if repo_holder["repo"] is not None:
-            repo_holder["repo"].close()
+        lazy_repo.close()

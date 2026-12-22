@@ -167,6 +167,7 @@ def render_tab_url_sync_bridge(param_name: str, values: list[str]) -> None:
       u.searchParams.delete("ai_brain_tabs");
       u.searchParams.delete("db_view_tabs");
       u.searchParams.delete("alerts_view_tabs");
+      u.searchParams.delete("research_view_tabs");
       var nextSearch = u.search || "";
       window.history.replaceState(null, "", u.pathname + nextSearch + (u.hash || ""));
       if (window.parent && window.parent !== window) {{

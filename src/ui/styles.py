@@ -1092,6 +1092,186 @@ div[data-testid="stExpander"] div[data-testid="stExpander"] {
 }
 .surf-tip-icon:hover .surf-tip-pop,
 .surf-tip-icon:focus .surf-tip-pop { display: block; }
+
+/* Instant page-transition shell & accessible semantic skeletons */
+.bot-sk-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+}
+#bot-nav-transition-shell {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    z-index: 45;
+    background: #0f172a;
+    overflow-y: auto;
+    pointer-events: auto;
+}
+#bot-nav-transition-shell[hidden] {
+    display: none !important;
+}
+.bot-nav-shell-inner {
+    max-width: 980px;
+    margin: 0 auto;
+    padding: calc(3.75rem + 0.9rem) 1rem 2rem 1rem;
+    box-sizing: border-box;
+}
+.bot-nav-shell-heading {
+    margin: 0 0 0.3rem 0;
+    padding-top: 0.15rem;
+    font-size: 1.55rem;
+    font-weight: 700;
+    line-height: 1.25;
+    color: #f8fafc;
+}
+.bot-nav-shell-heading--h1 {
+    font-size: 1.95rem;
+    line-height: 1.22;
+}
+.bot-nav-shell-subtitle {
+    margin: 0 0 0.85rem 0;
+    font-size: 0.88rem;
+    line-height: 1.4;
+    color: #94a3b8;
+}
+.bot-sk-wrap[aria-busy="true"] {
+    --sk-tone: #293548;
+    --sk-tone: color-mix(in oklab, #1e293b 86%, #f8fafc);
+    --sk-hi: #3b4b63;
+    --sk-hi: color-mix(in oklab, #1e293b 70%, #f8fafc);
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    margin: 0.35rem 0 0.5rem 0;
+}
+.bot-sk-btn-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.55rem;
+}
+.bot-sk-kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    max-width: 420px;
+    width: 100%;
+}
+.bot-sk-tab-row {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 0.75rem;
+    padding-bottom: 0.45rem;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+.bot-sk-btn,
+.bot-sk-card,
+.bot-sk-bar,
+.bot-sk-kpi,
+.bot-sk-tab,
+.bot-sk-line,
+.bot-sk-table-head,
+.bot-sk-panel {
+    background-color: var(--sk-tone);
+    border-radius: 9px;
+}
+.bot-sk-btn { height: 40px; width: 100%; }
+.bot-sk-card { height: 82px; width: 100%; border-radius: 12px; }
+.bot-sk-bar { height: 46px; width: 100%; border-radius: 10px; }
+.bot-sk-kpi { height: 50px; border-radius: 8px; }
+.bot-sk-tab { height: 22px; width: 78px; border-radius: 6px; opacity: 0.7; }
+.bot-sk-tab--active { width: 92px; opacity: 1; }
+.bot-sk-table-head { height: 34px; width: 100%; border-radius: 8px; }
+.bot-sk-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.85rem;
+    background-color: rgba(30, 41, 59, 0.45);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 12px;
+}
+.bot-sk-line { height: 14px; width: 100%; border-radius: 6px; }
+.bot-sk-line--mid { width: 78%; }
+.bot-sk-line--short { width: 42%; }
+
+@keyframes botSkShimmer {
+    from { background-position: 180% 0; }
+    to { background-position: -80% 0; }
+}
+@keyframes botShellReveal {
+    from { opacity: 0.85; }
+    to { opacity: 1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+    #bot-nav-transition-shell:not([hidden]) {
+        animation: botShellReveal 120ms ease-out;
+    }
+    .bot-sk-wrap[aria-busy="true"] :is(.bot-sk-btn, .bot-sk-card, .bot-sk-bar, .bot-sk-kpi, .bot-sk-tab, .bot-sk-line, .bot-sk-table-head) {
+        background-image: linear-gradient(110deg, transparent 20%, var(--sk-hi) 50%, transparent 80%);
+        background-size: 200% 100%;
+        background-attachment: fixed;
+        animation: botSkShimmer 1.6s linear infinite;
+    }
+    html.bot-nav-streaming [data-testid="stMainBlockContainer"] {
+        animation: botShellReveal 140ms ease-out;
+    }
+}
+@media (forced-colors: active) {
+    .bot-sk-wrap[aria-busy="true"] {
+        --sk-tone: GrayText;
+        --sk-hi: GrayText;
+    }
+    .bot-sk-wrap[aria-busy="true"] :is(.bot-sk-btn, .bot-sk-card, .bot-sk-bar, .bot-sk-kpi, .bot-sk-tab, .bot-sk-line, .bot-sk-table-head) {
+        forced-color-adjust: none;
+    }
+}
+
+/* Hide lingering stale remnants of previous page while new page streams in */
+html.bot-nav-streaming [data-testid="stMainBlockContainer"] [data-stale="true"] {
+    display: none !important;
+}
+
+/* Instant sidebar active-button swap on navigation click */
+section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="stButton"] > button.bot-nav-pending-active {
+    background: rgba(59, 130, 246, 0.25) !important;
+    border: 1px solid #3b82f6 !important;
+    box-shadow: 0 0 10px rgba(59, 130, 246, 0.25) !important;
+    color: #ffffff !important;
+}
+section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="stButton"] > button.bot-nav-pending-prev {
+    background: rgba(255, 255, 255, 0.04) !important;
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    box-shadow: none !important;
+}
+
+/* Defer off-screen rendering for long card/expander lists (strictly below the fold) */
+[class*="st-key-overview_app_card_"]:nth-of-type(n + 5) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 92px;
+}
+div[data-testid="stExpander"]:nth-of-type(n + 6) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 54px;
+}
+
+@media (max-width: 768px) {
+    .bot-nav-shell-inner {
+        padding: calc(3.75rem + env(safe-area-inset-top, 0px) + 1rem) 0.75rem 1.75rem 0.75rem;
+    }
+    .bot-nav-shell-heading {
+        font-size: 1.32rem;
+    }
+    .bot-nav-shell-heading--h1 {
+        font-size: 1.5rem;
+    }
+}
 </style>
 """
 

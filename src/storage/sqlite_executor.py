@@ -27,10 +27,12 @@ class SqliteExecutor:
 
         if str(db_path) == ":memory:":
             self._label = "SQLite (:memory:)"
+            self._cache_identity: str | None = None
             self._conn = sqlite3.connect(":memory:", timeout=timeout_seconds, check_same_thread=False)
         else:
             path_obj = Path(db_path).resolve()
             self._label = f"SQLite ({path_obj.name})"
+            self._cache_identity = f"sqlite:{path_obj}"
             if read_only:
                 if not path_obj.is_file():
                     raise StorageConnectionError(f"Lokale SQLite-Datei nicht vorhanden: {path_obj}")
@@ -57,6 +59,14 @@ class SqliteExecutor:
     @property
     def backend_name(self) -> str:
         return self._label
+
+    @property
+    def cache_identity(self) -> str | None:
+        return self._cache_identity
+
+    @property
+    def is_remote(self) -> bool:
+        return False
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> StatementResult:
         return self.execute_batch([(sql, params)])[0]

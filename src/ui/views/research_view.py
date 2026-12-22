@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import threading
+
 import streamlit as st
 
 from src.__version__ import __version__
@@ -11,6 +14,12 @@ from src.research.domain_config import DomainConfig
 from src.research.settings import ResearchSettings, load_research_settings
 from src.research.storage.repository import SqlResearchRepository, create_research_repository
 from src.ui.auth_view import go_to_start_page, switch_to_admin_login
+from src.ui.nav_transition import PAGE_SHELL_META, render_page_skeleton_html
+from src.ui.research_cache import (
+    get_cached_research_snapshot,
+    load_research_ui_snapshot,
+    render_research_swr_poller,
+)
 from src.ui.task_overlay import render_tab_url_sync_bridge
 from src.ui.views.research_jobs_tab import render_research_jobs_tab
 from src.ui.views.research_new_tab import render_research_new_tab
@@ -99,15 +108,47 @@ def _is_readonly_report_link(role: AuthRole) -> bool:
     return token.startswith("ro:research:") or bool(st.query_params.get("job_id"))
 
 
+def _cleanup_stuck_async(research_settings: ResearchSettings) -> None:
+    def _worker() -> None:
+        repo: SqlResearchRepository | None = None
+        try:
+            repo = create_research_repository(research_settings, initialize=False)
+            repo.cleanup_stuck_cancellations()
+        except Exception:  # noqa: BLE001
+            return
+        finally:
+            if repo is not None:
+                repo.close()
+
+    threading.Thread(target=_worker, name="research-stuck-cleanup", daemon=True).start()
+
+
 def render_research_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> None:
     """Renders the integrated 3-model Research Orchestrator page."""
-    st.header("🔬 Research")
+    st.header(PAGE_SHELL_META["research"].title)
+    st.caption(PAGE_SHELL_META["research"].subtitle)
     research_settings = load_research_settings(dashboard_settings=settings)
     repository = _get_shared_research_repository(research_settings)
+    is_remote = bool(getattr(repository, "is_remote", False))
     if not st.session_state.get("_research_stuck_cleaned"):
-        repository.cleanup_stuck_cancellations()
         st.session_state["_research_stuck_cleaned"] = True
-    domain_config = _get_session_domain_config(repository)
+        if not os.getenv("PYTEST_CURRENT_TEST") and is_remote:
+            _cleanup_stuck_async(research_settings)
+        else:
+            repository.cleanup_stuck_cancellations()
+
+    is_cold_remote = is_remote and get_cached_research_snapshot(repository) is None
+    load_slot = st.empty() if is_cold_remote else None
+    if load_slot is not None:
+        load_slot.markdown(render_page_skeleton_html("tabs"), unsafe_allow_html=True)
+    try:
+        snapshot = load_research_ui_snapshot(repository, research_settings)
+    finally:
+        if load_slot is not None:
+            load_slot.empty()
+    domain_config = snapshot.domain_config
+    st.session_state[_DOMAIN_CFG_CACHE_KEY] = domain_config
+    st.session_state[_DOMAIN_CFG_VER_KEY] = __version__
 
     if _is_readonly_report_link(role):
         col_home, col_login = st.columns(2)
@@ -119,17 +160,27 @@ def render_research_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN)
             if st.button("Admin Login", key="res_ro_login", type="primary", width="stretch"):
                 switch_to_admin_login(settings)
                 st.rerun()
-        render_research_reports_tab(research_settings, repository, role, domain_config)
+        render_research_reports_tab(
+            research_settings, repository, role, domain_config, snapshot=snapshot
+        )
+        render_research_swr_poller(repository)
         return
 
     tab_new, tab_jobs, tab_reports, tab_rules = _open_research_tabs()
     with tab_new:
         render_research_new_tab(research_settings, repository, role, domain_config)
     with tab_jobs:
-        render_research_jobs_tab(research_settings, repository, role, domain_config)
+        render_research_jobs_tab(
+            research_settings, repository, role, domain_config, snapshot=snapshot
+        )
     with tab_reports:
-        render_research_reports_tab(research_settings, repository, role, domain_config)
+        render_research_reports_tab(
+            research_settings, repository, role, domain_config, snapshot=snapshot
+        )
     with tab_rules:
-        render_research_rules_tab(research_settings, repository, role, domain_config)
+        render_research_rules_tab(
+            research_settings, repository, role, domain_config, snapshot=snapshot
+        )
 
     render_tab_url_sync_bridge("research_tab", list(RESEARCH_TAB_SLUGS))
+    render_research_swr_poller(repository)

@@ -29,6 +29,7 @@ from src.alerts.sanitization import (
 from src.alerts.ssrf_guard import validate_safe_external_url
 from src.alerts.storage.repository import SqlAlertRepository
 from src.alerts.worker.dispatcher import AlertWorkDispatcher
+from src.ui.alerts_cache import invalidate_alerts_ui_cache
 from src.ui.views.alerts_formatters import (
     AI_BRAIN_TIER_HELP,
     AI_TIER_LABELS,
@@ -361,6 +362,7 @@ def _save_edits(
         repository.upsert_rule(updated)
         if reset_baseline:
             repository.clear_seen_items(rule.id)
+        invalidate_alerts_ui_cache()
 
         st.session_state.pop("edit_rule_id", None)
         if run_now:

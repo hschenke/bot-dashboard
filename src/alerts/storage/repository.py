@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Sequence
 
 from src.alerts.enums import AiBrainTier, RuleStatus
@@ -23,6 +24,8 @@ from src.storage.sqlite_executor import SqliteExecutor
 from src.storage.turso_executor import TursoExecutor
 
 logger = logging.getLogger(__name__)
+_INITIALIZED_ALERT_BACKENDS: set[str] = set()
+_ALERT_INIT_LOCK = threading.Lock()
 
 
 class SqlAlertRepository:
@@ -30,11 +33,29 @@ class SqlAlertRepository:
 
     def __init__(self, executor: SqlExecutor) -> None:
         self._executor = executor
+        identity = self.cache_identity
+        if identity and identity.startswith("turso:"):
+            with _ALERT_INIT_LOCK:
+                already_ready = identity in _INITIALIZED_ALERT_BACKENDS
+            if not already_ready:
+                self.initialize_schema()
+                with _ALERT_INIT_LOCK:
+                    _INITIALIZED_ALERT_BACKENDS.add(identity)
+            return
         self.initialize_schema()
 
     @property
     def backend_name(self) -> str:
         return self._executor.backend_name
+
+    @property
+    def cache_identity(self) -> str | None:
+        val = getattr(self._executor, "cache_identity", None)
+        return val if isinstance(val, str) and val else None
+
+    @property
+    def is_remote(self) -> bool:
+        return bool(getattr(self._executor, "is_remote", False))
 
     def initialize_schema(self) -> None:
         """Führt alle DDL-Migrationen idempotent aus."""
@@ -406,6 +427,42 @@ class SqlAlertRepository:
             entry = map_row_to_check_log(row)
             grouped.setdefault(entry.rule_id, []).append(entry)
         return grouped
+
+    def load_ui_snapshot(
+        self,
+        *,
+        events_limit: int = 50,
+        per_rule_log_limit: int = 8,
+    ) -> tuple[list[AlertRule], list[AlertEvent], dict[str, list[CheckLogEntry]]]:
+        """Lädt Regeln, jüngste Events und Check-Logs pro Regel in einem einzigen Batch-Roundtrip."""
+        safe_events_limit = max(1, min(events_limit, 200))
+        safe_log_limit = max(1, min(per_rule_log_limit, 50))
+        rules_res, events_res, logs_res = self._executor.execute_batch(
+            [
+                ("SELECT * FROM alert_rules ORDER BY created_at DESC", ()),
+                ("SELECT * FROM alert_events ORDER BY created_at DESC LIMIT ?", (safe_events_limit,)),
+                (
+                    """
+                    SELECT id, rule_id, outcome, message, measured_display, duration_ms, created_at, details_json
+                    FROM (
+                        SELECT id, rule_id, outcome, message, measured_display, duration_ms, created_at, details_json,
+                               ROW_NUMBER() OVER (PARTITION BY rule_id ORDER BY created_at DESC) AS rn
+                        FROM alert_check_logs
+                    )
+                    WHERE rn <= ?
+                    ORDER BY created_at DESC
+                    """,
+                    (safe_log_limit,),
+                ),
+            ]
+        )
+        rules = [map_row_to_rule(row) for row in rules_res.rows]
+        events = [map_row_to_event(row) for row in events_res.rows]
+        grouped: dict[str, list[CheckLogEntry]] = {}
+        for row in logs_res.rows:
+            entry = map_row_to_check_log(row)
+            grouped.setdefault(entry.rule_id, []).append(entry)
+        return rules, events, grouped
 
     def close(self) -> None:
         self._executor.close()

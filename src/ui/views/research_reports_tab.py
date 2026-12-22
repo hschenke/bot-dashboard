@@ -20,10 +20,33 @@ from src.research.notifications.notifier import EmailNotifier
 from src.research.settings import ResearchSettings
 from src.research.storage.repository import SqlResearchRepository
 from src.ui.formatters import format_iso_timestamp
+from src.ui.research_cache import ResearchUiSnapshot, invalidate_research_ui_cache
 from src.ui.research_table_renderer import render_markdown_with_interactive_tables
 
 _REPORTS_SELECT_KEY: str = "research_reports_selected_job_id"
 _LAST_QP_REPORT_KEY: str = "_research_last_seen_qp_job_id"
+_HTML_EXPORT_CACHE_KEY: str = "_research_html_export_cache"
+_HTML_EXPORT_CACHE_MAX: int = 10
+
+
+def _get_cached_html_export(
+    report: ResearchReport,
+    app_url: str,
+    cfg: DomainConfig,
+) -> str:
+    cache_key = (report.job_id, report.created_at, app_url)
+    cache = st.session_state.get(_HTML_EXPORT_CACHE_KEY)
+    if not isinstance(cache, dict):
+        cache = {}
+        st.session_state[_HTML_EXPORT_CACHE_KEY] = cache
+    cached = cache.get(cache_key)
+    if isinstance(cached, str):
+        return cached
+    rendered = render_report_email_html(report=report, app_report_url=app_url, domain_config=cfg)
+    if len(cache) >= _HTML_EXPORT_CACHE_MAX:
+        cache.pop(next(iter(cache)), None)
+    cache[cache_key] = rendered
+    return rendered
 
 
 def render_research_reports_tab(
@@ -31,6 +54,8 @@ def render_research_reports_tab(
     repository: SqlResearchRepository,
     role: AuthRole,
     cfg: DomainConfig,
+    *,
+    snapshot: ResearchUiSnapshot | None = None,
 ) -> None:
     """Renders searchable reports archive, export actions, and 3-model draft provenance."""
     col_sel, col_search = st.columns([2.2, 1.1], vertical_alignment="bottom")
@@ -42,7 +67,10 @@ def render_research_reports_tab(
             key="res_reports_filter",
         )
 
-    reports = repository.list_reports(search_query=search_query, limit=50)
+    if snapshot is not None and not search_query.strip():
+        reports = list(snapshot.reports)
+    else:
+        reports = repository.list_reports(search_query=search_query, limit=50)
     if not reports:
         st.info("No reports found yet.")
         return
@@ -100,7 +128,7 @@ def _render_single_report(
     cfg: DomainConfig,
 ) -> None:
     app_url = build_report_app_url(settings.streamlit_app_url, report.job_id, settings.app_password)
-    html_export = render_report_email_html(report=report, app_report_url=app_url, domain_config=cfg)
+    html_export = _get_cached_html_export(report, app_url, cfg)
     _render_metadata_pills(report, cfg)
 
     is_admin = role == AuthRole.ADMIN
@@ -132,6 +160,7 @@ def _render_single_report(
             with btn_cols[idx]:
                 if st.button("🗑️", key=f"res_del_rep_{report.job_id}", help="Delete report", width="stretch"):
                     repository.delete_job_and_report(report.job_id)
+                    invalidate_research_ui_cache()
                     st.session_state.pop(_REPORTS_SELECT_KEY, None)
                     st.session_state.pop(_LAST_QP_REPORT_KEY, None)
                     if "job_id" in st.query_params:
