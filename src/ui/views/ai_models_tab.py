@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import streamlit as st
 from ai_brain import (
     DEFAULT_DECISION_MODEL,
@@ -11,6 +13,7 @@ from ai_brain import (
     BrainError,
     BrainTier,
     ProbeStatus,
+    SecretStatusEntry,
     compute_model_power_score,
     compute_paid_value_score,
     estimate_cost_per_query_usd,
@@ -50,10 +53,20 @@ def format_model_status_badge(model: AIModelSpec) -> str:
     return format_probe_badge(model.last_status, enabled=model.enabled)
 
 
+_GEMINI_SECRET_ENVS: frozenset[str] = frozenset(
+    {"GEMINI_API_KEY", "GEMINI_FREE_API_KEY", "GEMINI_PAID_API_KEY"}
+)
+
+
+def _has_configured_gemini_secret(secret_statuses: Sequence[SecretStatusEntry] | None) -> bool:
+    return any(s.is_configured and s.env_name in _GEMINI_SECRET_ENVS for s in (secret_statuses or ()))
+
+
 def format_decision_status_caption(
     latest_basic_check: BasicCheckReport | None = None,
     *,
     is_available: bool | None = None,
+    secret_statuses: Sequence[SecretStatusEntry] | None = None,
 ) -> str:
     """Formats a compact single-line status caption for `gemini-decision-2`."""
     dc = latest_basic_check.decision_check if latest_basic_check is not None else None
@@ -66,7 +79,11 @@ def format_decision_status_caption(
         else:
             state = "Offline · fallback active"
     else:
-        avail = is_decision_api_available(allow_paid=True) if is_available is None else is_available
+        if is_available is not None:
+            avail = is_available
+        else:
+            api_key_hint = "vault" if _has_configured_gemini_secret(secret_statuses) else ""
+            avail = is_decision_api_available(api_key=api_key_hint, allow_paid=True)
         state = "Ready (run Sync & Optimize to test)" if avail else "Unavailable"
     return f"⚡ Decision Pre-Filter: {model_name} ({state}) · $0.10/1M in, $0 out"
 
@@ -131,6 +148,7 @@ def render_models_tab(
     *,
     models: list[AIModelSpec] | None = None,
     latest_basic_check: BasicCheckReport | None = None,
+    secret_statuses: Sequence[SecretStatusEntry] | None = None,
 ) -> None:
     """Zeigt alle registrierten Free- & Paid-Frontier AI-Modelle (Power-sortiert) inkl. Einzel-Test."""
     resolved = models if models is not None else brain.list_models()
@@ -168,7 +186,7 @@ def render_models_tab(
         }
         for m in visible
     ]
-    st.caption(format_decision_status_caption(latest_basic_check))
+    st.caption(format_decision_status_caption(latest_basic_check, secret_statuses=secret_statuses))
     st.dataframe(
         rows,
         width="stretch",

@@ -322,6 +322,7 @@ def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> No
                 is_admin=is_admin,
                 models=models,
                 latest_basic_check=ui_state.latest_basic_check,
+                secret_statuses=secret_statuses,
             )
         with tab_tool:
             render_tools_tab(

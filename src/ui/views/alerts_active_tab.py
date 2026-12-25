@@ -87,6 +87,7 @@ def render_active_alerts_tab(
     *,
     snapshot: AlertsUiSnapshot | None = None,
     alert_settings: AlertSettings | None = None,
+    decision_api_available: bool | None = None,
 ) -> None:
     """Renders compact KPI tiles and collapsible cards for all configured alert rules."""
     _render_post_save_feedback()
@@ -112,10 +113,15 @@ def render_active_alerts_tab(
         if alert_settings is not None
         else DEFAULT_DECISION_PREFILTER_ENABLED
     )
+    if decision_api_available is None:
+        api_key_hint = "configured" if (alert_settings is not None and alert_settings.has_gemini_configured) else ""
+        prefilter_available = is_decision_api_available(api_key=api_key_hint, allow_paid=True)
+    else:
+        prefilter_available = decision_api_available
     st.caption(
         format_decision_prefilter_caption(
             enabled=prefilter_enabled,
-            available=is_decision_api_available(allow_paid=True),
+            available=prefilter_available,
             saved_calls=count_decision_prefilter_saves(logs_map),
         )
     )

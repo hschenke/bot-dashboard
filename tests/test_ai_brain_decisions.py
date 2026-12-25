@@ -405,3 +405,56 @@ def test_streamlit_apptest_decision_status_captions() -> None:
     at_alerts = AppTest.from_function(_app_alerts).run()
     assert not at_alerts.exception
     assert any("Decision Pre-Filter" in c.value for c in at_alerts.caption)
+
+
+def test_vault_aware_decision_status_and_alerts_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_brain import SecretStatusEntry
+    from src.ui.views.ai_models_tab import format_decision_status_caption
+    from streamlit.testing.v1 import AppTest
+
+    for env_key in ("GEMINI_API_KEY", "GEMINI_FREE_API_KEY", "GEMINI_PAID_API_KEY"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    assert "Unavailable" in format_decision_status_caption(None, secret_statuses=[])
+    assert "Ready" in format_decision_status_caption(
+        None,
+        secret_statuses=[SecretStatusEntry(env_name="GEMINI_FREE_API_KEY", is_configured=True)],
+    )
+
+    def _app_alerts_configured() -> None:
+        from src.alerts.settings import AlertSettings
+        from src.domain.enums import AuthRole
+        from src.ui.alerts_cache import AlertsUiSnapshot
+        from src.ui.views.alerts_active_tab import render_active_alerts_tab
+
+        snap = AlertsUiSnapshot(rules=(), events=(), logs_by_rule={}, cached_at_monotonic=0.0)
+        cfg = AlertSettings(gemini_api_key="AIzaSyFakeKeyForTest")
+        render_active_alerts_tab(
+            repository=None,  # type: ignore[arg-type]
+            dispatcher=None,  # type: ignore[arg-type]
+            role=AuthRole.READONLY,
+            snapshot=snap,
+            alert_settings=cfg,
+        )
+
+    def _app_alerts_override() -> None:
+        from src.domain.enums import AuthRole
+        from src.ui.alerts_cache import AlertsUiSnapshot
+        from src.ui.views.alerts_active_tab import render_active_alerts_tab
+
+        snap = AlertsUiSnapshot(rules=(), events=(), logs_by_rule={}, cached_at_monotonic=0.0)
+        render_active_alerts_tab(
+            repository=None,  # type: ignore[arg-type]
+            dispatcher=None,  # type: ignore[arg-type]
+            role=AuthRole.READONLY,
+            snapshot=snap,
+            decision_api_available=True,
+        )
+
+    at_cfg = AppTest.from_function(_app_alerts_configured).run()
+    assert not at_cfg.exception
+    assert any("Online" in c.value and "gemini-decision-2" in c.value for c in at_cfg.caption)
+
+    at_ovr = AppTest.from_function(_app_alerts_override).run()
+    assert not at_ovr.exception
+    assert any("Online" in c.value and "gemini-decision-2" in c.value for c in at_ovr.caption)

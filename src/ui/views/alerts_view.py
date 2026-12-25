@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import streamlit as st
+from ai_brain import is_decision_api_available
 
 from src.__version__ import __version__
 from src.alerts.settings import AlertSettings, load_alert_settings
@@ -17,6 +18,7 @@ from src.ui.alerts_cache import (
 )
 from src.ui.nav_transition import PAGE_SHELL_META, render_page_skeleton_html
 from src.ui.task_overlay import render_tab_url_sync_bridge
+from src.ui.views.ai_task_overlay import get_cached_ai_ui_entry
 from src.ui.views.alerts_active_tab import render_active_alerts_tab
 from src.ui.views.alerts_formatters import (
     ALERT_TAB_ACTIVE,
@@ -108,6 +110,24 @@ def _is_readonly_events_link(role: AuthRole) -> bool:
     return token.startswith("ro:events:") or bool(st.query_params.get("event_id"))
 
 
+_GEMINI_SECRET_ENVS: frozenset[str] = frozenset(
+    {"GEMINI_API_KEY", "GEMINI_FREE_API_KEY", "GEMINI_PAID_API_KEY"}
+)
+
+
+def _resolve_decision_api_available(settings: AppSettings, alert_settings: AlertSettings) -> bool:
+    cached = get_cached_ai_ui_entry(settings)
+    has_key = alert_settings.has_gemini_configured
+    if cached is not None:
+        _ts, _checked_at, ui_state, secret_statuses = cached
+        dc = getattr(getattr(ui_state, "latest_basic_check", None), "decision_check", None)
+        if dc is not None:
+            return bool(dc.passed and not dc.skipped)
+        if any(s.is_configured and s.env_name in _GEMINI_SECRET_ENVS for s in secret_statuses):
+            has_key = True
+    return is_decision_api_available(api_key=("configured" if has_key else ""), allow_paid=True)
+
+
 def render_alerts_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> None:
     """Renders the integrated Alerts page with Active Alerts, New Alert, and Alert History tabs."""
     st.header(PAGE_SHELL_META["alerts"].title)
@@ -142,6 +162,7 @@ def render_alerts_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -
             role,
             snapshot=snapshot,
             alert_settings=alert_settings,
+            decision_api_available=_resolve_decision_api_available(settings, alert_settings),
         )
     with tab_new:
         render_new_alert_tab(alert_settings, repository, dispatcher, role)
