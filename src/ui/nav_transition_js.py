@@ -84,7 +84,7 @@ export default function(component) {
   }
 
   function captureTabScroll() {
-    const main = document.querySelector('section[data-testid="stMain"], section.main');
+    const main = document.querySelector('[data-testid="stMain"], section.main');
     const block = document.querySelector('[data-testid="stMainBlockContainer"], .block-container');
     if (!main || !block) return;
     bindTabScrollListener(main);

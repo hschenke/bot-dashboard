@@ -6,7 +6,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict
 
-BRAIN_VERSION: str = "0.52.2"
+BRAIN_VERSION: str = "0.52.3"
 LATEST_VERSION_META_KEY: str = "latest_brain_version_v1"
 _VERSION_PART_RE = re.compile(r"^v?(\d+(?:\.\d+)*)")
 

@@ -89,6 +89,8 @@ def test_ui_polish_placeholders_input_instructions_and_tab_scroll_lock() -> None
     assert "minHeight" in NAV_BRIDGE_JS
     assert "requestAnimationFrame" in NAV_BRIDGE_JS
     assert "releaseTabScrollLock()" in NAV_BRIDGE_JS
+    assert "section[data-testid=\"stMain\"]" not in NAV_BRIDGE_JS
+    assert "document.querySelector('[data-testid=\"stMain\"], section.main')" in NAV_BRIDGE_JS
 
 
 def test_alerts_load_ui_snapshot_and_swr_cache(tmp_path: Path) -> None:
