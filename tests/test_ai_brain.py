@@ -3413,8 +3413,24 @@ def test_v026_automatic_basic_check_free_and_paid_best_pl(
         gemini_free_api_key="AIzaSyBasicFreeKey",
         gemini_paid_api_key="AIzaSyBasicPaidKey",
     )
+    from ai_brain import YesNoDecision
+
     brain = AIWebsearchBrain.for_dashboard(
         create_brain_repository(sqlite_path=tmp_path / "basic_check.db"), secrets
+    )
+    monkeypatch.setattr(
+        brain,
+        "decide_yes_no",
+        lambda *_a, **_kw: YesNoDecision(
+            question_id="decision",
+            probability=0.98,
+            confidence=0.98,
+            answer=True,
+            model="gemini-decision-2",
+            input_tokens=50,
+            estimated_cost_usd=0.000005,
+            latency_ms=85,
+        ),
     )
     report_free = brain.run_basic_check(include_paid=False)
     assert report_free.include_paid is False

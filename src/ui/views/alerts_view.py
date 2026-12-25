@@ -136,7 +136,13 @@ def render_alerts_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -
 
     tab_active, tab_new, tab_history = _open_alert_tabs()
     with tab_active:
-        render_active_alerts_tab(repository, dispatcher, role, snapshot=snapshot)
+        render_active_alerts_tab(
+            repository,
+            dispatcher,
+            role,
+            snapshot=snapshot,
+            alert_settings=alert_settings,
+        )
     with tab_new:
         render_new_alert_tab(alert_settings, repository, dispatcher, role)
     with tab_history:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import streamlit as st
 from ai_brain import (
+    DEFAULT_DECISION_MODEL,
     AIModelSpec,
     AIWebsearchBrain,
+    BasicCheckReport,
     BrainError,
     BrainTier,
     ProbeStatus,
@@ -13,6 +15,7 @@ from ai_brain import (
     compute_paid_value_score,
     estimate_cost_per_query_usd,
     format_model_budget_label,
+    is_decision_api_available,
 )
 
 from src.ui.views.ai_sequences_tab import format_probe_badge
@@ -45,6 +48,27 @@ def format_model_status_badge(model: AIModelSpec) -> str:
     if is_503:
         return "🟡 Free 503" if model.is_free else "🟡 503 Busy"
     return format_probe_badge(model.last_status, enabled=model.enabled)
+
+
+def format_decision_status_caption(
+    latest_basic_check: BasicCheckReport | None = None,
+    *,
+    is_available: bool | None = None,
+) -> str:
+    """Formats a compact single-line status caption for `gemini-decision-2`."""
+    dc = latest_basic_check.decision_check if latest_basic_check is not None else None
+    model_name = (dc.model_used if dc is not None and dc.model_used else DEFAULT_DECISION_MODEL)
+    if dc is not None:
+        if dc.skipped:
+            state = "Unavailable · no Gemini key"
+        elif dc.passed:
+            state = f"Online · {dc.latency_ms} ms"
+        else:
+            state = "Offline · fallback active"
+    else:
+        avail = is_decision_api_available(allow_paid=True) if is_available is None else is_available
+        state = "Ready (run Sync & Optimize to test)" if avail else "Unavailable"
+    return f"⚡ Decision Pre-Filter: {model_name} ({state}) · $0.10/1M in, $0 out"
 
 
 def _render_model_controls(brain: AIWebsearchBrain, resolved: list[AIModelSpec]) -> None:
@@ -106,6 +130,7 @@ def render_models_tab(
     is_admin: bool,
     *,
     models: list[AIModelSpec] | None = None,
+    latest_basic_check: BasicCheckReport | None = None,
 ) -> None:
     """Zeigt alle registrierten Free- & Paid-Frontier AI-Modelle (Power-sortiert) inkl. Einzel-Test."""
     resolved = models if models is not None else brain.list_models()
@@ -143,6 +168,7 @@ def render_models_tab(
         }
         for m in visible
     ]
+    st.caption(format_decision_status_caption(latest_basic_check))
     st.dataframe(
         rows,
         width="stretch",

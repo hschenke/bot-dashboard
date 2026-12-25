@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
+from ai_brain.decisions import DEFAULT_DECISION_MODEL, is_decision_api_available
 from ai_brain.enums import BrainTier
 from ai_brain.models import (
     AIModelSpec,
@@ -332,6 +333,54 @@ def _check_ask(
         )
 
 
+def _check_decision_api(brain: AIWebsearchBrain, *, allow_paid: bool) -> BasicCheckItem:
+    tier = BrainTier.PAID if allow_paid else BrainTier.FREE
+    scope = "paid" if allow_paid else "free"
+    if not is_decision_api_available(secrets=brain._secrets, allow_paid=allow_paid):  # noqa: SLF001
+        return BasicCheckItem(
+            check_id="decision_api",
+            label="Decision Pre-Filter",
+            scope=scope,
+            tier=tier.value,
+            passed=True,
+            skipped=True,
+            model_used=DEFAULT_DECISION_MODEL,
+            details="Skipped (no Gemini key or active cooldown).",
+        )
+    t0 = time.monotonic()
+    try:
+        res = brain.decide_yes_no(
+            "Status: OK",
+            "Is the status OK?",
+            true_description="Status is OK",
+            false_description="Status is not OK",
+            tier=tier,
+            timeout_seconds=10.0,
+        )
+        return BasicCheckItem(
+            check_id="decision_api",
+            label="Decision Pre-Filter",
+            scope=scope,
+            tier=tier.value,
+            passed=True,
+            latency_ms=res.latency_ms or int((time.monotonic() - t0) * 1000),
+            model_used=res.model or DEFAULT_DECISION_MODEL,
+            estimated_cost_usd=(res.estimated_cost_usd if allow_paid else 0.0),
+            details=f"Online (p={res.probability:.2f}, conf={res.confidence:.2f})",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return BasicCheckItem(
+            check_id="decision_api",
+            label="Decision Pre-Filter",
+            scope=scope,
+            tier=tier.value,
+            passed=False,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+            model_used=DEFAULT_DECISION_MODEL,
+            details=str(exc)[:180],
+        )
+
+
 def run_basic_function_check(
     brain: AIWebsearchBrain,
     *,
@@ -365,16 +414,23 @@ def run_basic_function_check(
         )
 
     items: list[BasicCheckItem] = []
-    total = len(plan)
+    total = len(plan) + 1
     for idx, (msg, fn) in enumerate(plan, start=1):
         if on_progress:
             on_progress(max(0.05, (idx - 0.5) / total), msg)
         items.append(fn())
 
+    if on_progress:
+        on_progress(max(0.05, (total - 0.5) / total), "Basic Check: Decision Pre-Filter (gemini-decision-2)...")
+    decision_item = _check_decision_api(brain, allow_paid=eff_paid)
+
     passed_cnt = sum(1 for it in items if it.passed and not it.skipped)
     failed_cnt = sum(1 for it in items if not it.passed)
     skipped_cnt = sum(1 for it in items if it.skipped)
-    total_cost = round(sum(max(0.0, it.estimated_cost_usd) for it in items), 6)
+    core_cost = sum(max(0.0, it.estimated_cost_usd) for it in items)
+    if eff_paid and decision_item.passed and not decision_item.skipped:
+        core_cost += max(0.0, decision_item.estimated_cost_usd)
+    total_cost = round(core_cost, 6)
     report = BasicCheckReport(
         checked_at=_utc_now_iso(),
         include_paid=eff_paid,
@@ -383,6 +439,7 @@ def run_basic_function_check(
         failed_count=failed_cnt,
         skipped_count=skipped_cnt,
         total_cost_usd=total_cost,
+        decision_check=decision_item,
     )
     brain.repository.save_basic_check_report(report)
     if on_progress:

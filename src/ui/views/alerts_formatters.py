@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
 from src.alerts.enums import (
@@ -13,7 +14,7 @@ from src.alerts.enums import (
     TriggerMode,
     WeatherMetric,
 )
-from src.alerts.models import AlertRule
+from src.alerts.models import AlertRule, CheckLogEntry
 from src.alerts.sanitization import escape_html, sanitize_display_url
 
 ALERT_TAB_ACTIVE = "📡 Active Alerts"
@@ -154,6 +155,34 @@ def build_kpi_grid_html(
         for label, val, hint in kpis
     )
     return f"<div class='ab-kpi-grid'>{cards}</div>"
+
+
+def count_decision_prefilter_saves(
+    logs_by_rule: Mapping[str, Sequence[CheckLogEntry]],
+) -> int:
+    """Counts recent check log entries where `gemini-decision-2` filtered out noise."""
+    saved = 0
+    for entries in logs_by_rule.values():
+        for entry in entries:
+            if "Vorfilter (gemini-decision-2)" in (entry.message or "") or "Prefilter: irrelevant" in (
+                entry.details_json or ""
+            ):
+                saved += 1
+    return saved
+
+
+def format_decision_prefilter_caption(
+    *,
+    enabled: bool,
+    available: bool,
+    saved_calls: int,
+) -> str:
+    """Returns a compact inline English status caption for the Alerts decision pre-filter."""
+    if not enabled:
+        return "⚡ Decision Pre-Filter: Disabled"
+    if available:
+        return f"⚡ Decision Pre-Filter: Online (gemini-decision-2 · {saved_calls} LLM calls saved in recent checks)"
+    return f"⚡ Decision Pre-Filter: Fallback (gemini-decision-2 unavailable · {saved_calls} saved)"
 
 
 def build_rule_info_html(rule: AlertRule) -> str:

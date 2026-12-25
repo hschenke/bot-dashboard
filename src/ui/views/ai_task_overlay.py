@@ -420,6 +420,15 @@ def format_pipeline_feedback(summary: PipelineSummary) -> tuple[str, str]:
         cost_txt = f" · ~${bc.total_cost_usd:.4f}" if (bc.include_paid and bc.total_cost_usd > 0.0) else ""
         skip_txt = f", {bc.skipped_count} übersprungen" if bc.skipped_count else ""
         lines.append(f"- **Basic Check ({scope_txt}): {bc.passed_count}/{exec_cnt} OK**{skip_txt}{cost_txt}")
+        if bc.decision_check is not None:
+            dc = bc.decision_check
+            d_model = dc.model_used or "gemini-decision-2"
+            if dc.skipped:
+                lines.append(f"- **Decision Pre-Filter:** `{d_model}` Skipped")
+            elif dc.passed:
+                lines.append(f"- **Decision Pre-Filter:** `{d_model}` Online ({dc.latency_ms} ms)")
+            else:
+                lines.append(f"- **Decision Pre-Filter:** `{d_model}` Offline (fallback active)")
     if summary.warnings:
         lines.append(f"- **Hinweise:** {'; '.join(summary.warnings[:3])}")
 

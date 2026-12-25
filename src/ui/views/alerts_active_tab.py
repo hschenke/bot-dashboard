@@ -6,13 +6,15 @@ import inspect
 from dataclasses import replace
 
 import streamlit as st
+from ai_brain import is_decision_api_available
 
-from src.alerts.constants import INTERVAL_PRESETS_MINUTES
+from src.alerts.constants import DEFAULT_DECISION_PREFILTER_ENABLED, INTERVAL_PRESETS_MINUTES
 from src.alerts.detectors.diagnostics import deserialize_diagnostics, format_diagnostics_one_liner
 from src.alerts.detectors.rule_compiler import utc_now_iso
 from src.alerts.enums import CheckOutcome, RuleStatus
 from src.alerts.models import AlertRule, CheckLogEntry
 from src.alerts.sanitization import escape_html
+from src.alerts.settings import AlertSettings
 from src.alerts.storage.repository import SqlAlertRepository
 from src.alerts.worker.dispatcher import AlertWorkDispatcher
 from src.domain.enums import AuthRole
@@ -28,7 +30,9 @@ from src.ui.views.alerts_formatters import (
     TRIGGER_LABELS,
     build_kpi_grid_html,
     build_rule_info_html,
+    count_decision_prefilter_saves,
     format_ai_brain_badge,
+    format_decision_prefilter_caption,
     format_interval_label,
     format_iso_timestamp,
 )
@@ -82,6 +86,7 @@ def render_active_alerts_tab(
     role: AuthRole,
     *,
     snapshot: AlertsUiSnapshot | None = None,
+    alert_settings: AlertSettings | None = None,
 ) -> None:
     """Renders compact KPI tiles and collapsible cards for all configured alert rules."""
     _render_post_save_feedback()
@@ -102,6 +107,18 @@ def render_active_alerts_tab(
         recent_events_count=len(events),
     )
     st.markdown(kpi_html, unsafe_allow_html=True)
+    prefilter_enabled = (
+        alert_settings.decision_prefilter_enabled
+        if alert_settings is not None
+        else DEFAULT_DECISION_PREFILTER_ENABLED
+    )
+    st.caption(
+        format_decision_prefilter_caption(
+            enabled=prefilter_enabled,
+            available=is_decision_api_available(allow_paid=True),
+            saved_calls=count_decision_prefilter_saves(logs_map),
+        )
+    )
 
     st.divider()
     if not rules:

@@ -245,3 +245,163 @@ def test_is_decision_api_available_and_cooldowns() -> None:
     reset_decision_availability()
     assert hasattr(ai_brain, "is_decision_api_available")
     assert hasattr(ai_brain, "reset_decision_availability")
+
+
+def test_basic_check_decision_probe_and_pipeline_feedback(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_brain import BasicCheckItem, BasicCheckReport, PipelineSummary
+    from ai_brain.basic_check import _check_decision_api, run_basic_function_check
+    from src.ui.views.ai_models_tab import format_decision_status_caption
+    from src.ui.views.ai_task_overlay import format_pipeline_feedback
+
+    repo = create_brain_repository(sqlite_path=tmp_path / "dc_check.db")
+    try:
+        no_key_brain = AIWebsearchBrain.for_dashboard(repo, secrets=BrainSecrets())
+        skipped = _check_decision_api(no_key_brain, allow_paid=False)
+        assert skipped.passed is True
+        assert skipped.skipped is True
+        assert skipped.model_used == "gemini-decision-2"
+
+        ok_client = FakeGenaiClient(
+            SimpleNamespace(
+                answers={"decision": SimpleNamespace(type="noul", noul=0.97, confidence=0.97)},
+                usage=_usage(100),
+            )
+        )
+        ok_brain = AIWebsearchBrain.for_dashboard(
+            repo,
+            secrets=BrainSecrets(gemini_free_api_key="free-key"),
+            genai_client=ok_client,
+        )
+        online = _check_decision_api(ok_brain, allow_paid=False)
+        assert online.passed is True
+        assert online.skipped is False
+        assert online.estimated_cost_usd == 0.0
+        assert "Online" in online.details
+
+        err_client = FakeGenaiClient(error=RuntimeError("503 unavailable"))
+        err_brain = AIWebsearchBrain.for_dashboard(
+            repo,
+            secrets=BrainSecrets(gemini_free_api_key="free-key"),
+            genai_client=err_client,
+        )
+        offline = _check_decision_api(err_brain, allow_paid=False)
+        assert offline.passed is False
+        assert offline.skipped is False
+        assert "503 unavailable" in offline.details
+
+        # Full run_basic_function_check stores decision_check separately from core 6 items
+        monkeypatch.setattr("ai_brain.basic_check._check_variant_integrity", lambda *_a, **_kw: BasicCheckItem(check_id="variant_integrity", label="V", passed=True))
+        monkeypatch.setattr("ai_brain.basic_check._check_search", lambda *_a, **_kw: BasicCheckItem(check_id="search", label="S", passed=True))
+        monkeypatch.setattr("ai_brain.basic_check._check_fetch_page", lambda *_a, **_kw: BasicCheckItem(check_id="fetch_page", label="F", passed=True))
+        monkeypatch.setattr("ai_brain.basic_check._check_generate_text", lambda *_a, **_kw: BasicCheckItem(check_id="free_generate_text", label="T", passed=True))
+        monkeypatch.setattr("ai_brain.basic_check._check_generate_structured", lambda *_a, **_kw: BasicCheckItem(check_id="free_generate_structured", label="J", passed=True))
+        monkeypatch.setattr("ai_brain.basic_check._check_ask", lambda *_a, **_kw: BasicCheckItem(check_id="free_ask", label="A", passed=True))
+        report = run_basic_function_check(ok_brain, include_paid=False)
+        assert len(report.items) == 6
+        assert report.passed_count == 6
+        assert report.failed_count == 0
+        assert report.decision_check is not None
+        assert report.decision_check.passed is True
+        assert repo.get_latest_basic_check() is not None
+        assert repo.get_latest_basic_check().decision_check is not None  # type: ignore[union-attr]
+
+        # Pipeline feedback and caption formatting
+        for item, expected in (
+            (online, "Online"),
+            (skipped, "Skipped"),
+            (offline, "Offline (fallback active)"),
+        ):
+            bc = BasicCheckReport(checked_at="2026-12-25T12:00:00+00:00", passed_count=6, decision_check=item)
+            _, msg = format_pipeline_feedback(PipelineSummary(executed_steps=["basic_check"], basic_check=bc))
+            assert "Decision Pre-Filter" in msg
+            assert expected in msg
+
+        assert "Online" in format_decision_status_caption(report)
+        assert "Unavailable" in format_decision_status_caption(
+            BasicCheckReport(checked_at="2026-12-25T12:00:00+00:00", decision_check=skipped)
+        )
+        assert "Offline" in format_decision_status_caption(
+            BasicCheckReport(checked_at="2026-12-25T12:00:00+00:00", decision_check=offline)
+        )
+        assert "Ready" in format_decision_status_caption(None, is_available=True)
+        assert "Unavailable" in format_decision_status_caption(None, is_available=False)
+    finally:
+        repo.close()
+
+
+def test_alerts_decision_prefilter_counter_and_caption() -> None:
+    from src.alerts.enums import CheckOutcome
+    from src.alerts.models import CheckLogEntry
+    from src.ui.views.alerts_formatters import (
+        count_decision_prefilter_saves,
+        format_decision_prefilter_caption,
+    )
+
+    logs = {
+        "r1": [
+            CheckLogEntry(
+                id="l1",
+                rule_id="r1",
+                outcome=CheckOutcome.OK_NO_MATCH,
+                message="Vorfilter (gemini-decision-2): Keine inhaltlich relevante Änderung erkannt.",
+                created_at="2026-12-25T10:00:00+00:00",
+            ),
+            CheckLogEntry(
+                id="l2",
+                rule_id="r1",
+                outcome=CheckOutcome.OK_NO_MATCH,
+                message="Normaler Check",
+                created_at="2026-12-25T11:00:00+00:00",
+                details_json='{"llm_status": "Prefilter: irrelevant (p=0.05, conf=0.95)"}',
+            ),
+            CheckLogEntry(
+                id="l3",
+                rule_id="r1",
+                outcome=CheckOutcome.OK_NO_MATCH,
+                message="Unverändert",
+                created_at="2026-12-25T12:00:00+00:00",
+            ),
+        ]
+    }
+    assert count_decision_prefilter_saves(logs) == 2
+    assert "Online" in format_decision_prefilter_caption(enabled=True, available=True, saved_calls=2)
+    assert "2 LLM calls saved" in format_decision_prefilter_caption(enabled=True, available=True, saved_calls=2)
+    assert "Fallback" in format_decision_prefilter_caption(enabled=True, available=False, saved_calls=2)
+    assert format_decision_prefilter_caption(enabled=False, available=True, saved_calls=2) == "⚡ Decision Pre-Filter: Disabled"
+
+
+def test_streamlit_apptest_decision_status_captions() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    def _app_models() -> None:
+        from ai_brain import BasicCheckItem, BasicCheckReport
+        from src.ui.views.ai_models_tab import render_models_tab
+
+        bc = BasicCheckReport(
+            checked_at="2026-12-25T12:00:00+00:00",
+            decision_check=BasicCheckItem(
+                check_id="decision_api",
+                label="Decision Pre-Filter",
+                passed=True,
+                latency_ms=42,
+                model_used="gemini-decision-2",
+                details="Online",
+            ),
+        )
+        render_models_tab(brain=None, is_admin=False, models=[], latest_basic_check=bc)  # type: ignore[arg-type]
+
+    def _app_alerts() -> None:
+        from src.domain.enums import AuthRole
+        from src.ui.alerts_cache import AlertsUiSnapshot
+        from src.ui.views.alerts_active_tab import render_active_alerts_tab
+
+        snap = AlertsUiSnapshot(rules=(), events=(), logs_by_rule={}, cached_at_monotonic=0.0)
+        render_active_alerts_tab(repository=None, dispatcher=None, role=AuthRole.READONLY, snapshot=snap)  # type: ignore[arg-type]
+
+    at_models = AppTest.from_function(_app_models).run()
+    assert not at_models.exception
+    assert any("gemini-decision-2" in c.value and "Online · 42 ms" in c.value for c in at_models.caption)
+
+    at_alerts = AppTest.from_function(_app_alerts).run()
+    assert not at_alerts.exception
+    assert any("Decision Pre-Filter" in c.value for c in at_alerts.caption)

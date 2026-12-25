@@ -462,6 +462,7 @@ class BasicCheckReport(BaseModel):
     failed_count: int = 0
     skipped_count: int = 0
     total_cost_usd: float = 0.0
+    decision_check: BasicCheckItem | None = None
 
     @property
     def all_passed(self) -> bool:
