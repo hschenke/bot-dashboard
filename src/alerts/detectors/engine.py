@@ -146,6 +146,8 @@ class AlertEvaluationEngine:
             self._llm,
             prompts.web_search_system_prompt,
             search_provider=self._search_provider,
+            decision_prefilter_enabled=settings.decision_prefilter_enabled,
+            decision_prefilter_confidence=settings.decision_prefilter_confidence,
         )
         self._price = PriceThresholdDetector(
             self._http,
@@ -153,7 +155,13 @@ class AlertEvaluationEngine:
             prompts.metric_extract_system_prompt,
             search_provider=self._search_provider,
         )
-        self._page_change = PageChangeDetector(self._http, self._llm, prompts.page_change_system_prompt)
+        self._page_change = PageChangeDetector(
+            self._http,
+            self._llm,
+            prompts.page_change_system_prompt,
+            decision_prefilter_enabled=settings.decision_prefilter_enabled,
+            decision_prefilter_confidence=settings.decision_prefilter_confidence,
+        )
         self._http_api = HttpApiDetector(self._http)
 
     def evaluate_rule(self, rule: AlertRule, now: datetime | None = None) -> EvaluationOutcome:

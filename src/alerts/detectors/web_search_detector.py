@@ -6,11 +6,19 @@ import logging
 import xml.etree.ElementTree as ET
 from dataclasses import replace
 
-from src.alerts.constants import MAX_DISCOVERED_ITEMS_PER_CHECK
+from src.alerts.constants import (
+    DEFAULT_DECISION_PREFILTER_CONFIDENCE,
+    DEFAULT_DECISION_PREFILTER_ENABLED,
+    MAX_DISCOVERED_ITEMS_PER_CHECK,
+)
 from src.alerts.detectors.comparators import evaluate_numeric_operator, parse_localized_float
 from src.alerts.detectors.diagnostics import CheckTraceBuilder, format_source_label
 from src.alerts.detectors.http_client import SafeHttpFetcher, extract_clean_html_text
-from src.alerts.detectors.llm_gateway import AlertLLMGateway, call_llm_structured
+from src.alerts.detectors.llm_gateway import (
+    AlertLLMGateway,
+    call_llm_decision_yes_no,
+    call_llm_structured,
+)
 from src.alerts.detectors.search_provider import (
     FreeWebSearchProvider,
     WebSearchProvider,
@@ -21,6 +29,11 @@ from src.alerts.sanitization import compute_item_fingerprint, sanitize_display_u
 from src.alerts.schemas import AiSearchEvaluation
 
 logger = logging.getLogger(__name__)
+_WEB_SEARCH_PREFILTER_INSTRUCTIONS: str = (
+    "Prüfe, ob mindestens einer der gefundenen Web-Treffer oder der Seitenauszug "
+    "den Überwachungsauftrag und die konkrete Auslöse-Bedingung tatsächlich erfüllt. "
+    "Antworte mit Nein, wenn alle Treffer thematisch unpassend, veraltet oder nur Werbung sind."
+)
 
 
 def _try_parse_rss_entries(xml_text: str) -> list[DiscoveredItem]:
@@ -64,11 +77,16 @@ class WebSearchDetector:
         llm_gateway: AlertLLMGateway | None,
         system_prompt: str = "",
         search_provider: WebSearchProvider | None = None,
+        *,
+        decision_prefilter_enabled: bool = DEFAULT_DECISION_PREFILTER_ENABLED,
+        decision_prefilter_confidence: float = DEFAULT_DECISION_PREFILTER_CONFIDENCE,
     ) -> None:
         self._http = http_fetcher
         self._llm = llm_gateway
         self._system_prompt = system_prompt
         self._search_provider = search_provider or FreeWebSearchProvider(http_fetcher)
+        self._decision_prefilter_enabled = bool(decision_prefilter_enabled)
+        self._decision_prefilter_confidence = float(decision_prefilter_confidence)
 
     def evaluate(self, rule: AlertRule) -> DetectorFinding:
         """Prüft Web-Suchergebnisse und optionale Ziel-URL auf passende Treffer."""
@@ -93,9 +111,10 @@ class WebSearchDetector:
 
         if self._llm is not None:
             try:
-                finding = self._evaluate_with_llm(rule, candidates, page_context)
+                finding = self._evaluate_with_llm(rule, candidates, page_context, trace=trace)
                 trace.relevant_hits = len(finding.items)
-                trace.llm_status = f"ok ({len(finding.items)} Treffer)"
+                if not trace.llm_status:
+                    trace.llm_status = f"ok ({len(finding.items)} Treffer)"
                 return replace(finding, diagnostics=trace.build())
             except Exception as exc:
                 trace.llm_status = f"Fallback auf Heuristik ({type(exc).__name__})"
@@ -128,11 +147,48 @@ class WebSearchDetector:
                 merged.append(item)
         return merged[:MAX_DISCOVERED_ITEMS_PER_CHECK]
 
+    def _try_decision_prefilter(
+        self,
+        rule: AlertRule,
+        prompt: str,
+        candidates: list[DiscoveredItem],
+        trace: CheckTraceBuilder | None,
+    ) -> DetectorFinding | None:
+        if not self._decision_prefilter_enabled or self._llm is None:
+            return None
+        try:
+            decision = call_llm_decision_yes_no(
+                self._llm,
+                prompt,
+                _WEB_SEARCH_PREFILTER_INSTRUCTIONS,
+                tier=rule.ai_tier.value,
+            )
+        except Exception as exc:
+            logger.warning("Web search decision pre-filter failed for rule '%s' (fail-open): %s", rule.id, exc)
+            return None
+        if decision is None:
+            return None
+        if not decision.answer and decision.confidence >= self._decision_prefilter_confidence:
+            if trace is not None:
+                trace.llm_status = (
+                    f"Prefilter: no match (p={decision.probability:.2f}, conf={decision.confidence:.2f})"
+                )[:80]
+            return DetectorFinding(
+                condition_met=False,
+                summary="Vorfilter (gemini-decision-2): Keine passenden Web-Treffer erkannt.",
+                measured_display="0 Treffer",
+                items=(),
+                source_url=rule.target_url or (candidates[0].url if candidates else ""),
+            )
+        return None
+
     def _evaluate_with_llm(
         self,
         rule: AlertRule,
         candidates: list[DiscoveredItem],
         page_context: str,
+        *,
+        trace: CheckTraceBuilder | None = None,
     ) -> DetectorFinding:
         if self._llm is None:
             return self._evaluate_heuristically(rule, candidates)
@@ -149,9 +205,15 @@ class WebSearchDetector:
         if page_context:
             prompt_parts.append(f"Auszug der Zielseite:\n{page_context}")
 
+        full_prompt = "\n\n".join(prompt_parts)
+        if candidates or page_context:
+            prefiltered = self._try_decision_prefilter(rule, full_prompt, candidates, trace)
+            if prefiltered is not None:
+                return prefiltered
+
         evaluation = call_llm_structured(
             self._llm,
-            prompt="\n\n".join(prompt_parts),
+            prompt=full_prompt,
             system_instruction=self._system_prompt or "Prüfe aktuelle Web-Treffer präzise und wahrheitsgemäß.",
             schema_cls=AiSearchEvaluation,
             tier=rule.ai_tier.value,

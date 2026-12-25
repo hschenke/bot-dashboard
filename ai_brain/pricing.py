@@ -19,6 +19,7 @@ from ai_brain.models import AIModelSpec
 # Verifizierte Token-Preise (Input, Output in USD je 1M Tokens, Stand Dez 2026).
 # Spezifischere Keys stehen vor allgemeineren Präfixen.
 _KNOWN_TOKEN_RATES_PER_1M: tuple[tuple[str, tuple[float, float]], ...] = (
+    ("gemini-decision-2", (0.10, 0.00)),
     ("gemini-2.0-flash-lite", (0.075, 0.30)),
     ("gemini-2.0-flash", (0.10, 0.40)),
     ("gemini-2.5-flash-lite", (0.10, 0.40)),

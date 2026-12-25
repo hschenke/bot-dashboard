@@ -14,6 +14,8 @@ from src.alerts.constants import (
     CANDIDATE_MODELS,
     DEFAULT_CHECK_INTERVAL_MINUTES,
     DEFAULT_COOLDOWN_MINUTES,
+    DEFAULT_DECISION_PREFILTER_CONFIDENCE,
+    DEFAULT_DECISION_PREFILTER_ENABLED,
     DEFAULT_DEEP_MODEL,
     DEFAULT_FAST_MODEL,
     DEFAULT_LOCAL_POLL_SECONDS,
@@ -78,6 +80,28 @@ def _clean_secret(
     return "" if _is_placeholder(raw) else raw.strip()
 
 
+def _parse_bool(raw_value: Any, fallback: bool) -> bool:
+    if isinstance(raw_value, bool):
+        return raw_value
+    clean = str(raw_value or "").strip().lower()
+    if clean in {"1", "true", "yes", "on"}:
+        return True
+    if clean in {"0", "false", "no", "off"}:
+        return False
+    return fallback
+
+
+def _parse_confidence(raw_value: Any, fallback: float) -> float:
+    clean = str(raw_value or "").strip()
+    if not clean:
+        return fallback
+    try:
+        parsed = float(clean)
+    except ValueError:
+        return fallback
+    return min(0.99, max(0.50, parsed))
+
+
 @dataclass(frozen=True)
 class PromptSettings:
     """System prompts for AI compiler, web search, metric extraction, and page-change checks."""
@@ -96,6 +120,8 @@ class AlertSettings:
     gemini_fast_model: str = DEFAULT_FAST_MODEL
     gemini_deep_model: str = DEFAULT_DEEP_MODEL
     allowed_models: tuple[str, ...] = CANDIDATE_MODELS
+    decision_prefilter_enabled: bool = DEFAULT_DECISION_PREFILTER_ENABLED
+    decision_prefilter_confidence: float = DEFAULT_DECISION_PREFILTER_CONFIDENCE
 
     # Dedicated Alert-Bot database (never shares bot-dashboard's TURSO_URL/TURSO_KEY).
     turso_url: str = ""
@@ -237,11 +263,28 @@ def load_alert_settings(
         else get_secret_or_env("STREAMLIT_APP_URL", local_secrets=local_secrets)
     ).rstrip("/")
 
+    raw_prefilter_enabled = get_secret_or_env(
+        "ALERT_DECISION_PREFILTER_ENABLED", "", local_secrets=local_secrets
+    )
+    prefilter_enabled = _parse_bool(
+        raw_prefilter_enabled if raw_prefilter_enabled.strip() else yaml_cfg.get("decision_prefilter_enabled"),
+        DEFAULT_DECISION_PREFILTER_ENABLED,
+    )
+    raw_prefilter_conf = get_secret_or_env(
+        "ALERT_DECISION_PREFILTER_CONFIDENCE", "", local_secrets=local_secrets
+    )
+    prefilter_conf = _parse_confidence(
+        raw_prefilter_conf if raw_prefilter_conf.strip() else yaml_cfg.get("decision_prefilter_confidence"),
+        DEFAULT_DECISION_PREFILTER_CONFIDENCE,
+    )
+
     return AlertSettings(
         gemini_api_key=gemini_key,
         gemini_fast_model=get_secret_or_env("GEMINI_MODEL", DEFAULT_FAST_MODEL, local_secrets=local_secrets),
         gemini_deep_model=get_secret_or_env("GEMINI_DEEP_MODEL", DEFAULT_DEEP_MODEL, local_secrets=local_secrets),
         allowed_models=models,
+        decision_prefilter_enabled=prefilter_enabled,
+        decision_prefilter_confidence=prefilter_conf,
         turso_url=turso_url,
         turso_auth_token=turso_key,
         sqlite_path=sqlite_path,

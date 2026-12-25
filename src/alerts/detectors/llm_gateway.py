@@ -9,7 +9,7 @@ import time
 from typing import Any, Protocol, TypeVar
 
 import ai_brain
-from ai_brain import BrainError, BrainTier
+from ai_brain import BrainError, BrainTier, YesNoDecision
 from google import genai
 from pydantic import BaseModel
 
@@ -82,6 +82,32 @@ def call_llm_structured(
     if "tier" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
         kwargs["tier"] = tier
     return fn(prompt=prompt, system_instruction=system_instruction, schema_cls=schema_cls, **kwargs)
+
+
+def call_llm_decision_yes_no(
+    llm: Any,
+    input_text: str,
+    instructions: str,
+    *,
+    tier: str = "free",
+) -> YesNoDecision | None:
+    """Ruft `decide_yes_no` auf, sofern verfügbar und vom Gateway unterstützt, sonst `None`."""
+    avail_fn = getattr(llm, "is_decision_available", None)
+    if callable(avail_fn):
+        avail_params = inspect.signature(avail_fn).parameters
+        avail_kwargs: dict[str, Any] = {}
+        if "tier" in avail_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in avail_params.values()):
+            avail_kwargs["tier"] = tier
+        if not avail_fn(**avail_kwargs):
+            return None
+    fn = getattr(llm, "decide_yes_no", None)
+    if not callable(fn):
+        return None
+    params = inspect.signature(fn).parameters
+    kwargs: dict[str, Any] = {}
+    if "tier" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs["tier"] = tier
+    return fn(input_text, instructions, **kwargs)
 
 
 def _extract_interaction_text(interaction: Any) -> str:
@@ -211,6 +237,36 @@ class GeminiAlertGateway:
                     time.sleep(RETRY_BACKOFF_BASE_SECONDS * (attempt + 1))
 
         raise LLMProviderError(f"KI-Strukturanalyse fehlgeschlagen: {last_exc}")
+
+    def is_decision_available(self, *, tier: str = "free") -> bool:
+        """Returns True when `gemini-decision-2` is usable for this gateway without active cooldown."""
+        client = self._client if getattr(self._client, "decisions", None) is not None else None
+        return ai_brain.is_decision_api_available(
+            client=client,
+            api_key="" if client is not None else self._settings.gemini_api_key,
+            allow_paid=(resolve_brain_tier(tier) == BrainTier.PAID),
+        )
+
+    def decide_yes_no(
+        self,
+        input_text: str,
+        instructions: str,
+        *,
+        tier: str = "free",
+    ) -> YesNoDecision:
+        """Evaluates a binary pre-filter decision via `gemini-decision-2`."""
+        client = self._client if getattr(self._client, "decisions", None) is not None else None
+        try:
+            return ai_brain.decide_yes_no(
+                input_text,
+                instructions,
+                client=client,
+                api_key="" if client is not None else self._settings.gemini_api_key,
+                allow_paid=(resolve_brain_tier(tier) == BrainTier.PAID),
+                timeout_seconds=LLM_TIMEOUT_SECONDS,
+            )
+        except BrainError as exc:
+            raise LLMProviderError(f"Gemini Decision pre-filter failed: {exc}") from exc
 
     def generate_grounded_structured(
         self,
@@ -430,6 +486,43 @@ class BrainAlertGateway:
         except Exception as exc:
             logger.warning("AI-Brain Struktur-Aufruf fehlgeschlagen: %s", exc)
             raise LLMProviderError(f"AI-Brain Strukturanalyse fehlgeschlagen: {exc}") from exc
+
+    def decide_yes_no(
+        self,
+        input_text: str,
+        instructions: str,
+        *,
+        tier: str = "free",
+    ) -> YesNoDecision | None:
+        """Evaluates a binary pre-filter decision via `ai_brain` when available, else fallback or `None`."""
+        tier_enum = resolve_brain_tier(tier)
+        try:
+            with connect_ai_brain() as brain:
+                ensure_app_profile_registered(brain)
+                if not callable(getattr(brain, "decide_yes_no", None)):
+                    return None
+                avail_fn = getattr(brain, "is_decision_api_available", None)
+                if callable(avail_fn) and not avail_fn(tier=tier_enum):
+                    fallback = self._resolve_fallback()
+                    return (
+                        call_llm_decision_yes_no(fallback, input_text, instructions, tier=tier)
+                        if fallback is not None
+                        else None
+                    )
+                return brain.decide_yes_no(
+                    input_text,
+                    instructions,
+                    tier=tier_enum,
+                    timeout_seconds=LLM_TIMEOUT_SECONDS,
+                )
+        except BrainError as exc:
+            logger.warning("AI-Brain Decision pre-filter failed: %s", exc)
+            fallback = self._resolve_fallback()
+            if fallback is not None:
+                res = call_llm_decision_yes_no(fallback, input_text, instructions, tier=tier)
+                if res is not None:
+                    return res
+            raise LLMProviderError(f"AI-Brain Decision pre-filter failed: {exc}") from exc
 
     def _synthesize_grounded(
         self,

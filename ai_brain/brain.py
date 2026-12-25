@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
@@ -25,6 +25,29 @@ from ai_brain.access import (
 from ai_brain.basic_check import run_basic_function_check
 from ai_brain.benchmark import BrainBenchmarkRunner
 from ai_brain.connection import encode_connection_key, resolve_connection_config
+from ai_brain.decisions import (
+    DEFAULT_DECISION_MODEL,
+    DEFAULT_DECISION_TIMEOUT_SECONDS,
+    ChoiceDecision,
+    DecisionBatchResult,
+    ScoreDecision,
+    YesNoDecision,
+)
+from ai_brain.decisions import (
+    decide_choice as _decide_choice_impl,
+)
+from ai_brain.decisions import (
+    decide_score as _decide_score_impl,
+)
+from ai_brain.decisions import (
+    decide_yes_no as _decide_yes_no_impl,
+)
+from ai_brain.decisions import (
+    evaluate_decisions as _evaluate_decisions_impl,
+)
+from ai_brain.decisions import (
+    is_decision_api_available as _is_decision_api_available_impl,
+)
 from ai_brain.discovery import DiscoverySummary, auto_sync_catalog
 from ai_brain.enums import (
     BrainTier,
@@ -2791,6 +2814,111 @@ class AIWebsearchBrain:
             thought_tokens=snap.thought_tokens,
             estimated_cost_usd=snap.cost_usd,
             latency_ms=latency_ms,
+        )
+
+    # --- Decisions API (gemini-decision-2, 0 Output-Tokens) ---
+    def _decision_client_or_none(self) -> Any:
+        return self._genai_client if getattr(self._genai_client, "decisions", None) is not None else None
+
+    def is_decision_api_available(self, *, tier: BrainTier | str = BrainTier.FREE) -> bool:
+        """Returns True when `gemini-decision-2` is usable for the requested tier without active cooldown."""
+        tier_enum = normalize_brain_tier(tier)
+        return _is_decision_api_available_impl(
+            client=self._decision_client_or_none(),
+            secrets=self._secrets,
+            allow_paid=(tier_enum == BrainTier.PAID),
+        )
+
+    def evaluate_decisions(
+        self,
+        input_data: Any,
+        questions: Mapping[str, Mapping[str, Any]],
+        *,
+        tier: BrainTier | str = BrainTier.FREE,
+        model: str = DEFAULT_DECISION_MODEL,
+        timeout_seconds: float = DEFAULT_DECISION_TIMEOUT_SECONDS,
+    ) -> DecisionBatchResult:
+        """Evaluates multiple typed decision questions against shared input in one forward pass."""
+        tier_enum = normalize_brain_tier(tier)
+        return _evaluate_decisions_impl(
+            input_data,
+            questions,
+            client=self._decision_client_or_none(),
+            secrets=self._secrets,
+            allow_paid=(tier_enum == BrainTier.PAID),
+            model=model,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def decide_yes_no(
+        self,
+        input_data: Any,
+        instructions: str,
+        *,
+        true_description: str = "",
+        false_description: str = "",
+        tier: BrainTier | str = BrainTier.FREE,
+        model: str = DEFAULT_DECISION_MODEL,
+        timeout_seconds: float = DEFAULT_DECISION_TIMEOUT_SECONDS,
+    ) -> YesNoDecision:
+        """Evaluates a binary yes/no (`noul`) question via Gemini Decisions API."""
+        tier_enum = normalize_brain_tier(tier)
+        return _decide_yes_no_impl(
+            input_data,
+            instructions,
+            true_description=true_description,
+            false_description=false_description,
+            client=self._decision_client_or_none(),
+            secrets=self._secrets,
+            allow_paid=(tier_enum == BrainTier.PAID),
+            model=model,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def decide_choice(
+        self,
+        input_data: Any,
+        instructions: str,
+        options: Mapping[str, str] | Sequence[str],
+        *,
+        tier: BrainTier | str = BrainTier.FREE,
+        model: str = DEFAULT_DECISION_MODEL,
+        timeout_seconds: float = DEFAULT_DECISION_TIMEOUT_SECONDS,
+    ) -> ChoiceDecision:
+        """Evaluates a single-select (`choice`) question via Gemini Decisions API."""
+        tier_enum = normalize_brain_tier(tier)
+        return _decide_choice_impl(
+            input_data,
+            instructions,
+            options,
+            client=self._decision_client_or_none(),
+            secrets=self._secrets,
+            allow_paid=(tier_enum == BrainTier.PAID),
+            model=model,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def decide_score(
+        self,
+        input_data: Any,
+        instructions: str,
+        levels: Sequence[str],
+        *,
+        tier: BrainTier | str = BrainTier.FREE,
+        model: str = DEFAULT_DECISION_MODEL,
+        timeout_seconds: float = DEFAULT_DECISION_TIMEOUT_SECONDS,
+    ) -> ScoreDecision:
+        """Evaluates an ordinal rubric (`score`) question via Gemini Decisions API."""
+        tier_enum = normalize_brain_tier(tier)
+        return _decide_score_impl(
+            input_data,
+            instructions,
+            levels,
+            client=self._decision_client_or_none(),
+            secrets=self._secrets,
+            allow_paid=(tier_enum == BrainTier.PAID),
+            model=model,
+            timeout_seconds=timeout_seconds,
         )
 
     # --- Export / Import ---
