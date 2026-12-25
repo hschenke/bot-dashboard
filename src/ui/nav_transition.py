@@ -44,7 +44,7 @@ PAGE_SHELL_META: dict[str, PageShellMeta] = {
     "research": PageShellMeta(
         title="\U0001f52c Research",
         subtitle="3-model parallel research orchestrator with shared search and Chief-Editor merge.",
-        variant="tabs",
+        variant="research",
     ),
     "db": PageShellMeta(
         title="\U0001f5c4\ufe0f Turso DB",
@@ -72,6 +72,15 @@ _SKELETON_VARIANTS: dict[str, str] = {
         '<div class="bot-sk-kpi"></div><div class="bot-sk-kpi"></div>'
         '<div class="bot-sk-kpi"></div><div class="bot-sk-kpi"></div></div>'
         '<div class="bot-sk-bar"></div><div class="bot-sk-bar"></div><div class="bot-sk-bar"></div>'
+    ),
+    "research": (
+        '<div class="bot-sk-tab-row">'
+        '<div class="bot-sk-tab bot-sk-tab--active"></div>'
+        '<div class="bot-sk-tab"></div><div class="bot-sk-tab"></div><div class="bot-sk-tab"></div></div>'
+        '<div class="bot-sk-panel">'
+        '<div class="bot-sk-line"></div><div class="bot-sk-line bot-sk-line--mid"></div>'
+        '<div class="bot-sk-line bot-sk-line--short"></div></div>'
+        '<div class="bot-sk-card"></div>'
     ),
     "tabs": (
         '<div class="bot-sk-btn"></div>'

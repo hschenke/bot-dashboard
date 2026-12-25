@@ -111,6 +111,15 @@ export default function(component) {
       el.style.left = "0px";
       el.style.width = "100vw";
     }
+    const block = document.querySelector('[data-testid="stMainBlockContainer"], .block-container');
+    const inner = el.querySelector(".bot-nav-shell-inner");
+    if (block && inner) {
+      const cs = window.getComputedStyle(block);
+      inner.style.paddingTop = cs.paddingTop;
+      inner.style.paddingLeft = cs.paddingLeft;
+      inner.style.paddingRight = cs.paddingRight;
+      inner.style.maxWidth = cs.maxWidth;
+    }
   }
 
   function clearPendingButtons() {
@@ -247,6 +256,8 @@ export default function(component) {
     if (btn.getAttribute("kind") === "primary" && window.__botNavActivePage === key) return;
 
     releaseTabScrollLock();
+    const mainEl = document.querySelector('[data-testid="stMain"], section.main');
+    if (mainEl && mainEl.scrollTop > 0) mainEl.scrollTop = 0;
     clearPendingButtons();
     const prevActive = document.querySelector(
       'section[data-testid="stSidebar"] [class*="st-key-nav_page_"] button[kind="primary"]'

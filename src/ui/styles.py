@@ -885,7 +885,9 @@ div[data-testid="stTable"] > div { overflow-x: auto !important; max-width: 100% 
 
 /* Unsichtbare Auth-Storage-Bridge & Overlay-Container ohne Layout-Abstand */
 div[data-testid="stElementContainer"]:has(.bot-dash-auth-bridge),
-div[data-testid="stElementContainer"]:has(.bot-dash-nav-bridge) {
+div[data-testid="stElementContainer"]:has(.bot-dash-nav-bridge),
+div[data-testid="stElementContainer"]:has(.bot-page-marker),
+[data-testid="stMainBlockContainer"] > div > div[data-testid="stElementContainer"]:first-child:has(style) {
     display: none !important; margin: 0 !important; padding: 0 !important; height: 0 !important;
 }
 @keyframes botDashLoginReveal {
@@ -1163,7 +1165,7 @@ div[data-testid="stExpander"] div[data-testid="stExpander"] {
 .bot-nav-shell-inner {
     max-width: 980px;
     margin: 0 auto;
-    padding: calc(3.75rem + 0.9rem) 1rem 2rem 1rem;
+    padding: calc(3.75rem + 0.9rem) 5rem 2rem 5rem;
     box-sizing: border-box;
 }
 .bot-nav-shell-heading {
@@ -1183,6 +1185,9 @@ div[data-testid="stExpander"] div[data-testid="stExpander"] {
     font-size: 0.88rem;
     line-height: 1.4;
     color: #94a3b8;
+}
+.bot-nav-shell-subtitle:empty {
+    display: none;
 }
 .bot-sk-wrap[aria-busy="true"] {
     --sk-tone: #293548;

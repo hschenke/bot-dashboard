@@ -42,7 +42,7 @@ def test_nav_transition_shell_metadata_skeleton_and_modern_css() -> None:
     nav_keys = [key for key, _, _ in _NAV_PAGES]
     assert set(nav_keys).issubset(PAGE_SHELL_META.keys())
 
-    for variant in ("cards", "alerts", "tabs", "table"):
+    for variant in ("cards", "alerts", "research", "tabs", "table"):
         markup = render_page_skeleton_html(variant)
         assert 'role="status"' in markup
         assert 'aria-busy="true"' in markup
@@ -91,6 +91,10 @@ def test_ui_polish_placeholders_input_instructions_and_tab_scroll_lock() -> None
     assert "releaseTabScrollLock()" in NAV_BRIDGE_JS
     assert "section[data-testid=\"stMain\"]" not in NAV_BRIDGE_JS
     assert "document.querySelector('[data-testid=\"stMain\"], section.main')" in NAV_BRIDGE_JS
+    assert 'div[data-testid="stElementContainer"]:has(.bot-page-marker)' in _STATIC_CSS
+    assert ":first-child:has(style)" in _STATIC_CSS
+    assert ".bot-nav-shell-subtitle:empty" in _STATIC_CSS
+    assert "getComputedStyle(block)" in NAV_BRIDGE_JS
 
 
 def test_alerts_load_ui_snapshot_and_swr_cache(tmp_path: Path) -> None:
