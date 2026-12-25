@@ -101,13 +101,6 @@ def render_active_alerts_tab(
         rules = repository.list_rules()
         events = repository.list_events(limit=20)
         logs_map = repository.list_recent_check_logs_by_rule(per_rule_limit=8) if rules else {}
-    kpi_html = build_kpi_grid_html(
-        active_count=sum(1 for r in rules if r.status == RuleStatus.ACTIVE),
-        total_count=len(rules),
-        total_hits=sum(r.total_triggers for r in rules),
-        recent_events_count=len(events),
-    )
-    st.markdown(kpi_html, unsafe_allow_html=True)
     prefilter_enabled = (
         alert_settings.decision_prefilter_enabled
         if alert_settings is not None
@@ -125,16 +118,22 @@ def render_active_alerts_tab(
     )
     st.markdown(f"**Alert Rules ({len(rules)})**", help=prefilter_caption)
 
-    st.divider()
     if not rules:
         st.info(
             "No alerts configured yet. Switch to the **➕ New Alert** tab above "
             "to create a Weather, Price, Web Search, or Page Change alert."
         )
-        return
+    else:
+        for rule in rules:
+            _render_single_rule_card(rule, logs_map.get(rule.id, []), repository, dispatcher, role)
 
-    for rule in rules:
-        _render_single_rule_card(rule, logs_map.get(rule.id, []), repository, dispatcher, role)
+    kpi_html = build_kpi_grid_html(
+        active_count=sum(1 for r in rules if r.status == RuleStatus.ACTIVE),
+        total_count=len(rules),
+        total_hits=sum(r.total_triggers for r in rules),
+        recent_events_count=len(events),
+    )
+    st.markdown(kpi_html, unsafe_allow_html=True)
 
 
 def _build_expander_label(rule: AlertRule, *, triggered_last_check: bool = False) -> str:

@@ -68,10 +68,10 @@ _SKELETON_VARIANTS: dict[str, str] = {
         '<div class="bot-sk-tab-row">'
         '<div class="bot-sk-tab bot-sk-tab--active"></div>'
         '<div class="bot-sk-tab"></div><div class="bot-sk-tab"></div></div>'
+        '<div class="bot-sk-bar"></div><div class="bot-sk-bar"></div><div class="bot-sk-bar"></div>'
         '<div class="bot-sk-kpi-row">'
         '<div class="bot-sk-kpi"></div><div class="bot-sk-kpi"></div>'
         '<div class="bot-sk-kpi"></div><div class="bot-sk-kpi"></div></div>'
-        '<div class="bot-sk-bar"></div><div class="bot-sk-bar"></div><div class="bot-sk-bar"></div>'
     ),
     "research": (
         '<div class="bot-sk-tab-row">'
