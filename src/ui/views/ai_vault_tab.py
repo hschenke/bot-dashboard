@@ -68,9 +68,9 @@ def _render_secret_table_rows(
 
 
 def _render_ai_keys_section(ai_entries: list[SecretStatusEntry], *, is_admin: bool) -> None:
-    st.subheader("🧠 AI API-Keys")
-    st.caption(
-        "Free ($0) und Paid getrennt — aktive Paid-Keys werden automatisch in Fast, Standard & Deep eingemischt."
+    st.subheader(
+        "🧠 AI API-Keys",
+        help="Free ($0) und Paid getrennt — aktive Paid-Keys werden automatisch im Paid-Modus genutzt.",
     )
     has_vault_gemini = any(
         s.env_name in {"GEMINI_FREE_API_KEY", "GEMINI_PAID_API_KEY", "GEMINI_API_KEY"} and "Vault" in s.source

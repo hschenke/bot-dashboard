@@ -117,7 +117,7 @@ def _build_html_table(
         if job_id:
             qp["job_id"] = job_id
         th_elements.append(
-            f'<th><a href="?{urllib.parse.urlencode(qp)}" target="_self">'
+            f'<th><a href="?{urllib.parse.urlencode(qp)}" target="_self" title="Click to sort">'
             f'{html.escape(col)} <span class="surf-sort-arrow">{arrow}</span></a></th>'
         )
     tr_elements = [
@@ -175,6 +175,5 @@ def render_markdown_with_interactive_tables(
                 _build_html_table(df, url_columns, s_col, s_dir, job_id),
                 unsafe_allow_html=True,
             )
-            st.caption("Click a column header to sort.")
             with st.expander("Raw Markdown Table", expanded=False):
                 st.markdown("\n".join(content))

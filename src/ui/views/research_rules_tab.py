@@ -59,24 +59,26 @@ def render_research_rules_tab(
         if snapshot is not None
         else repository.has_custom_domain_config()
     )
-    col_info, col_reset = st.columns([3.5, 1.3], vertical_alignment="center")
-    with col_info:
-        st.caption("Custom DB override active" if has_custom else "Using default `config/research_settings.yaml`")
-    with col_reset:
-        if is_admin and has_custom and st.button("Reset to Defaults", key="res_cfg_reset", width="stretch"):
-            reset_cfg = repository.reset_domain_config()
-            invalidate_research_ui_cache()
-            st.session_state[_CACHE_KEY] = reset_cfg
-            st.session_state["_research_rules_flash"] = "Reset to defaults."
-            st.session_state["_research_force_tab"] = "rules"
-            st.session_state["_research_tab_nonce"] = int(st.session_state.get("_research_tab_nonce", 0)) + 1
-            st.rerun()
+    if is_admin and has_custom and st.button(
+        "Reset to Defaults",
+        key="res_cfg_reset",
+        help="Custom DB override active. Reset to config/research_settings.yaml.",
+    ):
+        reset_cfg = repository.reset_domain_config()
+        invalidate_research_ui_cache()
+        st.session_state[_CACHE_KEY] = reset_cfg
+        st.session_state["_research_rules_flash"] = "Reset to defaults."
+        st.session_state["_research_force_tab"] = "rules"
+        st.session_state["_research_tab_nonce"] = int(st.session_state.get("_research_tab_nonce", 0)) + 1
+        st.rerun()
 
     t_orch, t_style, t_prompts, t_yaml = st.tabs(
         ["🤖 Models & Limits", "✂️ Style & Formats", "✍️ Prompts", "📄 Raw YAML"]
     )
     with t_orch:
-        _render_orchestrator_tab(cfg, settings, repository, is_admin, snapshot=snapshot)
+        _render_orchestrator_tab(
+            cfg, settings, repository, is_admin, snapshot=snapshot, has_custom=has_custom
+        )
     with t_style:
         _render_style_tab(cfg, repository, is_admin)
     with t_prompts:
@@ -92,6 +94,7 @@ def _render_orchestrator_tab(
     is_admin: bool,
     *,
     snapshot: ResearchUiSnapshot | None = None,
+    has_custom: bool = False,
 ) -> None:
     _, _, available_models = get_cached_orchestrator_preview(
         cfg.default_depth,
@@ -105,6 +108,12 @@ def _render_orchestrator_tab(
         if existing_pin and existing_pin not in pin_options:
             pin_options.append(existing_pin)
 
+    cfg_source_help = (
+        "Custom DB override active."
+        if has_custom
+        else "Using default config/research_settings.yaml."
+    )
+    st.markdown("**Orchestrator & Limits**", help=cfg_source_help)
     with st.form("res_orch_form", clear_on_submit=False):
         c1, c2 = st.columns(2)
         with c1:
@@ -130,7 +139,10 @@ def _render_orchestrator_tab(
             value=cfg.orchestrator.enable_native_grounding_bonus, disabled=not is_admin,
         )
 
-        st.markdown("**Optional Model Pin Overrides** (leave on Auto for diverse top picks)")
+        st.markdown(
+            "**Optional Model Pin Overrides**",
+            help="Leave on Auto for diverse top picks across providers.",
+        )
         pinned_curr = list(cfg.orchestrator.pinned_model_ids) + ["", "", ""]
         p_cols = st.columns(3)
         chosen_pins: list[str] = []

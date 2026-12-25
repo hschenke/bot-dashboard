@@ -94,8 +94,10 @@ def _render_fallback_tier_card(
     s1_top = s1_ids[0] if s1_ids else "Heuristik"
     scrape_pages = seq.max_pages_to_scrape if seq.enable_page_scraping else 0
 
-    st.markdown(f"**{title}**")
-    st.caption(subtitle)
+    tier_help_parts = [subtitle]
+    if seq.optimization_rationale:
+        tier_help_parts.append(seq.optimization_rationale)
+    st.markdown(f"**{title}**", help="\n\n".join(tier_help_parts))
     s1_label, s2_label = _SLOT_TITLES[seq.tier]
     s1_hint = _thinking_hint(s1_top, models_map, seq.tier, allow_paid=False)
 
@@ -146,9 +148,6 @@ def _render_fallback_tier_card(
         )
         st.markdown(merge_bar, unsafe_allow_html=True)
 
-    if seq.optimization_rationale:
-        st.caption(seq.optimization_rationale)
-
 
 def render_sequences_tab(
     brain: AIWebsearchBrain,
@@ -175,10 +174,6 @@ def render_sequences_tab(
     valid_m_ids = set(models_map)
     valid_t_ids = {t.id for t in resolved_tools}
 
-    st.caption(
-        f"🤖 Automatisch optimiert via **Sync & Optimize** · AI-Brain `v{latest_brain_version or BRAIN_VERSION}` · "
-        "**+N ▾** zeigt weitere Fallbacks."
-    )
     if resolved_profiles:
         for profile in resolved_profiles:
             render_app_profile_expander(
@@ -197,7 +192,10 @@ def render_sequences_tab(
         )
 
     with st.expander("⚙️ Default Fallback", expanded=not bool(resolved_profiles)):
-        st.caption("Used automatically for calls without a registered app task profile.")
+        st.markdown(
+            "**Fallback Tiers**",
+            help="Used automatically for calls without a registered app task profile.",
+        )
         for tier in (BrainTier.FREE, BrainTier.PAID):
             _render_fallback_tier_card(
                 seqs[tier],

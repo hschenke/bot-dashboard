@@ -91,7 +91,11 @@ def test_research_view_apptest_renders_all_four_tabs_and_drafts() -> None:
 
     assert not at.exception
     assert len(at.tabs) >= 4
-    assert any("Model Drafts & Merge Details (3/3)" in exp.label for exp in at.expander)
+    assert any("Model Drafts (3/3 · Merge: gemini-4-hydrogen)" in exp.label for exp in at.expander)
+    assert not any(c.value.startswith("Orchestrator (") for c in at.caption)
+    mode_sel = next(s for s in at.selectbox if s.label == "Mode")
+    assert "Orchestrator (3 models):" in mode_sel.help
+    assert "gemini-4-hydrogen" in mode_sel.help
 
 
 def test_research_bot_profile_is_builtin_with_fanout_and_master_merge() -> None:

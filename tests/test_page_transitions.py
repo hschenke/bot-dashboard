@@ -77,6 +77,18 @@ def test_nav_transition_shell_metadata_skeleton_and_modern_css() -> None:
 def test_tab_url_sync_bridge_clears_research_view_tabs() -> None:
     src = Path("src/ui/task_overlay.py").read_text(encoding="utf-8")
     assert 'u.searchParams.delete("research_view_tabs")' in src
+    assert "tabsRoot.parentElement.closest('div[data-testid=\"stTabs\"]')" in src
+
+
+def test_ui_polish_placeholders_input_instructions_and_tab_scroll_lock() -> None:
+    assert "input::placeholder" in _STATIC_CSS
+    assert "rgba(148, 163, 184, 0.40)" in _STATIC_CSS
+    assert 'div[data-testid="InputInstructions"]' in _STATIC_CSS
+    assert "padding-bottom: 3.5rem !important;" in _STATIC_CSS
+    assert "tabLock" in NAV_BRIDGE_JS
+    assert "minHeight" in NAV_BRIDGE_JS
+    assert "requestAnimationFrame" in NAV_BRIDGE_JS
+    assert "releaseTabScrollLock()" in NAV_BRIDGE_JS
 
 
 def test_alerts_load_ui_snapshot_and_swr_cache(tmp_path: Path) -> None:

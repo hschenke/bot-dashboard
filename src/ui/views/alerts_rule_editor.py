@@ -117,7 +117,10 @@ def render_rule_editor_panel(
         )
 
         st.divider()
-        st.caption("🔧 **Rectify Saved Value / State** (fix bogus readings or reset trigger flags)")
+        st.markdown(
+            "**🔧 Rectify Saved Value / State**",
+            help="Fix bogus readings or reset trigger flags.",
+        )
         r1, r2 = st.columns([2, 2])
         with r1:
             last_value_text = st.text_input(

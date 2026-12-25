@@ -129,10 +129,12 @@ def render_logs_tab(
 ) -> None:
     """Rendert das Live-Zugriffsprotokoll inkl. Paid-Verbrauch (auto-Bereinigung nach 90 Tagen)."""
     _ = is_admin
-    st.subheader("📜 AI-Brain Zugriffs-Logs")
-    st.caption(
-        f"Protokolliert automatisch jeden Zugriff über `ai_brain` inkl. Herkunft, Free/Paid-Verbrauch & Latenz "
-        f"(Einträge älter als {ACCESS_LOG_RETENTION_DAYS} Tage werden automatisch gelöscht)."
+    st.subheader(
+        "📜 AI-Brain Zugriffs-Logs",
+        help=(
+            f"Protokolliert automatisch jeden Zugriff über ai_brain inkl. Herkunft, Free/Paid-Verbrauch & Latenz "
+            f"(Einträge älter als {ACCESS_LOG_RETENTION_DAYS} Tage werden automatisch gelöscht)."
+        ),
     )
 
     logs = access_logs if access_logs is not None else brain.list_access_logs(limit=500)

@@ -343,52 +343,54 @@ def run_streamlit_app() -> None:
                     st.rerun()
 
         render_nav_transition_bridge(selected_page)
-        render_page_marker(selected_page)
         trigger_background_page_warmup(settings)
 
-        if selected_page == "ai":
-            render_ai_view(settings, role=role)
-            return
+        page_slot = st.empty()
+        with page_slot.container(key=f"bot_page_root_{selected_page}"):
+            render_page_marker(selected_page)
 
-        if selected_page == "alerts":
-            render_alerts_view(settings, role=role)
-            return
+            if selected_page == "ai":
+                render_ai_view(settings, role=role)
+                return
 
-        if selected_page == "research":
-            render_research_view(settings, role=role)
-            return
+            if selected_page == "alerts":
+                render_alerts_view(settings, role=role)
+                return
 
-        if selected_page == "dashboard":
-            st.title(PAGE_SHELL_META["dashboard"].title)
-        else:
-            st.header(PAGE_SHELL_META["db"].title)
-            st.caption(PAGE_SHELL_META["db"].subtitle)
+            if selected_page == "research":
+                render_research_view(settings, role=role)
+                return
 
-        coordinator = FleetCheckCoordinator(settings)
-        is_cold_fleet = (
-            "fleet_snapshots" not in st.session_state
-            and get_cached_fleet_with_status(settings) is None
-        )
-        cold_slot = st.empty() if is_cold_fleet else None
-        if cold_slot is not None:
-            sk_variant = "cards" if selected_page == "dashboard" else "table"
-            cold_slot.markdown(render_page_skeleton_html(sk_variant), unsafe_allow_html=True)
-        try:
-            snapshots = _ensure_initial_snapshots(settings, coordinator, _get_repository)
-        finally:
-            if cold_slot is not None:
-                cold_slot.empty()
+            if selected_page == "dashboard":
+                st.title(PAGE_SHELL_META["dashboard"].title)
+            else:
+                st.header(PAGE_SHELL_META["db"].title, help=PAGE_SHELL_META["db"].subtitle)
 
-        if selected_page == "dashboard":
-            render_overview_view(snapshots, coordinator, lazy_repo, role, show_header=False)  # type: ignore[arg-type]
-        else:
-            render_db_view(
-                snapshots,
-                coordinator=coordinator,
-                repository=lazy_repo,  # type: ignore[arg-type]
-                role=role,
-                settings=settings,
-                show_header=False,
+            coordinator = FleetCheckCoordinator(settings)
+            is_cold_fleet = (
+                "fleet_snapshots" not in st.session_state
+                and get_cached_fleet_with_status(settings) is None
             )
+            cold_slot = st.empty() if is_cold_fleet else None
+            if cold_slot is not None:
+                sk_variant = "cards" if selected_page == "dashboard" else "table"
+                cold_slot.markdown(render_page_skeleton_html(sk_variant), unsafe_allow_html=True)
+            try:
+                snapshots = _ensure_initial_snapshots(settings, coordinator, _get_repository)
+            finally:
+                if cold_slot is not None:
+                    cold_slot.empty()
+
+            if selected_page == "dashboard":
+                render_overview_view(snapshots, coordinator, lazy_repo, role, show_header=False)  # type: ignore[arg-type]
+            else:
+                render_db_view(
+                    snapshots,
+                    coordinator=coordinator,
+                    repository=lazy_repo,  # type: ignore[arg-type]
+                    role=role,
+                    settings=settings,
+                    show_header=False,
+                )
     finally:
         lazy_repo.close()

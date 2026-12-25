@@ -194,7 +194,13 @@ def _run_pipeline_action(
 
 def render_ai_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> None:
     """Rendert das zentrale AI-Brain zur Modell-, Tool-, Vault-, Verbrauchs- & Log-Steuerung."""
-    st.header("🧠 AI-Brain")
+    st.header(
+        "🧠 AI-Brain",
+        help=(
+            f"AI-Brain v{__version__} — Automatisch optimiert via Sync & Optimize. "
+            "Klicke +N ▾ für weitere Fallbacks."
+        ),
+    )
     is_admin = role == AuthRole.ADMIN
     lazy_brain = _LazyDashboardBrain(settings)
     brain: Any = lazy_brain

@@ -125,8 +125,7 @@ def _cleanup_stuck_async(research_settings: ResearchSettings) -> None:
 
 def render_research_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> None:
     """Renders the integrated 3-model Research Orchestrator page."""
-    st.header(PAGE_SHELL_META["research"].title)
-    st.caption(PAGE_SHELL_META["research"].subtitle)
+    st.header(PAGE_SHELL_META["research"].title, help=PAGE_SHELL_META["research"].subtitle)
     research_settings = load_research_settings(dashboard_settings=settings)
     repository = _get_shared_research_repository(research_settings)
     is_remote = bool(getattr(repository, "is_remote", False))

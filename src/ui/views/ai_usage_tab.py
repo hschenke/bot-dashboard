@@ -105,9 +105,6 @@ def _render_status_and_kpis(summary: PaidUsageSummary) -> None:
         st.warning("⏸️ **Paused** — Paid-Modelle sind aktuell pausiert (alle Modi laufen kostenfrei auf Free).")
     elif not summary.is_paid_active:
         st.error(f"🔴 **Monthly Limit Reached** — {summary.paid_block_reason} (automatischer Free-Fallback aktiv).")
-    else:
-        keys_txt = ", ".join(summary.paid_keys_configured[:4])
-        st.caption(f"🟢 **Paid Active** · Aktive Keys: `{keys_txt}`")
 
     month_delta = None
     if pol.monthly_limit_usd > 0.0:
@@ -132,10 +129,6 @@ def _render_status_and_kpis(summary: PaidUsageSummary) -> None:
         f"(In {_format_tokens(summary.total_paid_input_tokens)} / "
         f"Out {_format_tokens(summary.total_paid_output_tokens)} / "
         f"Thought {_format_tokens(summary.total_paid_thought_tokens)})"
-    )
-    st.caption(
-        "Schätzung (USD netto) für abgeschlossene ai_brain Paid-Calls inkl. Timeout-Input-Fallback · "
-        "Abgebrochene In-Flight-Calls, externe/ältere Keys, EUR-Kurs & 19 % MwSt. siehe Google AI Studio / Cloud Billing."
     )
 
     if (
@@ -259,11 +252,20 @@ def render_usage_tab(
     secret_statuses: list[SecretStatusEntry] | None = None,
 ) -> None:
     """Rendert den Paid-Verbrauchs- & Budget-Tab im AI-Brain."""
-    st.subheader("💰 Paid-Verbrauch & Budget")
     if usage_daily is not None and budget_policy is not None and secret_statuses is not None:
         summary = build_paid_usage_summary_from_state(usage_daily, budget_policy, secret_statuses)
     else:
         summary = brain.get_paid_usage_summary()
+
+    usage_help_parts: list[str] = []
+    if summary.is_paid_active and summary.paid_keys_configured:
+        keys_txt = ", ".join(summary.paid_keys_configured[:4])
+        usage_help_parts.append(f"Paid Active · Aktive Keys: {keys_txt}")
+    usage_help_parts.append(
+        "Schätzung (USD netto) für abgeschlossene ai_brain Paid-Calls inkl. Timeout-Input-Fallback · "
+        "Abgebrochene In-Flight-Calls, externe/ältere Keys, EUR-Kurs & 19 % MwSt. siehe Google AI Studio / Cloud Billing."
+    )
+    st.subheader("💰 Paid-Verbrauch & Budget", help="\n\n".join(usage_help_parts))
 
     _render_status_and_kpis(summary)
     _render_budget_controls(brain, summary.budget_policy, is_admin=is_admin)

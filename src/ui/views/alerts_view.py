@@ -130,8 +130,7 @@ def _resolve_decision_api_available(settings: AppSettings, alert_settings: Alert
 
 def render_alerts_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> None:
     """Renders the integrated Alerts page with Active Alerts, New Alert, and Alert History tabs."""
-    st.header(PAGE_SHELL_META["alerts"].title)
-    st.caption(PAGE_SHELL_META["alerts"].subtitle)
+    st.header(PAGE_SHELL_META["alerts"].title, help=PAGE_SHELL_META["alerts"].subtitle)
     alert_settings = load_alert_settings(dashboard_settings=settings)
     repository = _get_shared_alert_repository(alert_settings)
     dispatcher = _get_shared_alert_dispatcher(alert_settings)

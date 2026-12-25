@@ -128,9 +128,9 @@ def render_db_view(
 ) -> None:
     """Rendert die Turso-Cloud-Datenbankansicht über alle angebundenen App-Datenbanken."""
     if show_header:
-        st.header("🗄️ Turso DB")
-        st.caption(
-            "Live-Status, Tabellenbestände, Speicherlimit-Überwachung und jüngste Einträge aller Turso-Cloud-DBs."
+        st.header(
+            "🗄️ Turso DB",
+            help="Live-Status, Tabellenbestände, Speicherlimit-Überwachung und jüngste Einträge aller Turso-Cloud-DBs.",
         )
 
     if coordinator is not None and st.button(
@@ -204,7 +204,10 @@ def render_db_view(
     render_markdown_table(overview_rows)
     if unconfigured:
         names = ", ".join(s.spec.title for s in unconfigured)
-        st.caption(f"Apps without Turso DB: {names} (`<APP_SLUG>_TURSO_URL` / `_KEY`).")
+        st.caption(
+            f"Apps without Turso DB: {names}",
+            help="Set `<APP_SLUG>_TURSO_URL` and `<APP_SLUG>_TURSO_KEY` in Secrets to connect an app database.",
+        )
 
     _, evaluation = render_storage_summary_and_controls(
         configured,

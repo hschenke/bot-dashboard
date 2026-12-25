@@ -80,17 +80,16 @@ def render_new_alert_tab(
         ):
             st.session_state.pop(state_key, None)
 
-    st.caption(
-        "Describe in plain language what should be monitored — the AI compiler selects "
-        "the right detector (Weather, Web Search, Price, or Page Change)."
-    )
-
     _render_template_buttons()
 
     prompt_val = st.text_area(
         "Prompt",
         key="draft_user_prompt",
         height=95,
+        help=(
+            "Describe in plain language what should be monitored — the AI compiler selects "
+            "the right detector (Weather, Web Search, Price, or Page Change)."
+        ),
         placeholder=(
             "e.g. »Beobachte die Temperatur in München und melde dich sobald sie unter 0 °C fällt« "
             "or »Ryanair Flug BER nach PMI am 15.05.2027 unter 50 €«"

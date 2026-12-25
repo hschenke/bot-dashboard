@@ -75,6 +75,12 @@ def render_tools_tab(
         }
         for t in resolved
     ]
+    tools_help_parts = [
+        "Kontingent-Tools werden bei Sync & Optimize standardmäßig mitgetestet und im Echtbetrieb passiv mitgezählt."
+    ]
+    if any(t.last_status == ProbeStatus.AUTH_MISSING for t in resolved):
+        tools_help_parts.append("Fehlende Tool API-Keys werden im Tab Vault verwaltet.")
+    st.markdown("**Tools & Quotas**", help="\n\n".join(tools_help_parts))
     st.dataframe(
         rows,
         width="stretch",
@@ -88,10 +94,6 @@ def render_tools_tab(
             ),
         },
     )
-    st.caption("ℹ️ Kontingent-Tools werden bei Sync & Optimize standardmäßig mitgetestet und im Echtbetrieb passiv mitgezählt.")
-
-    if any(t.last_status == ProbeStatus.AUTH_MISSING for t in resolved):
-        st.caption("ℹ️ Fehlende Tool API-Keys werden im Tab **🔐 Vault** verwaltet.")
 
     if is_admin:
         if st.button(

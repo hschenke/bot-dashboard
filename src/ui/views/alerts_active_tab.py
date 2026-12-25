@@ -118,13 +118,12 @@ def render_active_alerts_tab(
         prefilter_available = is_decision_api_available(api_key=api_key_hint, allow_paid=True)
     else:
         prefilter_available = decision_api_available
-    st.caption(
-        format_decision_prefilter_caption(
-            enabled=prefilter_enabled,
-            available=prefilter_available,
-            saved_calls=count_decision_prefilter_saves(logs_map),
-        )
+    prefilter_caption = format_decision_prefilter_caption(
+        enabled=prefilter_enabled,
+        available=prefilter_available,
+        saved_calls=count_decision_prefilter_saves(logs_map),
     )
+    st.markdown(f"**Alert Rules ({len(rules)})**", help=prefilter_caption)
 
     st.divider()
     if not rules:

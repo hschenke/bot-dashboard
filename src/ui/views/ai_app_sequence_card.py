@@ -290,22 +290,24 @@ def _render_task_config_popover(
     supports_mode_toggle = base_task.paid_execution_mode in {ExecutionMode.SINGLE, ExecutionMode.DUAL_MERGE}
     with st.popover("⚙️ Configure task", width="stretch"):
         mode_val: str | None = None
+        think_help: str | None = None
         if supports_mode_toggle:
+            s_cost = paid_plan.estimated_cost_usd if paid_plan.execution_mode == ExecutionMode.SINGLE else paid_plan.estimated_alt_mode_cost_usd
+            d_cost = paid_plan.estimated_cost_usd if paid_plan.execution_mode == ExecutionMode.DUAL_MERGE else paid_plan.estimated_alt_mode_cost_usd
+            same_note = " (Free Slot 1 + Merger)" if abs(d_cost - s_cost) < 1e-6 else " (3 calls: Free+Paid+Merge)"
             mode_val = st.selectbox(
                 "Paid execution mode",
                 options=[ExecutionMode.SINGLE.value, ExecutionMode.DUAL_MERGE.value],
                 index=0 if eff_task.paid_execution_mode == ExecutionMode.SINGLE else 1,
                 format_func=lambda v: "Single (Best → Fallback)" if v == "single" else "Dual-Merge (2 Slots + Merge)",
+                help=(
+                    f"Single: ~${s_cost:.4f} vs. Dual-Merge: ~${d_cost:.4f}{same_note} · "
+                    f"Default: {base_task.paid_execution_mode.value}"
+                ),
                 key=f"{kp}_mode",
             )
-            s_cost = paid_plan.estimated_cost_usd if paid_plan.execution_mode == ExecutionMode.SINGLE else paid_plan.estimated_alt_mode_cost_usd
-            d_cost = paid_plan.estimated_cost_usd if paid_plan.execution_mode == ExecutionMode.DUAL_MERGE else paid_plan.estimated_alt_mode_cost_usd
-            same_note = " (Free Slot 1 + Merger)" if abs(d_cost - s_cost) < 1e-6 else " (3 calls: Free+Paid+Merge)"
-            st.caption(
-                f"Single: ~${s_cost:.4f} vs. Dual-Merge: ~${d_cost:.4f}{same_note} · Default: {base_task.paid_execution_mode.value}"
-            )
         else:
-            st.caption("Mode managed by Research Orchestrator · Pin overrides in 🔬 Research → Rules.")
+            think_help = "Mode managed by Research Orchestrator · Pin overrides in 🔬 Research → Rules."
         t_opts = ["", "minimal", "low", "medium", "high"]
         cur_t = eff_task.paid_thinking_level or eff_task.thinking_level
         think_val = st.selectbox(
@@ -313,6 +315,7 @@ def _render_task_config_popover(
             options=t_opts,
             index=t_opts.index(cur_t) if cur_t in t_opts else 0,
             format_func=lambda v: v if v else "App default",
+            help=think_help,
             key=f"{kp}_think",
         )
         max_tools_val: int | None = None

@@ -652,7 +652,7 @@ def test_ai_logs_tab_renders_paid_usage_90d_retention_and_no_clear_button(
 
     logs_tab = at.tabs[5]
     assert any("AI-Brain Zugriffs-Logs" in s.value for s in logs_tab.subheader)
-    assert any("90 Tage" in c.value for c in logs_tab.caption)
+    assert any("90 Tage" in s.proto.help for s in logs_tab.subheader)
     log_metrics = {m.label: m.value for m in logs_tab.metric}
     assert log_metrics["Zugriffe"] == "2"
     assert log_metrics["Success-Rate"] == "100%"

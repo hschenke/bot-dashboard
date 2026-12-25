@@ -186,7 +186,14 @@ def render_models_tab(
         }
         for m in visible
     ]
-    st.caption(format_decision_status_caption(latest_basic_check, secret_statuses=secret_statuses))
+    models_help_parts = [
+        format_decision_status_caption(latest_basic_check, secret_statuses=secret_statuses)
+    ]
+    if any(m.last_status == ProbeStatus.AUTH_MISSING for m in resolved):
+        models_help_parts.append(
+            "Fehlende API-Keys (Free- & Paid-Tier) werden im Tab Vault verwaltet."
+        )
+    st.markdown("**AI Models**", help="\n\n".join(models_help_parts))
     st.dataframe(
         rows,
         width="stretch",
@@ -216,9 +223,6 @@ def render_models_tab(
             "Budget": st.column_config.TextColumn("Budget", width="small"),
         },
     )
-
-    if any(m.last_status == ProbeStatus.AUTH_MISSING for m in resolved):
-        st.caption("ℹ️ Fehlende API-Keys (Free- & Paid-Tier) werden im Tab **🔐 Vault** verwaltet.")
 
     if not is_admin:
         return

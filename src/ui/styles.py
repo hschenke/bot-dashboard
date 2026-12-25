@@ -9,8 +9,47 @@ _STATIC_CSS = """
 .block-container,
 [data-testid="stMainBlockContainer"] {
     padding-top: calc(3.75rem + 0.9rem) !important;
-    padding-bottom: 2rem !important;
+    padding-bottom: 3.5rem !important;
     max-width: 980px;
+}
+
+/* Muted input placeholders so empty examples never look like entered values */
+[data-testid="stTextInput"] input::placeholder,
+[data-testid="stTextArea"] textarea::placeholder,
+[data-testid="stNumberInput"] input::placeholder,
+[data-baseweb="input"] input::placeholder,
+[data-baseweb="textarea"] textarea::placeholder,
+[data-baseweb="select"] input::placeholder,
+input::placeholder,
+textarea::placeholder,
+[data-testid="stTextInput"] input::-webkit-input-placeholder,
+[data-testid="stTextArea"] textarea::-webkit-input-placeholder,
+[data-testid="stNumberInput"] input::-webkit-input-placeholder,
+[data-baseweb="input"] input::-webkit-input-placeholder,
+[data-baseweb="textarea"] textarea::-webkit-input-placeholder,
+[data-baseweb="select"] input::-webkit-input-placeholder,
+input::-webkit-input-placeholder,
+textarea::-webkit-input-placeholder,
+[data-baseweb="select"] [class*="placeholder"] {
+    color: rgba(148, 163, 184, 0.40) !important;
+    opacity: 1 !important;
+    font-weight: 400 !important;
+}
+
+/* Keep focus InputInstructions ("Press Enter to submit • 0/300") clear of placeholder text */
+div[data-testid="stTextInput"] div[data-testid="InputInstructions"],
+div[data-testid="stTextArea"] div[data-testid="InputInstructions"],
+div[data-testid="stNumberInput"] div[data-testid="InputInstructions"] {
+    position: absolute !important;
+    top: 2px !important;
+    bottom: auto !important;
+    right: 2px !important;
+    font-size: 0.70rem !important;
+    line-height: 1.15 !important;
+    color: rgba(148, 163, 184, 0.56) !important;
+    background: transparent !important;
+    pointer-events: none !important;
+    z-index: 2 !important;
 }
 .block-container h1,
 [data-testid="stMainBlockContainer"] h1 {
@@ -556,8 +595,8 @@ section[data-testid="stSidebar"] [class*="st-key-nav_page_"] div[data-testid="st
     div[data-testid="stTabs"] [role="tab"] {
         flex: 0 0 auto !important;
         white-space: nowrap !important;
-        padding: 0.42rem 0.68rem !important;
-        font-size: 0.84rem !important;
+        padding: 0.38rem 0.56rem !important;
+        font-size: 0.80rem !important;
     }
     /* AI-Brain Mobile 2x2 Grid für Ablauf-Schritte, Log- & Usage-KPIs */
     .st-key-ai_opt_steps_row div[data-testid="stHorizontalBlock"],

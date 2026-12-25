@@ -400,11 +400,14 @@ def test_streamlit_apptest_decision_status_captions() -> None:
 
     at_models = AppTest.from_function(_app_models).run()
     assert not at_models.exception
-    assert any("gemini-decision-2" in c.value and "Online · 42 ms" in c.value for c in at_models.caption)
+    assert any(
+        "gemini-decision-2" in m.proto.help and "Online · 42 ms" in m.proto.help
+        for m in at_models.markdown
+    )
 
     at_alerts = AppTest.from_function(_app_alerts).run()
     assert not at_alerts.exception
-    assert any("Decision Pre-Filter" in c.value for c in at_alerts.caption)
+    assert any("Decision Pre-Filter" in m.proto.help for m in at_alerts.markdown)
 
 
 def test_vault_aware_decision_status_and_alerts_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -453,8 +456,12 @@ def test_vault_aware_decision_status_and_alerts_override(monkeypatch: pytest.Mon
 
     at_cfg = AppTest.from_function(_app_alerts_configured).run()
     assert not at_cfg.exception
-    assert any("Online" in c.value and "gemini-decision-2" in c.value for c in at_cfg.caption)
+    assert any(
+        "Online" in m.proto.help and "gemini-decision-2" in m.proto.help for m in at_cfg.markdown
+    )
 
     at_ovr = AppTest.from_function(_app_alerts_override).run()
     assert not at_ovr.exception
-    assert any("Online" in c.value and "gemini-decision-2" in c.value for c in at_ovr.caption)
+    assert any(
+        "Online" in m.proto.help and "gemini-decision-2" in m.proto.help for m in at_ovr.markdown
+    )

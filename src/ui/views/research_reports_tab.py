@@ -90,6 +90,7 @@ def render_research_reports_tab(
             f"Reports ({len(reports)})",
             options=report_ids,
             key=_REPORTS_SELECT_KEY,
+            help="Select a report. Click any table column header to sort.",
             format_func=lambda jid: (
                 f"{report_by_id[jid].title} · {format_iso_timestamp(report_by_id[jid].created_at)} · "
                 f"{cfg.get_depth_profile(report_by_id[jid].depth).label}"
@@ -193,10 +194,9 @@ def _render_single_draft_tab(draft: ModelDraft) -> None:
 
 
 def _render_model_drafts_expander(report: ResearchReport) -> None:
-    label = f"🤖 Model Drafts & Merge Details ({report.models_succeeded}/{report.models_attempted})"
+    merge_suffix = f" · Merge: {report.merger_model_id}" if report.merger_model_id else ""
+    label = f"🤖 Model Drafts ({report.models_succeeded}/{report.models_attempted}{merge_suffix})"
     with st.expander(label, expanded=False):
-        if report.merger_model_id:
-            st.caption(f"Chief-Editor Merge model: `{report.merger_model_id}`")
         tab_titles = [
             f"{'✅' if d.status == 'ok' else '❌'} {d.model_id}" for d in report.model_drafts
         ]

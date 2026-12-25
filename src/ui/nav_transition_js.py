@@ -52,6 +52,54 @@ export default function(component) {
   window.__botNavBridgeBound = true;
 
   const state = { target: null, startedAt: 0, timer: null, observer: null, lastStatus: "" };
+  const tabLock = { top: 0, active: false, lockedAt: 0, main: null, block: null };
+
+  function releaseTabScrollLock() {
+    if (tabLock.block) {
+      try { tabLock.block.style.minHeight = ""; } catch (_) {}
+    }
+    tabLock.top = 0;
+    tabLock.active = false;
+    tabLock.lockedAt = 0;
+    tabLock.main = null;
+    tabLock.block = null;
+  }
+
+  function bindTabScrollListener(main) {
+    if (!main || main.__botTabScrollBound) return;
+    main.__botTabScrollBound = true;
+    main.addEventListener("scroll", () => {
+      if (!tabLock.active || !tabLock.main || tabLock.main !== main) return;
+      if ((Date.now() - tabLock.lockedAt) < 180) return;
+      const cur = Math.max(0, Math.round(main.scrollTop));
+      if (cur <= 2) {
+        releaseTabScrollLock();
+      } else if (cur < tabLock.top) {
+        tabLock.top = cur;
+        if (tabLock.block) {
+          tabLock.block.style.minHeight = `${Math.ceil(cur + main.clientHeight)}px`;
+        }
+      }
+    }, { passive: true });
+  }
+
+  function captureTabScroll() {
+    const main = document.querySelector('section[data-testid="stMain"], section.main');
+    const block = document.querySelector('[data-testid="stMainBlockContainer"], .block-container');
+    if (!main || !block) return;
+    bindTabScrollListener(main);
+    const s = Math.max(0, Math.round(main.scrollTop));
+    if (s <= 0) {
+      releaseTabScrollLock();
+      return;
+    }
+    block.style.minHeight = `${Math.ceil(s + main.clientHeight)}px`;
+    tabLock.top = s;
+    tabLock.active = true;
+    tabLock.lockedAt = Date.now();
+    tabLock.main = main;
+    tabLock.block = block;
+  }
 
   function positionShell(el) {
     const main = document.querySelector('[data-testid="stMain"], section.main');
@@ -152,8 +200,42 @@ export default function(component) {
     return m ? m[1] : null;
   }
 
+  document.addEventListener("pointerdown", (ev) => {
+    const target = ev.target;
+    const tab = target && target.closest
+      ? target.closest('div[data-testid="stTabs"] [role="tab"]')
+      : null;
+    if (tab) captureTabScroll();
+  }, true);
+
   document.addEventListener("click", (ev) => {
     const target = ev.target;
+    const tab = target && target.closest
+      ? target.closest('div[data-testid="stTabs"] [role="tab"]')
+      : null;
+    if (tab) {
+      if (!tabLock.active) {
+        captureTabScroll();
+      } else {
+        tabLock.lockedAt = Date.now();
+      }
+      if (tabLock.active && tabLock.main) {
+        const targetTop = tabLock.top;
+        const targetMain = tabLock.main;
+        requestAnimationFrame(() => {
+          if (tabLock.active && tabLock.main === targetMain) {
+            targetMain.scrollTop = targetTop;
+            requestAnimationFrame(() => {
+              if (tabLock.active && tabLock.main === targetMain) {
+                targetMain.scrollTop = targetTop;
+              }
+            });
+          }
+        });
+      }
+      return;
+    }
+
     const btn = target && target.closest
       ? target.closest('section[data-testid="stSidebar"] [class*="st-key-nav_page_"] button')
       : null;
@@ -164,6 +246,7 @@ export default function(component) {
     if (!key || !cfg || !cfg.meta || !cfg.meta[key]) return;
     if (btn.getAttribute("kind") === "primary" && window.__botNavActivePage === key) return;
 
+    releaseTabScrollLock();
     clearPendingButtons();
     const prevActive = document.querySelector(
       'section[data-testid="stSidebar"] [class*="st-key-nav_page_"] button[kind="primary"]'
@@ -183,7 +266,10 @@ export default function(component) {
         ? "bot-nav-shell-heading bot-nav-shell-heading--h1"
         : "bot-nav-shell-heading";
     }
-    if (subEl) subEl.textContent = meta.subtitle || "";
+    if (subEl) {
+      const noSubPages = { alerts: true, research: true, db: true };
+      subEl.textContent = noSubPages[key] ? "" : (meta.subtitle || "");
+    }
     if (skEl) skEl.innerHTML = (cfg.skeletons && cfg.skeletons[meta.variant]) || "";
 
     state.target = key;
@@ -211,6 +297,9 @@ export default function(component) {
 
   window.addEventListener("resize", () => {
     if (state.target) positionShell(getShell());
+    if (tabLock.active && tabLock.main && tabLock.main.scrollTop <= 2) {
+      releaseTabScrollLock();
+    }
   });
 }
 """

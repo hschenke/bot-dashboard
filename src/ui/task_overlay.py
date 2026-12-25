@@ -154,6 +154,8 @@ def render_tab_url_sync_bridge(param_name: str, values: list[str]) -> None:
     if (!tab) return;
     var list = tab.closest('[role="tablist"]');
     if (!list) return;
+    var tabsRoot = list.closest('div[data-testid="stTabs"]');
+    if (!tabsRoot || (tabsRoot.parentElement && tabsRoot.parentElement.closest('div[data-testid="stTabs"]'))) return;
     var tabs = Array.prototype.slice.call(list.querySelectorAll('[role="tab"]'));
     var idx = tabs.indexOf(tab);
     if (idx < 0 || idx >= cfg.values.length) return;

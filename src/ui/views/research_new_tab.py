@@ -41,9 +41,8 @@ def render_research_new_tab(
     brain_ready = is_research_brain_available()
     if not brain_ready:
         st.warning("AI-Brain is not configured yet. Configure keys in the AI-Brain Vault or secrets.")
-    if not settings.has_turso_configured:
-        st.caption("Storage: Local SQLite (set `RESEARCH_BOT_TURSO_URL` / `RESEARCH_BOT_TURSO_KEY` for cloud DB).")
 
+    mode_help = _build_mode_help(settings, cfg, brain_ready=brain_ready)
     depth_options = list(ResearchDepth)
     default_depth_idx = depth_options.index(cfg.default_depth) if cfg.default_depth in depth_options else 0
     format_keys = list(cfg.report_formats.keys())
@@ -77,7 +76,7 @@ def render_research_new_tab(
                 options=depth_options,
                 index=default_depth_idx,
                 format_func=lambda d: cfg.get_depth_profile(d).label,
-                help="Maps 1:1 to AI-Brain Free or Paid tier.",
+                help=mode_help,
             )
         with col_lang:
             selected_lang = st.selectbox(
@@ -92,10 +91,8 @@ def render_research_new_tab(
             type="primary",
             width="stretch",
             disabled=not brain_ready,
+            help=mode_help,
         )
-
-    if brain_ready:
-        _render_model_preview_caption(cfg)
 
     if not submitted:
         return
@@ -111,18 +108,30 @@ def render_research_new_tab(
     )
 
 
-def _render_model_preview_caption(cfg: DomainConfig) -> None:
-    sel_ids, merger_id, _ = get_cached_orchestrator_preview(
-        cfg.default_depth,
-        count=cfg.orchestrator.fanout_model_count,
-        pinned_model_ids=cfg.orchestrator.pinned_model_ids,
-        pinned_merger_id=cfg.orchestrator.pinned_merger_model_id,
-        preview_fn=preview_orchestrator_models,
-    )
-    if sel_ids:
-        models_str = " + ".join(f"`{mid}`" for mid in sel_ids)
-        merge_str = f" → Merge: `{merger_id}`" if merger_id else ""
-        st.caption(f"Orchestrator ({len(sel_ids)} models): {models_str}{merge_str}")
+def _build_mode_help(
+    settings: ResearchSettings,
+    cfg: DomainConfig,
+    *,
+    brain_ready: bool,
+) -> str:
+    parts = ["Maps 1:1 to AI-Brain Free or Paid tier."]
+    if brain_ready:
+        sel_ids, merger_id, _ = get_cached_orchestrator_preview(
+            cfg.default_depth,
+            count=cfg.orchestrator.fanout_model_count,
+            pinned_model_ids=cfg.orchestrator.pinned_model_ids,
+            pinned_merger_id=cfg.orchestrator.pinned_merger_model_id,
+            preview_fn=preview_orchestrator_models,
+        )
+        if sel_ids:
+            models_str = " + ".join(sel_ids)
+            merge_str = f" → Merge: {merger_id}" if merger_id else ""
+            parts.append(f"Orchestrator ({len(sel_ids)} models): {models_str}{merge_str}")
+    if not settings.has_turso_configured:
+        parts.append(
+            "Storage: Local SQLite (set RESEARCH_BOT_TURSO_URL / RESEARCH_BOT_TURSO_KEY for cloud DB)."
+        )
+    return "\n\n".join(parts)
 
 
 def _handle_submission(
