@@ -148,7 +148,7 @@ def _render_active_header_with_admin(
     prefilter_caption: str,
 ) -> None:
     try:
-        with st.container(horizontal=True, vertical_alignment="center"):
+        with st.container(horizontal=True, vertical_alignment="center", key="alerts_top_toolbar"):
             st.markdown(active_kpi_html, unsafe_allow_html=True, width="content")
             render_runtime_settings_popover(repository, effective_settings, prefilter_caption)
     except TypeError:

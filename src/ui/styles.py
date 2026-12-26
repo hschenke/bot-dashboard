@@ -967,10 +967,75 @@ body:has(.st-key-ai_task_overlay) #ai-brain-global-backdrop .ai-instant-card { d
     display: inline-flex;
     align-items: center;
     margin: 0;
+    line-height: 1;
 }
 .ab-kpi-single .ab-kpi-card {
-    min-width: 78px;
-    padding: 4px 14px;
+    height: 40px;
+    min-height: 40px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 14px;
+    border-radius: 8px;
+    background: rgba(30, 41, 59, 0.55);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    white-space: nowrap;
+}
+.ab-kpi-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex-shrink: 0;
+}
+.ab-kpi-dot-on {
+    background: #22c55e;
+    box-shadow: 0 0 8px rgba(34, 197, 94, 0.55);
+}
+.ab-kpi-dot-off {
+    background: #64748b;
+}
+.ab-kpi-single .ab-kpi-label {
+    font-size: 0.86rem;
+    font-weight: 500;
+    color: #cbd5e1;
+    text-transform: none;
+    letter-spacing: 0;
+    line-height: 1;
+}
+.ab-kpi-pill {
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: #f8fafc;
+    background: rgba(34, 197, 94, 0.16);
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    border-radius: 999px;
+    padding: 2px 8px;
+    line-height: 1.15;
+}
+[class*="st-key-alerts_top_toolbar"] {
+    margin: 0.15rem 0 0.55rem 0 !important;
+    gap: 0.6rem !important;
+    align-items: center !important;
+}
+[class*="st-key-alerts_top_toolbar"] div[data-testid="stMarkdownContainer"] p {
+    margin: 0 !important;
+    line-height: 1 !important;
+}
+[class*="st-key-alerts_top_toolbar"] button[data-testid="stPopoverButton"] {
+    height: 40px !important;
+    min-height: 40px !important;
+    border-radius: 8px !important;
+    border: 1px solid rgba(148, 163, 184, 0.22) !important;
+    background: rgba(30, 41, 59, 0.55) !important;
+    padding: 0 14px !important;
+    margin: 0 !important;
+    box-sizing: border-box !important;
+    transition: border-color 0.15s ease, background 0.15s ease !important;
+}
+[class*="st-key-alerts_top_toolbar"] button[data-testid="stPopoverButton"]:hover {
+    border-color: rgba(148, 163, 184, 0.45) !important;
+    background: rgba(51, 65, 85, 0.65) !important;
 }
 .ab-kpi-card {
     background: rgba(30, 41, 59, 0.55);

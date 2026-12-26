@@ -136,11 +136,13 @@ def format_interval_label(minutes: int) -> str:
 
 def build_active_kpi_html(active_count: int) -> str:
     """Builds compact, XSS-safe HTML for the single Active alerts KPI box."""
+    dot_cls = "ab-kpi-dot-on" if int(active_count) > 0 else "ab-kpi-dot-off"
     return (
         "<div class='ab-kpi-single'>"
         "<div class='ab-kpi-card' title='Currently active alerts'>"
-        "<div class='ab-kpi-label'>Active</div>"
-        f"<div class='ab-kpi-value'>{int(active_count)}</div>"
+        f"<span class='ab-kpi-dot {dot_cls}'></span>"
+        "<span class='ab-kpi-label'>Active</span>"
+        f"<span class='ab-kpi-pill'>{int(active_count)}</span>"
         "</div>"
         "</div>"
     )
