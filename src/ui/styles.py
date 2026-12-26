@@ -1044,6 +1044,33 @@ body:has(.st-key-ai_task_overlay) #ai-brain-global-backdrop .ai-instant-card { d
     border-color: rgba(148, 163, 184, 0.45) !important;
     background: rgba(51, 65, 85, 0.65) !important;
 }
+div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stCheckbox"] {
+    width: 100% !important;
+    display: flex !important;
+    align-items: center !important;
+}
+div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stCheckbox"] > label {
+    width: 100% !important;
+    flex: 1 1 auto !important;
+    display: flex !important;
+    align-items: center !important;
+}
+div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stCheckbox"] > label > div:last-of-type {
+    flex: 1 1 auto !important;
+    min-width: 0 !important;
+}
+div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stCheckbox"] [data-testid="stWidgetLabel"] {
+    width: 100% !important;
+    flex: 1 1 auto !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+}
+div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stCheckbox"] [data-testid="stTooltipIcon"] {
+    margin-left: auto !important;
+    padding-left: 0.5rem !important;
+    flex-shrink: 0 !important;
+}
 .ab-kpi-card {
     background: rgba(30, 41, 59, 0.55);
     border: 1px solid rgba(148, 163, 184, 0.18);

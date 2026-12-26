@@ -133,7 +133,7 @@ def render_active_alerts_tab(
 
     if not rules:
         st.info(
-            "No alerts configured yet. Switch to the **➕ New Alert** tab above "
+            "No alerts configured yet. Switch to the **➕ New** tab above "
             "to create a Weather, Price, Web Search, or Page Change alert."
         )
     else:

@@ -252,11 +252,11 @@ def test_alerts_page_renders_three_tabs_and_deep_link_resolution(tmp_path) -> No
 
         st.query_params["event_id"] = "e1"
         assert _resolve_active_page(AuthRole.ADMIN) == "alerts"
-        assert _resolve_default_alert_tab().endswith("Alert History")
+        assert _resolve_default_alert_tab().endswith("History")
 
         del st.query_params["event_id"]
         st.query_params["alert_tab"] = "new"
-        assert _resolve_default_alert_tab().endswith("New Alert")
+        assert _resolve_default_alert_tab().endswith("New")
 
         st.query_params.clear()
         local_repo = SqlAlertRepository(SqliteExecutor(db_path))
@@ -273,9 +273,9 @@ def test_alerts_page_renders_three_tabs_and_deep_link_resolution(tmp_path) -> No
     assert not at.exception
     tab_labels = [t.label for t in at.tabs]
     assert len(tab_labels) == 3
-    assert "Active Alerts" in tab_labels[0]
-    assert "New Alert" in tab_labels[1]
-    assert "Alert History" in tab_labels[2]
+    assert "Alerts" in tab_labels[0]
+    assert "New" in tab_labels[1]
+    assert "History" in tab_labels[2]
 
 
 def test_was_triggered_on_last_check_and_expander_label() -> None:
@@ -389,8 +389,8 @@ def test_save_submission_redirects_to_active_alerts_and_renders_feedback(tmp_pat
 
             assert st.session_state.get("_alerts_tab_nonce") == 1
             assert "alert_tab" not in st.query_params
-            assert st.session_state.get("_alerts_force_tab", "").endswith("Active Alerts")
-            assert _resolve_default_alert_tab().endswith("Active Alerts")
+            assert st.session_state.get("_alerts_force_tab", "").endswith("Alerts")
+            assert _resolve_default_alert_tab().endswith("Alerts")
 
             with (
                 patch("src.ui.views.alerts_view._get_shared_alert_repository", return_value=local_repo),

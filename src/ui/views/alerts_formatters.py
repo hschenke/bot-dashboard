@@ -17,9 +17,9 @@ from src.alerts.enums import (
 from src.alerts.models import AlertRule, CheckLogEntry
 from src.alerts.sanitization import escape_html, sanitize_display_url
 
-ALERT_TAB_ACTIVE = "📡 Active Alerts"
-ALERT_TAB_NEW = "➕ New Alert"
-ALERT_TAB_HISTORY = ":material/notifications: Alert History"
+ALERT_TAB_ACTIVE = "📡 Alerts"
+ALERT_TAB_NEW = "➕ New"
+ALERT_TAB_HISTORY = ":material/notifications: History"
 ALERT_TAB_LABELS: tuple[str, ...] = (
     ALERT_TAB_ACTIVE,
     ALERT_TAB_NEW,
