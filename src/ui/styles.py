@@ -1044,6 +1044,11 @@ body:has(.st-key-ai_task_overlay) #ai-brain-global-backdrop .ai-instant-card { d
     border-color: rgba(148, 163, 184, 0.45) !important;
     background: rgba(51, 65, 85, 0.65) !important;
 }
+div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stElementContainer"]:has([data-testid="stCheckbox"]) {
+    width: 100% !important;
+    max-width: 100% !important;
+    align-self: stretch !important;
+}
 div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stCheckbox"] {
     width: 100% !important;
     display: flex !important;
@@ -1066,9 +1071,15 @@ div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stCh
     align-items: center !important;
     justify-content: space-between !important;
 }
-div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stCheckbox"] [data-testid="stTooltipIcon"] {
+div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stCheckbox"] [data-testid="stWidgetLabel"] > span:last-child {
     margin-left: auto !important;
     padding-left: 0.5rem !important;
+    flex-shrink: 0 !important;
+    display: flex !important;
+    align-items: center !important;
+}
+div[data-testid="stPopoverBody"] div[data-testid="stForm"] div[data-testid="stCheckbox"] [data-testid="stTooltipIcon"] {
+    margin-left: 0 !important;
     flex-shrink: 0 !important;
 }
 .ab-kpi-card {
