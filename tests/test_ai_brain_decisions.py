@@ -364,10 +364,9 @@ def test_alerts_decision_prefilter_counter_and_caption() -> None:
         ]
     }
     assert count_decision_prefilter_saves(logs) == 2
-    assert "Online" in format_decision_prefilter_caption(enabled=True, available=True, saved_calls=2)
-    assert "2 LLM calls saved" in format_decision_prefilter_caption(enabled=True, available=True, saved_calls=2)
-    assert "Fallback" in format_decision_prefilter_caption(enabled=True, available=False, saved_calls=2)
-    assert format_decision_prefilter_caption(enabled=False, available=True, saved_calls=2) == "⚡ Decision Pre-Filter: Disabled"
+    assert format_decision_prefilter_caption(enabled=True, available=True, saved_calls=2) == "⚡ Online · 2 LLM calls saved"
+    assert format_decision_prefilter_caption(enabled=True, available=False, saved_calls=2) == "⚡ Fallback · 2 LLM calls saved"
+    assert format_decision_prefilter_caption(enabled=False, available=True, saved_calls=2) == "⚡ Disabled"
 
 
 def test_streamlit_apptest_decision_status_captions() -> None:
@@ -396,7 +395,7 @@ def test_streamlit_apptest_decision_status_captions() -> None:
         from src.ui.views.alerts_active_tab import render_active_alerts_tab
 
         snap = AlertsUiSnapshot(rules=(), events=(), logs_by_rule={}, cached_at_monotonic=0.0)
-        render_active_alerts_tab(repository=None, dispatcher=None, role=AuthRole.READONLY, snapshot=snap)  # type: ignore[arg-type]
+        render_active_alerts_tab(repository=None, dispatcher=None, role=AuthRole.ADMIN, snapshot=snap)  # type: ignore[arg-type]
 
     at_models = AppTest.from_function(_app_models).run()
     assert not at_models.exception
@@ -407,7 +406,8 @@ def test_streamlit_apptest_decision_status_captions() -> None:
 
     at_alerts = AppTest.from_function(_app_alerts).run()
     assert not at_alerts.exception
-    assert any("Decision Pre-Filter" in m.proto.help for m in at_alerts.markdown)
+    assert any("LLM calls saved" in c.value for c in at_alerts.caption)
+    assert not any("Alert Rules" in m.value for m in at_alerts.markdown)
 
 
 def test_vault_aware_decision_status_and_alerts_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -435,7 +435,7 @@ def test_vault_aware_decision_status_and_alerts_override(monkeypatch: pytest.Mon
         render_active_alerts_tab(
             repository=None,  # type: ignore[arg-type]
             dispatcher=None,  # type: ignore[arg-type]
-            role=AuthRole.READONLY,
+            role=AuthRole.ADMIN,
             snapshot=snap,
             alert_settings=cfg,
         )
@@ -449,19 +449,15 @@ def test_vault_aware_decision_status_and_alerts_override(monkeypatch: pytest.Mon
         render_active_alerts_tab(
             repository=None,  # type: ignore[arg-type]
             dispatcher=None,  # type: ignore[arg-type]
-            role=AuthRole.READONLY,
+            role=AuthRole.ADMIN,
             snapshot=snap,
             decision_api_available=True,
         )
 
     at_cfg = AppTest.from_function(_app_alerts_configured).run()
     assert not at_cfg.exception
-    assert any(
-        "Online" in m.proto.help and "gemini-decision-2" in m.proto.help for m in at_cfg.markdown
-    )
+    assert any(c.value == "⚡ Online · 0 LLM calls saved" for c in at_cfg.caption)
 
     at_ovr = AppTest.from_function(_app_alerts_override).run()
     assert not at_ovr.exception
-    assert any(
-        "Online" in m.proto.help and "gemini-decision-2" in m.proto.help for m in at_ovr.markdown
-    )
+    assert any(c.value == "⚡ Online · 0 LLM calls saved" for c in at_ovr.caption)

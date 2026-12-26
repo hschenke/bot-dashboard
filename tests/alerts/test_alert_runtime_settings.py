@@ -293,30 +293,30 @@ def test_apptest_admin_settings_popover_persists_and_updates_caption(tmp_path: P
 
     at = AppTest.from_function(_run_admin, args=(str(db_file),)).run(timeout=15)
     assert not at.exception
-    assert any("Decision Pre-Filter: Online" in c.value for c in at.caption)
+    assert not any("Alert Rules" in m.value for m in at.markdown)
+    assert any(c.value == "⚡ Online · 0 LLM calls saved" for c in at.caption)
     assert len(at.toggle) >= 1
     assert len(at.slider) >= 1
+    assert len(at.number_input) == 0
 
     # Toggle pre-filter off and save settings form
     at.toggle[0].set_value(False)
     at.slider[0].set_value(0.90)
-    at.number_input[0].set_value(15)
-    at.number_input[1].set_value(60)
     save_btn = next(b for b in at.button if "Save Settings" in b.label)
     save_btn.click().run(timeout=15)
 
     assert not at.exception
-    assert any("Decision Pre-Filter: Disabled" in c.value for c in at.caption)
+    assert any(c.value == "⚡ Disabled" for c in at.caption)
 
     check_repo = _make_repo(db_file)
     try:
         stored = check_repo.get_all_settings()
     finally:
         check_repo.close()
-    assert stored["decision_prefilter_enabled"] is False
-    assert stored["decision_prefilter_confidence"] == pytest.approx(0.90)
-    assert stored["default_check_interval_minutes"] == 15
-    assert stored["default_cooldown_minutes"] == 60
+    assert stored == {
+        "decision_prefilter_enabled": False,
+        "decision_prefilter_confidence": pytest.approx(0.90),
+    }
     invalidate_alerts_ui_cache()
 
 
@@ -346,7 +346,8 @@ def test_apptest_readonly_hides_admin_settings_controls(tmp_path: Path) -> None:
 
     at = AppTest.from_function(_run_ro, args=(str(db_file),)).run(timeout=15)
     assert not at.exception
-    assert any("Decision Pre-Filter: Online" in c.value for c in at.caption)
+    assert not any("Alert Rules" in m.value for m in at.markdown)
+    assert not any("LLM calls saved" in c.value for c in at.caption)
     assert len(at.toggle) == 0
     assert len(at.slider) == 0
     assert not any("Save Settings" in b.label for b in at.button)

@@ -179,10 +179,10 @@ def format_decision_prefilter_caption(
 ) -> str:
     """Returns a compact inline English status caption for the Alerts decision pre-filter."""
     if not enabled:
-        return "⚡ Decision Pre-Filter: Disabled"
+        return "⚡ Disabled"
     if available:
-        return f"⚡ Decision Pre-Filter: Online (gemini-decision-2 · {saved_calls} LLM calls saved in recent checks)"
-    return f"⚡ Decision Pre-Filter: Fallback (gemini-decision-2 unavailable · {saved_calls} saved)"
+        return f"⚡ Online · {saved_calls} LLM calls saved"
+    return f"⚡ Fallback · {saved_calls} LLM calls saved"
 
 
 def build_rule_info_html(rule: AlertRule) -> str:

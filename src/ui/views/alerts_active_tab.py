@@ -121,15 +121,7 @@ def render_active_alerts_tab(
         saved_calls=count_decision_prefilter_saves(logs_map),
     )
     if role == AuthRole.ADMIN:
-        col_title, col_cfg = st.columns([4.2, 1.3], vertical_alignment="center")
-        with col_title:
-            st.markdown(f"**Alert Rules ({len(rules)})**", help=prefilter_caption)
-            st.caption(prefilter_caption)
-        with col_cfg:
-            render_runtime_settings_popover(repository, effective_settings, prefilter_caption)
-    else:
-        st.markdown(f"**Alert Rules ({len(rules)})**", help=prefilter_caption)
-        st.caption(prefilter_caption)
+        render_runtime_settings_popover(repository, effective_settings, prefilter_caption)
 
     if not rules:
         st.info(

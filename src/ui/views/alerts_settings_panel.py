@@ -1,14 +1,11 @@
-"""Compact Admin runtime settings popover for the integrated Alerts page."""
+"""Compact Admin Decision-Verwaltung popover for the integrated Alerts page."""
 
 from __future__ import annotations
 
 import streamlit as st
 
-from src.alerts.constants import MAX_CHECK_INTERVAL_MINUTES, MIN_CHECK_INTERVAL_MINUTES
 from src.alerts.settings import (
-    MAX_COOLDOWN_MINUTES,
     MAX_DECISION_PREFILTER_CONFIDENCE,
-    MIN_COOLDOWN_MINUTES,
     MIN_DECISION_PREFILTER_CONFIDENCE,
     AlertSettings,
 )
@@ -21,8 +18,8 @@ def render_runtime_settings_popover(
     alert_settings: AlertSettings,
     prefilter_caption: str,
 ) -> None:
-    """Renders a compact inline Settings popover persisting editable defaults to the alert DB."""
-    with st.popover("⚙️ Settings", width="stretch"):
+    """Renders a compact left-aligned Decision-Verwaltung popover persisted to the alert DB."""
+    with st.popover("⚙️ Decision-Verwaltung"):
         st.caption(prefilter_caption)
         with st.form("alert_runtime_settings_form"):
             prefilter_enabled = st.toggle(
@@ -49,39 +46,6 @@ def render_runtime_settings_popover(
                 format="%.2f",
                 help="Minimum confidence required to skip the main LLM call.",
             )
-            col_int, col_cd = st.columns(2)
-            with col_int:
-                default_interval = int(
-                    st.number_input(
-                        "Default Interval (min)",
-                        min_value=MIN_CHECK_INTERVAL_MINUTES,
-                        max_value=MAX_CHECK_INTERVAL_MINUTES,
-                        value=min(
-                            MAX_CHECK_INTERVAL_MINUTES,
-                            max(
-                                MIN_CHECK_INTERVAL_MINUTES,
-                                int(alert_settings.default_check_interval_minutes),
-                            ),
-                        ),
-                        step=5,
-                    )
-                )
-            with col_cd:
-                default_cooldown = int(
-                    st.number_input(
-                        "Default Cooldown (min)",
-                        min_value=MIN_COOLDOWN_MINUTES,
-                        max_value=MAX_COOLDOWN_MINUTES,
-                        value=min(
-                            MAX_COOLDOWN_MINUTES,
-                            max(
-                                MIN_COOLDOWN_MINUTES,
-                                int(alert_settings.default_cooldown_minutes),
-                            ),
-                        ),
-                        step=15,
-                    )
-                )
             submitted = st.form_submit_button("💾 Save Settings", type="primary", width="stretch")
 
         if submitted:
@@ -89,8 +53,6 @@ def render_runtime_settings_popover(
                 {
                     "decision_prefilter_enabled": bool(prefilter_enabled),
                     "decision_prefilter_confidence": round(float(prefilter_confidence), 2),
-                    "default_check_interval_minutes": default_interval,
-                    "default_cooldown_minutes": default_cooldown,
                 }
             )
             invalidate_alerts_ui_cache()
