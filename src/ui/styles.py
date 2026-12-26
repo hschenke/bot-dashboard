@@ -1018,9 +1018,16 @@ body:has(.st-key-ai_task_overlay) #ai-brain-global-backdrop .ai-instant-card { d
     gap: 0.6rem !important;
     align-items: center !important;
 }
-[class*="st-key-alerts_top_toolbar"] div[data-testid="stMarkdownContainer"] p {
+[class*="st-key-alerts_top_toolbar"] div[data-testid="stElementContainer"],
+[class*="st-key-alerts_top_toolbar"] div[data-testid="stMarkdown"],
+[class*="st-key-alerts_top_toolbar"] div[data-testid="stMarkdownContainer"],
+[class*="st-key-alerts_top_toolbar"] div[data-testid="stMarkdownContainer"] p,
+[class*="st-key-alerts_top_toolbar"] div[data-testid="stPopover"] {
     margin: 0 !important;
+    padding: 0 !important;
     line-height: 1 !important;
+    display: flex !important;
+    align-items: center !important;
 }
 [class*="st-key-alerts_top_toolbar"] button[data-testid="stPopoverButton"] {
     height: 40px !important;
