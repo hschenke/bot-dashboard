@@ -12,7 +12,7 @@ from src.alerts.detectors.diagnostics import format_diagnostics_one_liner
 from src.alerts.detectors.engine import AlertEvaluationEngine
 from src.alerts.enums import CheckOutcome
 from src.alerts.notifications.channels import create_notification_router
-from src.alerts.settings import load_app_settings
+from src.alerts.settings import apply_db_settings_overrides, load_app_settings
 from src.alerts.storage.repository import create_alert_repository
 
 
@@ -42,6 +42,7 @@ def run_cli_worker(argv: list[str] | None = None) -> int:
     repo = create_alert_repository(settings)
 
     try:
+        settings = apply_db_settings_overrides(settings, repo)
         now_dt = datetime.now(UTC).replace(microsecond=0)
         now_iso = now_dt.isoformat()
         lock_until = (now_dt + timedelta(seconds=settings.rule_lock_seconds)).isoformat()

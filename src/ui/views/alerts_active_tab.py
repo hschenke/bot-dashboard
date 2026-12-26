@@ -8,13 +8,13 @@ from dataclasses import replace
 import streamlit as st
 from ai_brain import is_decision_api_available
 
-from src.alerts.constants import DEFAULT_DECISION_PREFILTER_ENABLED, INTERVAL_PRESETS_MINUTES
+from src.alerts.constants import INTERVAL_PRESETS_MINUTES
 from src.alerts.detectors.diagnostics import deserialize_diagnostics, format_diagnostics_one_liner
 from src.alerts.detectors.rule_compiler import utc_now_iso
 from src.alerts.enums import CheckOutcome, RuleStatus
 from src.alerts.models import AlertRule, CheckLogEntry
 from src.alerts.sanitization import escape_html
-from src.alerts.settings import AlertSettings
+from src.alerts.settings import AlertSettings, apply_db_settings_overrides
 from src.alerts.storage.repository import SqlAlertRepository
 from src.alerts.worker.dispatcher import AlertWorkDispatcher
 from src.domain.enums import AuthRole
@@ -37,6 +37,7 @@ from src.ui.views.alerts_formatters import (
     format_iso_timestamp,
 )
 from src.ui.views.alerts_rule_editor import render_rule_editor_panel
+from src.ui.views.alerts_settings_panel import render_runtime_settings_popover
 
 _EXPANDER_SUPPORTS_KEY = "key" in inspect.signature(st.expander).parameters
 _STATUS_ICONS: dict[RuleStatus, str] = {
@@ -101,22 +102,34 @@ def render_active_alerts_tab(
         rules = repository.list_rules()
         events = repository.list_events(limit=20)
         logs_map = repository.list_recent_check_logs_by_rule(per_rule_limit=8) if rules else {}
-    prefilter_enabled = (
-        alert_settings.decision_prefilter_enabled
-        if alert_settings is not None
-        else DEFAULT_DECISION_PREFILTER_ENABLED
+    effective_settings = (
+        alert_settings
+        if alert_settings is not None and snapshot is not None
+        else apply_db_settings_overrides(
+            alert_settings if alert_settings is not None else AlertSettings(),
+            repository,
+        )
     )
     if decision_api_available is None:
-        api_key_hint = "configured" if (alert_settings is not None and alert_settings.has_gemini_configured) else ""
+        api_key_hint = "configured" if effective_settings.has_gemini_configured else ""
         prefilter_available = is_decision_api_available(api_key=api_key_hint, allow_paid=True)
     else:
         prefilter_available = decision_api_available
     prefilter_caption = format_decision_prefilter_caption(
-        enabled=prefilter_enabled,
+        enabled=effective_settings.decision_prefilter_enabled,
         available=prefilter_available,
         saved_calls=count_decision_prefilter_saves(logs_map),
     )
-    st.markdown(f"**Alert Rules ({len(rules)})**", help=prefilter_caption)
+    if role == AuthRole.ADMIN:
+        col_title, col_cfg = st.columns([4.2, 1.3], vertical_alignment="center")
+        with col_title:
+            st.markdown(f"**Alert Rules ({len(rules)})**", help=prefilter_caption)
+            st.caption(prefilter_caption)
+        with col_cfg:
+            render_runtime_settings_popover(repository, effective_settings, prefilter_caption)
+    else:
+        st.markdown(f"**Alert Rules ({len(rules)})**", help=prefilter_caption)
+        st.caption(prefilter_caption)
 
     if not rules:
         st.info(

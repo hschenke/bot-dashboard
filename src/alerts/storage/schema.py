@@ -92,4 +92,11 @@ DDL_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_alert_check_logs_rule
     ON alert_check_logs (rule_id, created_at DESC)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS alert_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
 )

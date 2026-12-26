@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any
 
 from src.alerts.enums import AiBrainTier, RuleStatus
 from src.alerts.models import AlertEvent, AlertRule, CheckLogEntry, DiscoveredItem
-from src.alerts.settings import AppSettings
+from src.alerts.settings import EDITABLE_ALERT_SETTING_KEYS, AppSettings
 from src.alerts.storage.row_mappers import (
     map_row_to_check_log,
     map_row_to_event,
@@ -463,6 +465,67 @@ class SqlAlertRepository:
             entry = map_row_to_check_log(row)
             grouped.setdefault(entry.rule_id, []).append(entry)
         return rules, events, grouped
+
+    def get_setting(self, key: str) -> Any | None:
+        """Reads a single JSON-encoded runtime setting from `alert_settings`."""
+        res = self._executor.execute(
+            "SELECT value_json FROM alert_settings WHERE key = ?",
+            (key,),
+        )
+        if not res.rows:
+            return None
+        raw = res.rows[0].get("value_json")
+        try:
+            return json.loads(str(raw))
+        except (TypeError, json.JSONDecodeError) as exc:
+            logger.warning("Invalid JSON for alert setting '%s': %s", key, exc)
+            return None
+
+    def get_all_settings(self) -> dict[str, Any]:
+        """Reads all JSON-encoded runtime settings from `alert_settings`."""
+        res = self._executor.execute("SELECT key, value_json FROM alert_settings")
+        settings_map: dict[str, Any] = {}
+        for row in res.rows:
+            key = str(row.get("key") or "").strip()
+            if not key:
+                continue
+            try:
+                settings_map[key] = json.loads(str(row.get("value_json")))
+            except (TypeError, json.JSONDecodeError) as exc:
+                logger.warning("Skipping invalid JSON for alert setting '%s': %s", key, exc)
+        return settings_map
+
+    def set_setting(self, key: str, value: Any, updated_at: str | None = None) -> None:
+        """Persists a single allowlisted runtime setting into `alert_settings`."""
+        self.set_settings({key: value}, updated_at=updated_at)
+
+    def set_settings(self, values: Mapping[str, Any], updated_at: str | None = None) -> None:
+        """Validates keys against allowlist and upserts runtime settings in one batch."""
+        if not values:
+            return
+        disallowed = sorted(set(values.keys()) - EDITABLE_ALERT_SETTING_KEYS)
+        if disallowed:
+            raise ValueError(f"Unsupported alert setting key(s): {', '.join(disallowed)}")
+        ts = updated_at or datetime.now(UTC).replace(microsecond=0).isoformat()
+        stmts = [
+            (
+                """
+                INSERT INTO alert_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value), ts),
+            )
+            for key, value in values.items()
+        ]
+        self._executor.execute_batch(stmts)
+
+    def delete_setting(self, key: str) -> bool:
+        """Deletes a single runtime setting by key."""
+        res = self._executor.execute("DELETE FROM alert_settings WHERE key = ?", (key,))
+        return res.affected_rows > 0
 
     def close(self) -> None:
         self._executor.close()

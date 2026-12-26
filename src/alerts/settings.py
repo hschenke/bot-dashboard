@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,8 @@ from src.alerts.constants import (
     DEFAULT_MAX_LOCAL_WORKERS,
     DEFAULT_RULE_LOCK_SECONDS,
     DEFAULT_SQLITE_REL_PATH,
+    MAX_CHECK_INTERVAL_MINUTES,
+    MIN_CHECK_INTERVAL_MINUTES,
 )
 from src.alerts.enums import WorkerMode
 from src.config.settings import (
@@ -38,6 +41,20 @@ DEFAULT_ALERT_SETTINGS_YAML: Path = PROJECT_ROOT / "config" / "alert_settings.ya
 DEFAULT_ALERT_EMAIL_FROM: str = "Alert Bot <onboarding@resend.dev>"
 DEFAULT_ALERT_GITHUB_REPO: str = "hschenke/bot-dashboard"
 DEFAULT_ALERT_WORKFLOW_FILE: str = "check_alerts.yaml"
+
+MIN_DECISION_PREFILTER_CONFIDENCE: float = 0.50
+MAX_DECISION_PREFILTER_CONFIDENCE: float = 0.99
+MIN_COOLDOWN_MINUTES: int = 0
+MAX_COOLDOWN_MINUTES: int = 10080
+
+EDITABLE_ALERT_SETTING_KEYS: frozenset[str] = frozenset(
+    {
+        "decision_prefilter_enabled",
+        "decision_prefilter_confidence",
+        "default_check_interval_minutes",
+        "default_cooldown_minutes",
+    }
+)
 
 
 def _load_yaml_defaults(yaml_path: Path | None = None) -> dict[str, Any]:
@@ -99,7 +116,67 @@ def _parse_confidence(raw_value: Any, fallback: float) -> float:
         parsed = float(clean)
     except ValueError:
         return fallback
-    return min(0.99, max(0.50, parsed))
+    return min(MAX_DECISION_PREFILTER_CONFIDENCE, max(MIN_DECISION_PREFILTER_CONFIDENCE, parsed))
+
+
+def _parse_int_clamped(raw_value: Any, fallback: int, minimum: int, maximum: int) -> int:
+    if isinstance(raw_value, bool) or raw_value is None:
+        return fallback
+    clean = str(raw_value).strip()
+    if not clean:
+        return fallback
+    try:
+        parsed = int(float(clean))
+    except (TypeError, ValueError):
+        return fallback
+    return min(maximum, max(minimum, parsed))
+
+
+def merge_runtime_settings(
+    base: AlertSettings,
+    overrides: Mapping[str, Any] | None,
+) -> AlertSettings:
+    """Applies allowlisted DB runtime setting overrides onto a base AlertSettings instance."""
+    if not overrides:
+        return base
+    updates: dict[str, Any] = {}
+    for key, raw_value in overrides.items():
+        if key not in EDITABLE_ALERT_SETTING_KEYS:
+            continue
+        if key == "decision_prefilter_enabled":
+            updates[key] = _parse_bool(raw_value, base.decision_prefilter_enabled)
+        elif key == "decision_prefilter_confidence":
+            updates[key] = _parse_confidence(raw_value, base.decision_prefilter_confidence)
+        elif key == "default_check_interval_minutes":
+            updates[key] = _parse_int_clamped(
+                raw_value,
+                base.default_check_interval_minutes,
+                MIN_CHECK_INTERVAL_MINUTES,
+                MAX_CHECK_INTERVAL_MINUTES,
+            )
+        elif key == "default_cooldown_minutes":
+            updates[key] = _parse_int_clamped(
+                raw_value,
+                base.default_cooldown_minutes,
+                MIN_COOLDOWN_MINUTES,
+                MAX_COOLDOWN_MINUTES,
+            )
+    return replace(base, **updates) if updates else base
+
+
+def apply_db_settings_overrides(base: AlertSettings, repository: Any) -> AlertSettings:
+    """Loads runtime settings from the repository and merges allowlisted overrides onto base."""
+    getter = getattr(repository, "get_all_settings", None)
+    if not callable(getter):
+        return base
+    try:
+        raw_overrides = getter()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not load alert runtime settings from DB: %s", exc)
+        return base
+    if not isinstance(raw_overrides, Mapping):
+        return base
+    return merge_runtime_settings(base, raw_overrides)
 
 
 @dataclass(frozen=True)

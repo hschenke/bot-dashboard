@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import streamlit as st
 
@@ -31,6 +32,7 @@ class AlertsUiSnapshot:
     events: tuple[AlertEvent, ...]
     logs_by_rule: dict[str, tuple[CheckLogEntry, ...]]
     cached_at_monotonic: float
+    runtime_settings: dict[str, Any] = field(default_factory=dict)
 
 
 def _resolve_cache_key(repository: SqlAlertRepository) -> str | None:
@@ -40,11 +42,21 @@ def _resolve_cache_key(repository: SqlAlertRepository) -> str | None:
 
 def _build_snapshot(repository: SqlAlertRepository) -> AlertsUiSnapshot:
     rules, events, logs_by_rule = repository.load_ui_snapshot()
+    runtime_settings: dict[str, Any] = {}
+    getter = getattr(repository, "get_all_settings", None)
+    if callable(getter):
+        try:
+            loaded = getter()
+            if isinstance(loaded, dict):
+                runtime_settings = dict(loaded)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not load alert runtime settings for UI snapshot: %s", exc)
     return AlertsUiSnapshot(
         rules=tuple(rules),
         events=tuple(events),
         logs_by_rule={rid: tuple(entries) for rid, entries in logs_by_rule.items()},
         cached_at_monotonic=time.monotonic(),
+        runtime_settings=runtime_settings,
     )
 
 

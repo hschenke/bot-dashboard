@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from src.alerts.detectors.engine import AlertEvaluationEngine
 from src.alerts.models import EvaluationOutcome
 from src.alerts.notifications.channels import create_notification_router
-from src.alerts.settings import AppSettings
+from src.alerts.settings import AppSettings, apply_db_settings_overrides
 from src.alerts.storage.repository import SqlAlertRepository, create_alert_repository
 
 logger = logging.getLogger(__name__)
@@ -46,10 +46,11 @@ class LocalAlertRunner:
                 if existing is None:
                     return None
                 claimed = existing
+            effective_settings = apply_db_settings_overrides(self._settings, repo)
             engine = AlertEvaluationEngine(
-                settings=self._settings,
+                settings=effective_settings,
                 repository=repo,
-                notifier=create_notification_router(self._settings),
+                notifier=create_notification_router(effective_settings),
             )
             return engine.evaluate_rule(claimed, now=now_dt)
         finally:
@@ -98,10 +99,11 @@ class LocalAlertRunner:
             )
             if not due_rules:
                 return
+            effective_settings = apply_db_settings_overrides(self._settings, repo)
             engine = AlertEvaluationEngine(
-                settings=self._settings,
+                settings=effective_settings,
                 repository=repo,
-                notifier=create_notification_router(self._settings),
+                notifier=create_notification_router(effective_settings),
             )
             for rule in due_rules:
                 engine.evaluate_rule(rule, now=now_dt)

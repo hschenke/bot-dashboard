@@ -6,7 +6,7 @@ import streamlit as st
 from ai_brain import is_decision_api_available
 
 from src.__version__ import __version__
-from src.alerts.settings import AlertSettings, load_alert_settings
+from src.alerts.settings import AlertSettings, load_alert_settings, merge_runtime_settings
 from src.alerts.storage.repository import SqlAlertRepository, create_alert_repository
 from src.alerts.worker.dispatcher import AlertWorkDispatcher
 from src.config.settings import AppSettings
@@ -131,9 +131,9 @@ def _resolve_decision_api_available(settings: AppSettings, alert_settings: Alert
 def render_alerts_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -> None:
     """Renders the integrated Alerts page with Active Alerts, New Alert, and Alert History tabs."""
     st.header(PAGE_SHELL_META["alerts"].title, help=PAGE_SHELL_META["alerts"].subtitle)
-    alert_settings = load_alert_settings(dashboard_settings=settings)
-    repository = _get_shared_alert_repository(alert_settings)
-    dispatcher = _get_shared_alert_dispatcher(alert_settings)
+    base_alert_settings = load_alert_settings(dashboard_settings=settings)
+    repository = _get_shared_alert_repository(base_alert_settings)
+    dispatcher = _get_shared_alert_dispatcher(base_alert_settings)
 
     is_cold_remote = bool(
         getattr(repository, "is_remote", False)
@@ -143,10 +143,12 @@ def render_alerts_view(settings: AppSettings, role: AuthRole = AuthRole.ADMIN) -
     if load_slot is not None:
         load_slot.markdown(render_page_skeleton_html("alerts"), unsafe_allow_html=True)
     try:
-        snapshot = load_alerts_ui_snapshot(repository, alert_settings)
+        snapshot = load_alerts_ui_snapshot(repository, base_alert_settings)
     finally:
         if load_slot is not None:
             load_slot.empty()
+
+    alert_settings = merge_runtime_settings(base_alert_settings, snapshot.runtime_settings)
 
     if _is_readonly_events_link(role):
         render_alerts_history_tab(repository, role=role, settings=settings, snapshot=snapshot)
