@@ -457,8 +457,9 @@ def test_active_alerts_renders_triggered_expander_label(tmp_path) -> None:
     assert any(lbl.startswith("🚨") and "Berlin Frost Watch" in lbl and "Triggered" in lbl for lbl in labels)
     md_values = [m.value for m in at.markdown]
     assert not any("**Alert Rules (" in v for v in md_values)
-    assert any("ab-kpi-grid" in v for v in md_values)
-    assert any("Berlin Frost Watch" in v for v in md_values)
-    kpi_idx = next(i for i, v in enumerate(md_values) if "ab-kpi-grid" in v)
+    assert not any("ab-kpi-grid" in v for v in md_values)
+    assert any("ab-kpi-single" in v and "Active" in v for v in md_values)
+    assert not any(lbl in v for v in md_values for lbl in ("Total", "Triggers", "Events"))
+    kpi_idx = next(i for i, v in enumerate(md_values) if "ab-kpi-single" in v)
     rule_idx = next(i for i, v in enumerate(md_values) if "Berlin Frost Watch" in v)
-    assert rule_idx < kpi_idx
+    assert kpi_idx < rule_idx

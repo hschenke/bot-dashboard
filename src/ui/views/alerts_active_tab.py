@@ -28,7 +28,7 @@ from src.ui.views.alerts_formatters import (
     OUTCOME_BADGES,
     STATUS_BADGES,
     TRIGGER_LABELS,
-    build_kpi_grid_html,
+    build_active_kpi_html,
     build_rule_info_html,
     count_decision_prefilter_saves,
     format_ai_brain_badge,
@@ -94,13 +94,11 @@ def render_active_alerts_tab(
     _render_post_save_feedback()
     if snapshot is not None:
         rules = list(snapshot.rules)
-        events = list(snapshot.events[:20])
         logs_map: dict[str, list[CheckLogEntry]] = {
             rid: list(entries) for rid, entries in snapshot.logs_by_rule.items()
         }
     else:
         rules = repository.list_rules()
-        events = repository.list_events(limit=20)
         logs_map = repository.list_recent_check_logs_by_rule(per_rule_limit=8) if rules else {}
     effective_settings = (
         alert_settings
@@ -120,8 +118,18 @@ def render_active_alerts_tab(
         available=prefilter_available,
         saved_calls=count_decision_prefilter_saves(logs_map),
     )
+    active_kpi_html = build_active_kpi_html(
+        sum(1 for r in rules if r.status == RuleStatus.ACTIVE)
+    )
     if role == AuthRole.ADMIN:
-        render_runtime_settings_popover(repository, effective_settings, prefilter_caption)
+        _render_active_header_with_admin(
+            active_kpi_html,
+            repository,
+            effective_settings,
+            prefilter_caption,
+        )
+    else:
+        st.markdown(active_kpi_html, unsafe_allow_html=True)
 
     if not rules:
         st.info(
@@ -132,13 +140,23 @@ def render_active_alerts_tab(
         for rule in rules:
             _render_single_rule_card(rule, logs_map.get(rule.id, []), repository, dispatcher, role)
 
-    kpi_html = build_kpi_grid_html(
-        active_count=sum(1 for r in rules if r.status == RuleStatus.ACTIVE),
-        total_count=len(rules),
-        total_hits=sum(r.total_triggers for r in rules),
-        recent_events_count=len(events),
-    )
-    st.markdown(kpi_html, unsafe_allow_html=True)
+
+def _render_active_header_with_admin(
+    active_kpi_html: str,
+    repository: SqlAlertRepository,
+    effective_settings: AlertSettings,
+    prefilter_caption: str,
+) -> None:
+    try:
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(active_kpi_html, unsafe_allow_html=True, width="content")
+            render_runtime_settings_popover(repository, effective_settings, prefilter_caption)
+    except TypeError:
+        col_kpi, col_cfg, _spacer = st.columns([0.18, 0.38, 0.44], vertical_alignment="center")
+        with col_kpi:
+            st.markdown(active_kpi_html, unsafe_allow_html=True)
+        with col_cfg:
+            render_runtime_settings_popover(repository, effective_settings, prefilter_caption)
 
 
 def _build_expander_label(rule: AlertRule, *, triggered_last_check: bool = False) -> str:

@@ -963,6 +963,15 @@ body:has(.st-key-ai_task_overlay) #ai-brain-global-backdrop .ai-instant-card { d
     width: 100%;
     margin: 0.15rem 0 0.4rem 0;
 }
+.ab-kpi-single {
+    display: inline-flex;
+    align-items: center;
+    margin: 0;
+}
+.ab-kpi-single .ab-kpi-card {
+    min-width: 78px;
+    padding: 4px 14px;
+}
 .ab-kpi-card {
     background: rgba(30, 41, 59, 0.55);
     border: 1px solid rgba(148, 163, 184, 0.18);

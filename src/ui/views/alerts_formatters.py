@@ -134,6 +134,18 @@ def format_interval_label(minutes: int) -> str:
     return f"{minutes}m"
 
 
+def build_active_kpi_html(active_count: int) -> str:
+    """Builds compact, XSS-safe HTML for the single Active alerts KPI box."""
+    return (
+        "<div class='ab-kpi-single'>"
+        "<div class='ab-kpi-card' title='Currently active alerts'>"
+        "<div class='ab-kpi-label'>Active</div>"
+        f"<div class='ab-kpi-value'>{int(active_count)}</div>"
+        "</div>"
+        "</div>"
+    )
+
+
 def build_kpi_grid_html(
     active_count: int,
     total_count: int,
